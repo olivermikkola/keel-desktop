@@ -7,6 +7,7 @@ mod productivity;
 mod updater;
 
 use commands::AppState;
+use keel_core::lan_host::{generate_pairing_pin, LanHostManager};
 use keel_core::runtime::RuntimeManager;
 use keel_core::sessions::{default_config_dir, default_data_dir, load_config};
 use std::collections::HashMap;
@@ -226,6 +227,22 @@ fn main() {
     let auto_start_mobile_host = !ui_smoke && cfg.mobile_host_enabled;
     let auto_start_mobile_port = cfg.mobile_host_port;
 
+    let mut lan_host = LanHostManager::default();
+    lan_host.follow_runtime(Arc::clone(&runtime_arc));
+    let lan_arc = Arc::new(Mutex::new(lan_host));
+    let lan_for_setup = Arc::clone(&lan_arc);
+    let lan_for_exit = Arc::clone(&lan_arc);
+    let lan_autostart = cfg.lan_host_enabled;
+    let lan_pin = if cfg.lan_require_pin {
+        Some(
+            cfg.lan_pairing_pin
+                .clone()
+                .unwrap_or_else(generate_pairing_pin),
+        )
+    } else {
+        None
+    };
+
     let state = AppState {
         images: keel_core::images::ImageService::new(&data_dir)
             .expect("failed to load image job history"),
@@ -238,6 +255,7 @@ fn main() {
         config: config_arc,
         runtime: runtime_arc,
         mobile_host: mobile_host_arc,
+        lan_host: lan_arc,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         always_allowed: Arc::new(Mutex::new(HashMap::new())),
         active_abort: Arc::new(Mutex::new(None)),
@@ -345,6 +363,16 @@ fn main() {
                     });
                 }
             }
+            let lan_bg = Arc::clone(&lan_for_setup);
+            let pin_init = lan_pin.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut lan = lan_bg.lock().await;
+                if lan_autostart && !ui_smoke {
+                    if let Err(err) = lan.start(pin_init).await {
+                        eprintln!("Could not start LAN Console host: {err}");
+                    }
+                }
+            });
             if ui_smoke {
                 let exit_handle = app.handle().clone();
                 app.listen("keel://native-smoke-result", move |event| {
@@ -441,6 +469,9 @@ fn main() {
             commands::download_capability_pack,
             commands::remove_capability_pack,
             commands::get_runtime_status,
+            commands::get_lan_host_status,
+            commands::set_lan_host_enabled,
+            commands::regenerate_lan_pairing_pin,
             commands::set_external_endpoint,
             commands::check_external_provider,
             commands::clear_external_endpoint,
@@ -521,6 +552,9 @@ fn main() {
                         rt.stop().await;
                     }
                 });
+            }
+            if let Ok(mut lan) = lan_for_exit.try_lock() {
+                lan.stop_sync();
             }
         }
     });

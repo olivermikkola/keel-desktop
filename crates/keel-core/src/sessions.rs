@@ -51,6 +51,16 @@ pub struct DesktopConfig {
     /// Port for the Keel Mobile local HTTPS host (default 11488).
     #[serde(default = "default_mobile_host_port")]
     pub mobile_host_port: u16,
+    #[serde(default)]
+    pub lan_host_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lan_require_pin: bool,
+    #[serde(default)]
+    pub lan_pairing_pin: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_auto_choice() -> String {
@@ -85,6 +95,9 @@ impl Default for DesktopConfig {
             mobile_host_enabled: false,
             run_in_background: false,
             mobile_host_port: default_mobile_host_port(),
+            lan_host_enabled: false,
+            lan_require_pin: true,
+            lan_pairing_pin: None,
         }
     }
 }
