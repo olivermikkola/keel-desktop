@@ -9,6 +9,7 @@ pub mod guard;
 pub mod hardware;
 pub mod harnesses;
 pub mod mcp;
+pub mod mobile_host;
 pub mod model_check;
 pub mod models;
 pub mod packs;

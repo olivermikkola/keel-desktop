@@ -1,0 +1,2290 @@
+//! Pinned-TLS local host server and 24/7 scheduler for pairing Keel Mobile via QR code.
+//!
+//! Security model:
+//! - Generates and persists a self-signed X.509 certificate and a 256-bit bearer token
+//!   under `<data_dir>/secrets/` (`0o600` on Unix; never written into `config.json`).
+//! - The QR code (`keelpair://v1?...`) carries the host display name, ordered HTTPS URLs
+//!   (LAN + optional Tailscale), the leaf certificate's SHA-256 fingerprint, and the token.
+//! - Every `/api/v1/*` request requires a matching `Authorization: Bearer <token>` header
+//!   checked in constant time.
+
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use qrcode::render::{svg, unicode};
+use qrcode::QrCode;
+use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tokio::task::AbortHandle;
+use tokio_rustls::TlsAcceptor;
+
+use crate::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
+use crate::apps::AppPreset;
+use crate::compaction::ChatTurnMessage;
+use crate::mcp::McpConfigFile;
+use crate::models::list_models;
+use crate::remote::load_external_api_key;
+use crate::runtime::RuntimeManager;
+use crate::sessions::{
+    list_sessions, load_session, save_session, tidy_chat_title, ChatSession, DesktopConfig,
+    UiMessage,
+};
+use crate::tools::{apply_staged_edit, StagedEdit, StagedEditStatus};
+
+pub const DEFAULT_MOBILE_HOST_PORT: u16 = 11488;
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BUFFERED_EVENTS: usize = 2000;
+const MAX_WATCH_ENTRIES: usize = 500;
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingBundle {
+    pub version: u8,
+    pub host_name: String,
+    pub urls: Vec<String>,
+    pub fingerprint: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobileHostStatus {
+    pub running: bool,
+    pub port: u16,
+    pub host_name: String,
+    pub urls: Vec<String>,
+    pub fingerprint: String,
+    pub pairing_uri: Option<String>,
+    pub qr_svg: Option<String>,
+    pub active_turns: usize,
+    pub pending_approvals: usize,
+    pub schedule_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostAvailableModel {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfoResponse {
+    pub protocol_version: u8,
+    pub host_name: String,
+    pub desktop_version: String,
+    pub model_name: String,
+    pub model_id: Option<String>,
+    pub runtime_state: String,
+    pub available_models: Vec<HostAvailableModel>,
+    pub active_turns: usize,
+    pub pending_approvals: usize,
+    pub schedule_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostThreadSummary {
+    pub id: String,
+    pub title: String,
+    pub app_preset: AppPreset,
+    pub workspace_path: Option<String>,
+    pub status: String,
+    pub pending_approvals: usize,
+    pub message_count: usize,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostApprovalInfo {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostThreadDetail {
+    pub id: String,
+    pub title: String,
+    pub app_preset: AppPreset,
+    pub workspace_path: Option<String>,
+    pub status: String,
+    pub messages: Vec<UiMessage>,
+    pub staged_edits: Vec<StagedEdit>,
+    pub pending_approvals: Vec<HostApprovalInfo>,
+    pub latest_seq: u64,
+    pub error: Option<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSseEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSchedule {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub app_preset: AppPreset,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default = "default_interval_minutes")]
+    pub interval_minutes: u64,
+    #[serde(default = "default_true")]
+    pub repeat: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub watch_path: Option<String>,
+    #[serde(default)]
+    pub last_watch_hash: Option<String>,
+    #[serde(default)]
+    pub last_run_at: Option<u64>,
+    #[serde(default)]
+    pub next_run_at: u64,
+    #[serde(default)]
+    pub last_thread_id: Option<String>,
+    #[serde(default = "default_idle")]
+    pub last_status: String,
+}
+
+fn default_interval_minutes() -> u64 {
+    60
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_idle() -> String {
+    "idle".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct HostIdentity {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+    pub fingerprint: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointOverride {
+    pub base_url: String,
+    pub model_name: String,
+    pub model_id: Option<String>,
+    pub api_key: Option<String>,
+}
+
+struct PendingHostApproval {
+    info: HostApprovalInfo,
+    responder: oneshot::Sender<ApprovalDecision>,
+}
+
+struct ThreadRunState {
+    status: String,
+    error: Option<String>,
+    next_seq: u64,
+    events: VecDeque<HostSseEvent>,
+    tx: broadcast::Sender<HostSseEvent>,
+    pending_approvals: HashMap<String, PendingHostApproval>,
+    always_allowed: HashSet<String>,
+    abort: Option<AbortHandle>,
+}
+
+impl ThreadRunState {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            status: "idle".to_string(),
+            error: None,
+            next_seq: 1,
+            events: VecDeque::new(),
+            tx,
+            pending_approvals: HashMap::new(),
+            always_allowed: HashSet::new(),
+            abort: None,
+        }
+    }
+
+    fn emit(&mut self, kind: &str, data: Value) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let ev = HostSseEvent {
+            seq,
+            kind: kind.to_string(),
+            data,
+        };
+        if self.events.len() >= MAX_BUFFERED_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev.clone());
+        let _ = self.tx.send(ev);
+        seq
+    }
+}
+
+pub struct MobileHostRuntime {
+    pub data_dir: PathBuf,
+    pub config: Arc<Mutex<DesktopConfig>>,
+    pub runtime: Arc<Mutex<RuntimeManager>>,
+    pub host_name: String,
+    pub override_endpoint: Option<EndpointOverride>,
+    token: Mutex<String>,
+    turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
+    schedules: Mutex<Vec<HostSchedule>>,
+}
+
+pub struct MobileHostHandle {
+    pub runtime: Arc<MobileHostRuntime>,
+    pub port: u16,
+    pub urls: Vec<String>,
+    pub fingerprint: String,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl MobileHostHandle {
+    pub async fn status(&self) -> MobileHostStatus {
+        let token = self.runtime.current_token().await;
+        let uri = build_pairing_uri(
+            &self.runtime.host_name,
+            &self.urls,
+            &self.fingerprint,
+            &token,
+        );
+        let qr_svg = render_qr_svg(&uri).ok();
+        let (active_turns, pending_approvals) = self.runtime.activity_counts().await;
+        let schedule_count = self.runtime.list_schedules().await.len();
+        MobileHostStatus {
+            running: true,
+            port: self.port,
+            host_name: self.runtime.host_name.clone(),
+            urls: self.urls.clone(),
+            fingerprint: self.fingerprint.clone(),
+            pairing_uri: Some(uri),
+            qr_svg,
+            active_turns,
+            pending_approvals,
+            schedule_count,
+            error: None,
+        }
+    }
+
+    pub async fn rotate_token(&self) -> Result<MobileHostStatus> {
+        let new_token = rotate_host_token(&self.runtime.data_dir)?;
+        *self.runtime.token.lock().await = new_token;
+        Ok(self.status().await)
+    }
+
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Drop for MobileHostHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn stopped_status(port: u16, error: Option<String>) -> MobileHostStatus {
+    MobileHostStatus {
+        running: false,
+        port,
+        host_name: detect_host_name(),
+        urls: Vec::new(),
+        fingerprint: String::new(),
+        pairing_uri: None,
+        qr_svg: None,
+        active_turns: 0,
+        pending_approvals: 0,
+        schedule_count: 0,
+        error,
+    }
+}
+
+pub fn detect_host_name() -> String {
+    for env_key in ["KEEL_HOST_NAME", "HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let clean = val.trim();
+            if !clean.is_empty() {
+                return clean.chars().take(64).collect();
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let clean = raw.trim();
+        if !clean.is_empty() {
+            return clean.chars().take(64).collect();
+        }
+    }
+    "My Computer".to_string()
+}
+
+pub fn detect_lan_ipv4() -> Option<IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Does not transmit any packet; asks the OS routing table for our default egress IP.
+    if sock.connect("192.0.2.1:80").is_err() {
+        return None;
+    }
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(ip)
+}
+
+pub fn detect_tailscale_ipv4() -> Option<IpAddr> {
+    let out = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .map(str::trim)
+        .find_map(|line| line.parse::<IpAddr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+pub fn detect_reachable_urls(port: u16) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(lan) = detect_lan_ipv4() {
+        let u = format!("https://{lan}:{port}");
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    if let Some(ts) = detect_tailscale_ipv4() {
+        let u = format!("https://{ts}:{port}");
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    if urls.is_empty() {
+        urls.push(format!("https://127.0.0.1:{port}"));
+    }
+    urls
+}
+
+fn secrets_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("secrets")
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    res?;
+    Ok(())
+}
+
+fn generate_random_token() -> String {
+    let mut raw = [0u8; 32];
+    raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+pub fn cert_fingerprint_sha256(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    hex::encode(digest)
+}
+
+pub fn rotate_host_token(data_dir: &Path) -> Result<String> {
+    let token = generate_random_token();
+    let path = secrets_dir(data_dir).join("mobile_host_token");
+    write_private_bytes(&path, token.as_bytes())?;
+    Ok(token)
+}
+
+pub fn load_or_create_identity(data_dir: &Path, extra_sans: &[String]) -> Result<HostIdentity> {
+    let dir = secrets_dir(data_dir);
+    let cert_path = dir.join("mobile_host_cert.der");
+    let key_path = dir.join("mobile_host_key.der");
+    let token_path = dir.join("mobile_host_token");
+
+    let token = match std::fs::read_to_string(&token_path) {
+        Ok(raw) if raw.trim().len() >= 16 => raw.trim().to_string(),
+        _ => rotate_host_token(data_dir)?,
+    };
+
+    if let (Ok(cert_der), Ok(key_der)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+        if !cert_der.is_empty() && !key_der.is_empty() {
+            let fingerprint = cert_fingerprint_sha256(&cert_der);
+            return Ok(HostIdentity {
+                cert_der,
+                key_der,
+                fingerprint,
+                token,
+            });
+        }
+    }
+
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Keel Desktop Local Host");
+    params.subject_alt_names = vec![
+        SanType::DnsName("localhost".try_into()?),
+        SanType::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        SanType::IpAddress(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+    ];
+    for san in extra_sans {
+        if let Ok(ip) = san.parse::<IpAddr>() {
+            let s = SanType::IpAddress(ip);
+            if !params.subject_alt_names.contains(&s) {
+                params.subject_alt_names.push(s);
+            }
+        } else if let Ok(dns) = san.clone().try_into() {
+            let s = SanType::DnsName(dns);
+            if !params.subject_alt_names.contains(&s) {
+                params.subject_alt_names.push(s);
+            }
+        }
+    }
+
+    let key_pair = KeyPair::generate().context("generate self-signed TLS key pair")?;
+    let cert = params
+        .self_signed(&key_pair)
+        .context("generate self-signed TLS certificate")?;
+    let cert_der = cert.der().to_vec();
+    let key_der = key_pair.serialize_der();
+
+    write_private_bytes(&cert_path, &cert_der)?;
+    write_private_bytes(&key_path, &key_der)?;
+
+    let fingerprint = cert_fingerprint_sha256(&cert_der);
+    Ok(HostIdentity {
+        cert_der,
+        key_der,
+        fingerprint,
+        token,
+    })
+}
+
+fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let keep = matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                bail!("invalid percent-encoding");
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .context("invalid hex digit")?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .context("invalid hex digit")?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).context("invalid UTF-8 in pairing URI")
+}
+
+pub fn build_pairing_uri(
+    host_name: &str,
+    urls: &[String],
+    fingerprint: &str,
+    token: &str,
+) -> String {
+    let joined_urls = urls.join(",");
+    format!(
+        "keelpair://v1?n={}&u={}&f={}&t={}",
+        pct_encode(host_name.trim()),
+        pct_encode(&joined_urls),
+        pct_encode(&fingerprint.to_ascii_lowercase()),
+        pct_encode(token.trim())
+    )
+}
+
+pub fn parse_pairing_uri(raw: &str) -> Result<PairingBundle> {
+    let trimmed = raw.trim();
+    let Some(query) = trimmed.strip_prefix("keelpair://v1?") else {
+        bail!("Pairing link must start with keelpair://v1?");
+    };
+    let mut name: Option<String> = None;
+    let mut urls_raw: Option<String> = None;
+    let mut fp: Option<String> = None;
+    let mut token: Option<String> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let val = pct_decode(v)?;
+        match k {
+            "n" => name = Some(val),
+            "u" => urls_raw = Some(val),
+            "f" => fp = Some(val),
+            "t" => token = Some(val),
+            _ => {}
+        }
+    }
+    let host_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .context("Missing or invalid host name")?;
+    let urls: Vec<String> = urls_raw
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if urls.is_empty() || urls.len() > 6 {
+        bail!("Pairing link must include 1 to 6 HTTPS addresses");
+    }
+    for u in &urls {
+        let parsed = reqwest::Url::parse(u).context("Invalid host URL in pairing link")?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !(parsed.path().is_empty() || parsed.path() == "/")
+        {
+            bail!("Every host address must be a clean https:// origin");
+        }
+    }
+    let fingerprint = fp
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("Invalid certificate fingerprint")?;
+    let token = token
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16 && s.len() <= 256 && !s.chars().any(char::is_whitespace))
+        .context("Invalid pairing token")?;
+    Ok(PairingBundle {
+        version: 1,
+        host_name,
+        urls,
+        fingerprint,
+        token,
+    })
+}
+
+pub fn render_qr_svg(payload: &str) -> Result<String> {
+    let code = QrCode::new(payload.as_bytes()).context("encode pairing QR code")?;
+    let svg_xml = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#111315"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(svg_xml)
+}
+
+pub fn render_qr_terminal(payload: &str) -> Result<String> {
+    let code = QrCode::new(payload.as_bytes()).context("encode terminal QR code")?;
+    Ok(code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn schedules_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("mobile_host_schedules.json")
+}
+
+fn load_schedules_from_disk(data_dir: &Path) -> Vec<HostSchedule> {
+    std::fs::read_to_string(schedules_path(data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<HostSchedule>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_schedules_to_disk(data_dir: &Path, items: &[HostSchedule]) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    crate::projects::write_json(&schedules_path(data_dir), &items)?;
+    Ok(())
+}
+
+/// Zero-token change detector: hashes relative file paths, sizes, and mtimes under `path`.
+/// If the hash matches the previous run, a scheduled 24/7 job skips waking the local LLM.
+pub fn compute_watch_hash(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path).context("watch path does not exist")?;
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    if meta.is_file() {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push((".".to_string(), meta.len(), mtime));
+    } else {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            depth: usize,
+            out: &mut Vec<(String, u64, u64)>,
+        ) -> Result<()> {
+            if depth > 4 || out.len() >= MAX_WATCH_ENTRIES {
+                return Ok(());
+            }
+            let Ok(read) = std::fs::read_dir(dir) else {
+                return Ok(());
+            };
+            for item in read.flatten() {
+                if out.len() >= MAX_WATCH_ENTRIES {
+                    break;
+                }
+                let p = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | "node_modules" | ".build" | ".DS_Store"
+                ) {
+                    continue;
+                }
+                let Ok(m) = item.metadata() else { continue };
+                if m.is_dir() {
+                    walk(root, &p, depth + 1, out)?;
+                } else if m.is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .into_owned();
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    out.push((rel, m.len(), mtime));
+                }
+            }
+            Ok(())
+        }
+        walk(path, path, 0, &mut entries)?;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, len, mtime) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update(b":");
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime.to_le_bytes());
+        hasher.update(b"\n");
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+impl MobileHostRuntime {
+    pub fn new(
+        data_dir: PathBuf,
+        config: Arc<Mutex<DesktopConfig>>,
+        runtime: Arc<Mutex<RuntimeManager>>,
+        host_name: String,
+        token: String,
+        override_endpoint: Option<EndpointOverride>,
+    ) -> Arc<Self> {
+        let schedules = load_schedules_from_disk(&data_dir);
+        Arc::new(Self {
+            data_dir,
+            config,
+            runtime,
+            host_name,
+            override_endpoint,
+            token: Mutex::new(token),
+            turns: std::sync::Mutex::new(HashMap::new()),
+            schedules: Mutex::new(schedules),
+        })
+    }
+
+    fn lock_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, ThreadRunState>> {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub async fn current_token(&self) -> String {
+        self.token.lock().await.clone()
+    }
+
+    pub async fn activity_counts(&self) -> (usize, usize) {
+        let guard = self.lock_turns();
+        let active = guard
+            .values()
+            .filter(|s| s.status == "running" || s.status == "waiting_approval")
+            .count();
+        let approvals: usize = guard.values().map(|s| s.pending_approvals.len()).sum();
+        (active, approvals)
+    }
+
+    pub async fn info(&self) -> HostInfoResponse {
+        let cfg = self.config.lock().await.clone();
+        let models = list_models(&self.data_dir, &cfg.custom_model_paths);
+        let (active_turns, pending_approvals) = self.activity_counts().await;
+        let schedule_count = self.schedules.lock().await.len();
+
+        let (model_name, model_id, runtime_state) = if let Some(ref ov) = self.override_endpoint {
+            (
+                ov.model_name.clone(),
+                ov.model_id.clone(),
+                "running".to_string(),
+            )
+        } else {
+            let st = self.runtime.lock().await.status();
+            let active_id = st
+                .active_model_id
+                .clone()
+                .or_else(|| Some(cfg.selected_model_id.clone()));
+            let name = active_id
+                .as_deref()
+                .and_then(|id| models.iter().find(|m| m.id == id))
+                .map(|m| m.name.clone())
+                .or_else(|| cfg.external_model_name.clone())
+                .or_else(|| active_id.clone())
+                .unwrap_or_else(|| "Local model".to_string());
+            (name, active_id, st.state)
+        };
+
+        let available_models = models
+            .into_iter()
+            .filter(|m| m.installed && !m.damaged)
+            .map(|m| HostAvailableModel {
+                id: m.id,
+                name: m.name,
+                installed: true,
+            })
+            .collect();
+
+        HostInfoResponse {
+            protocol_version: 1,
+            host_name: self.host_name.clone(),
+            desktop_version: crate::version().to_string(),
+            model_name,
+            model_id,
+            runtime_state,
+            available_models,
+            active_turns,
+            pending_approvals,
+            schedule_count,
+        }
+    }
+
+    pub async fn list_threads(&self) -> Vec<HostThreadSummary> {
+        let summaries = list_sessions(&self.data_dir);
+        let turns = self.lock_turns();
+        summaries
+            .into_iter()
+            .map(|s| {
+                let (status, pending_approvals) = turns
+                    .get(&s.id)
+                    .map(|t| (t.status.clone(), t.pending_approvals.len()))
+                    .unwrap_or_else(|| ("idle".to_string(), 0));
+                HostThreadSummary {
+                    id: s.id,
+                    title: s.title,
+                    app_preset: s.app_preset,
+                    workspace_path: s.workspace_path,
+                    status,
+                    pending_approvals,
+                    message_count: s.message_count,
+                    updated_at: s.updated_at,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn create_thread(
+        &self,
+        title: Option<String>,
+        app_preset: AppPreset,
+        workspace_path: Option<String>,
+    ) -> Result<HostThreadDetail> {
+        let clean_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "New chat".to_string());
+        let session = ChatSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: clean_title,
+            project_id: None,
+            pinned: false,
+            app_preset,
+            workspace_path,
+            keel_session_log: None,
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            messages: Vec::new(),
+            staged_edits: Vec::new(),
+            updated_at: now_epoch(),
+        };
+        save_session(&self.data_dir, &session)?;
+        self.thread_detail(&session.id).await
+    }
+
+    pub async fn thread_detail(&self, id: &str) -> Result<HostThreadDetail> {
+        let session = load_session(&self.data_dir, id)?;
+        let turns = self.lock_turns();
+        let (status, pending_approvals, latest_seq, error) = turns
+            .get(id)
+            .map(|t| {
+                let mut approvals: Vec<HostApprovalInfo> = t
+                    .pending_approvals
+                    .values()
+                    .map(|p| p.info.clone())
+                    .collect();
+                approvals.sort_by(|a, b| a.id.cmp(&b.id));
+                (
+                    t.status.clone(),
+                    approvals,
+                    t.next_seq.saturating_sub(1),
+                    t.error.clone(),
+                )
+            })
+            .unwrap_or_else(|| ("idle".to_string(), Vec::new(), 0, None));
+
+        Ok(HostThreadDetail {
+            id: session.id,
+            title: session.title,
+            app_preset: session.app_preset,
+            workspace_path: session.workspace_path,
+            status,
+            messages: session.messages,
+            staged_edits: session.staged_edits,
+            pending_approvals,
+            latest_seq,
+            error,
+            updated_at: session.updated_at,
+        })
+    }
+
+    async fn resolve_endpoint(&self) -> Result<(String, String, usize, Option<String>)> {
+        if let Some(ref ov) = self.override_endpoint {
+            return Ok((
+                ov.base_url.clone(),
+                ov.model_name.clone(),
+                16_384,
+                ov.api_key.clone(),
+            ));
+        }
+        let cfg = self.config.lock().await.clone();
+        let st = self.runtime.lock().await.status();
+        let context_size = st
+            .active_context_size
+            .filter(|&c| c > 0)
+            .or_else(|| (cfg.context_window > 0).then_some(cfg.context_window))
+            .unwrap_or(16_384) as usize;
+        if st.state == "running" && !st.base_url.is_empty() {
+            let model = st
+                .active_model_id
+                .or(cfg.external_model_name)
+                .unwrap_or_else(|| cfg.selected_model_id.clone());
+            let key = load_external_api_key(&self.data_dir, &st.base_url);
+            return Ok((st.base_url, model, context_size, key));
+        }
+        if let Some(ext_url) = cfg.external_base_url.filter(|u| !u.trim().is_empty()) {
+            let model = cfg
+                .external_model_name
+                .unwrap_or_else(|| "default".to_string());
+            let key = load_external_api_key(&self.data_dir, &ext_url);
+            return Ok((ext_url, model, context_size, key));
+        }
+        bail!("No AI model is running on this computer yet. Start a model in Keel Desktop first.")
+    }
+
+    pub async fn start_thread_turn(
+        self: &Arc<Self>,
+        thread_id: &str,
+        prompt: String,
+        enable_thinking: bool,
+    ) -> Result<(String, u64)> {
+        let clean_prompt = prompt.trim().to_string();
+        if clean_prompt.is_empty() {
+            bail!("Prompt must not be empty");
+        }
+        let mut session = load_session(&self.data_dir, thread_id)?;
+        let (base_url, model_name, context_size, api_key) = self.resolve_endpoint().await?;
+        let cfg = self.config.lock().await.clone();
+
+        {
+            let mut guard = self.lock_turns();
+            let state = guard
+                .entry(thread_id.to_string())
+                .or_insert_with(ThreadRunState::new);
+            if state.status == "running" || state.status == "waiting_approval" {
+                bail!("This thread is already running a turn");
+            }
+        }
+
+        if session.messages.is_empty()
+            && (session.title == "New chat" || session.title.trim().is_empty())
+        {
+            let tidy = tidy_chat_title(&clean_prompt, 48);
+            if !tidy.is_empty() {
+                session.title = tidy;
+            }
+        }
+        session.messages.push(UiMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: clean_prompt.clone(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            status: "complete".to_string(),
+        });
+        session.updated_at = now_epoch();
+        save_session(&self.data_dir, &session)?;
+
+        let history: Vec<ChatTurnMessage> = session
+            .messages
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(|m| ChatTurnMessage::text(&m.role, &m.content))
+            .collect();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let after_seq = {
+            let mut guard = self.lock_turns();
+            let state = guard
+                .entry(thread_id.to_string())
+                .or_insert_with(ThreadRunState::new);
+            state.status = "running".to_string();
+            state.error = None;
+            state.emit(
+                "status",
+                json!({ "status": "running", "turn_id": turn_id, "error": Value::Null }),
+            )
+        };
+
+        let workspace_root = session.active_workspace();
+        let app_preset = session.app_preset;
+        let custom_instructions = if cfg.personal_context.trim().is_empty() {
+            cfg.custom_instructions.clone()
+        } else if cfg.custom_instructions.trim().is_empty() {
+            cfg.personal_context.clone()
+        } else {
+            format!("{}\n\n{}", cfg.custom_instructions, cfg.personal_context)
+        };
+        let auto_apply_edits = cfg.auto_apply_edits;
+        let host = Arc::clone(self);
+        let tid = thread_id.to_string();
+
+        let handle = tokio::spawn(async move {
+            let mut allowed = {
+                let guard = host.lock_turns();
+                guard
+                    .get(&tid)
+                    .map(|s| s.always_allowed.clone())
+                    .unwrap_or_default()
+            };
+
+            let emit_host = Arc::clone(&host);
+            let emit_tid = tid.clone();
+            let approve_host = Arc::clone(&host);
+            let approve_tid = tid.clone();
+
+            let outcome = run_agent_turn(
+                TurnParams {
+                    base_url,
+                    model_name,
+                    context_size,
+                    app_preset,
+                    custom_instructions,
+                    workspace_root,
+                    auto_apply_edits,
+                    enable_thinking,
+                    history,
+                    mcp_config: McpConfigFile::default(),
+                    mcp_tools: Vec::new(),
+                    max_steps: 16,
+                    api_key,
+                },
+                &mut allowed,
+                move |ev| {
+                    let mut guard = emit_host.lock_turns();
+                    let Some(st) = guard.get_mut(&emit_tid) else {
+                        return;
+                    };
+                    match ev {
+                        AgentEvent::ContentDelta { text } => {
+                            st.emit("text", json!({ "text": text }));
+                        }
+                        AgentEvent::ThinkingDelta { text } => {
+                            st.emit("thinking", json!({ "text": text }));
+                        }
+                        AgentEvent::ToolCallStart { name, arguments } => {
+                            let summary = serde_json::to_string(&arguments).unwrap_or_default();
+                            st.emit("tool_start", json!({ "name": name, "summary": summary }));
+                        }
+                        AgentEvent::ToolCallResult {
+                            name,
+                            result,
+                            is_error,
+                            ..
+                        } => {
+                            st.emit(
+                                "tool_result",
+                                json!({ "name": name, "result": result, "is_error": is_error }),
+                            );
+                        }
+                        AgentEvent::StagedEditAdded { edit } => {
+                            if let Ok(v) = serde_json::to_value(&edit) {
+                                st.emit("staged_edit", v);
+                            }
+                        }
+                        AgentEvent::ApprovalRequired { .. }
+                        | AgentEvent::Compacted { .. }
+                        | AgentEvent::TurnFinished { .. } => {}
+                    }
+                },
+                move |aid, tool, summary, arguments| {
+                    let h = Arc::clone(&approve_host);
+                    let id = approve_tid.clone();
+                    async move {
+                        let (tx, rx) = oneshot::channel();
+                        let args_json =
+                            serde_json::to_string_pretty(&arguments).unwrap_or_default();
+                        let info = HostApprovalInfo {
+                            id: aid.clone(),
+                            tool: tool.clone(),
+                            summary: summary.clone(),
+                            arguments_json: args_json.clone(),
+                        };
+                        {
+                            let mut guard = h.lock_turns();
+                            if let Some(st) = guard.get_mut(&id) {
+                                st.status = "waiting_approval".to_string();
+                                st.pending_approvals.insert(
+                                    aid.clone(),
+                                    PendingHostApproval {
+                                        info,
+                                        responder: tx,
+                                    },
+                                );
+                                st.emit(
+                                    "approval_request",
+                                    json!({
+                                        "id": aid,
+                                        "tool": tool,
+                                        "summary": summary,
+                                        "arguments_json": args_json
+                                    }),
+                                );
+                                st.emit(
+                                    "status",
+                                    json!({ "status": "waiting_approval", "error": Value::Null }),
+                                );
+                            }
+                        }
+                        let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
+                        {
+                            let mut guard = h.lock_turns();
+                            if let Some(st) = guard.get_mut(&id) {
+                                st.pending_approvals.remove(&aid);
+                                if decision == ApprovalDecision::AllowAlways {
+                                    st.always_allowed.insert(tool.clone());
+                                }
+                                st.status = "running".to_string();
+                                st.emit(
+                                    "approval_resolved",
+                                    json!({ "id": aid, "decision": decision }),
+                                );
+                                st.emit(
+                                    "status",
+                                    json!({ "status": "running", "error": Value::Null }),
+                                );
+                            }
+                        }
+                        decision
+                    }
+                },
+            )
+            .await;
+
+            match outcome {
+                Ok(out) => {
+                    if let Ok(mut fresh) = load_session(&host.data_dir, &tid) {
+                        fresh.messages.push(UiMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: "assistant".to_string(),
+                            content: out.content,
+                            thinking: out.thinking,
+                            tool_calls: out.tool_logs,
+                            attachments: Vec::new(),
+                            status: "complete".to_string(),
+                        });
+                        for edit in out.staged_edits {
+                            if !fresh.staged_edits.iter().any(|e| e.id == edit.id) {
+                                fresh.staged_edits.push(edit);
+                            }
+                        }
+                        fresh.updated_at = now_epoch();
+                        let _ = save_session(&host.data_dir, &fresh);
+                    }
+                    let mut guard = host.lock_turns();
+                    if let Some(st) = guard.get_mut(&tid) {
+                        st.always_allowed = allowed;
+                        st.abort = None;
+                        st.status = "done".to_string();
+                        st.emit(
+                            "done",
+                            json!({
+                                "prompt_tokens": out.prompt_tokens,
+                                "completion_tokens": out.completion_tokens,
+                                "tokens_per_sec": out.tokens_per_sec
+                            }),
+                        );
+                        st.emit("status", json!({ "status": "done", "error": Value::Null }));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut guard = host.lock_turns();
+                    if let Some(st) = guard.get_mut(&tid) {
+                        st.abort = None;
+                        st.status = "error".to_string();
+                        st.error = Some(msg.clone());
+                        st.emit("status", json!({ "status": "error", "error": msg }));
+                    }
+                }
+            }
+        });
+
+        {
+            let mut guard = self.lock_turns();
+            if let Some(st) = guard.get_mut(thread_id) {
+                st.abort = Some(handle.abort_handle());
+            }
+        }
+
+        Ok((turn_id, after_seq.saturating_sub(1)))
+    }
+
+    pub async fn cancel_thread(&self, thread_id: &str) -> bool {
+        let mut guard = self.lock_turns();
+        let Some(st) = guard.get_mut(thread_id) else {
+            return false;
+        };
+        if let Some(abort) = st.abort.take() {
+            abort.abort();
+            st.pending_approvals.clear();
+            st.status = "idle".to_string();
+            st.emit("status", json!({ "status": "idle", "error": "Stopped." }));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        thread_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        let mut guard = self.lock_turns();
+        let st = guard
+            .get_mut(thread_id)
+            .context("No active run for this thread")?;
+        let pending = st
+            .pending_approvals
+            .remove(approval_id)
+            .context("Approval request not found or already resolved")?;
+        let _ = pending.responder.send(decision);
+        Ok(())
+    }
+
+    pub async fn resolve_staged_edit(
+        &self,
+        thread_id: &str,
+        edit_id: &str,
+        action: &str,
+    ) -> Result<StagedEditStatus> {
+        let mut session = load_session(&self.data_dir, thread_id)?;
+        let ws = session.active_workspace();
+        let edit = session
+            .staged_edits
+            .iter_mut()
+            .find(|e| e.id == edit_id)
+            .context("Staged edit not found")?;
+        match action {
+            "apply" => {
+                let root = ws.context("This thread has no workspace folder")?;
+                apply_staged_edit(&root, edit)?;
+                edit.status = StagedEditStatus::Applied;
+            }
+            "discard" => {
+                edit.status = StagedEditStatus::Discarded;
+            }
+            _ => bail!("Action must be `apply` or `discard`"),
+        }
+        let status = edit.status;
+        session.updated_at = now_epoch();
+        save_session(&self.data_dir, &session)?;
+        Ok(status)
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        thread_id: &str,
+        after_seq: u64,
+    ) -> (Vec<HostSseEvent>, broadcast::Receiver<HostSseEvent>, String) {
+        let mut guard = self.lock_turns();
+        let st = guard
+            .entry(thread_id.to_string())
+            .or_insert_with(ThreadRunState::new);
+        let replay: Vec<HostSseEvent> = st
+            .events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect();
+        let rx = st.tx.subscribe();
+        (replay, rx, st.status.clone())
+    }
+
+    pub async fn list_schedules(&self) -> Vec<HostSchedule> {
+        self.schedules.lock().await.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_schedule(
+        &self,
+        name: String,
+        prompt: String,
+        app_preset: AppPreset,
+        workspace_path: Option<String>,
+        interval_minutes: u64,
+        repeat: bool,
+        next_run_at: Option<u64>,
+        watch_path: Option<String>,
+    ) -> Result<HostSchedule> {
+        let clean_name = name.trim().to_string();
+        let clean_prompt = prompt.trim().to_string();
+        if clean_name.is_empty() || clean_prompt.is_empty() {
+            bail!("Schedule name and prompt are required");
+        }
+        let interval = interval_minutes.max(1);
+        let now = now_epoch();
+        let sched = HostSchedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: clean_name,
+            prompt: clean_prompt,
+            app_preset,
+            workspace_path,
+            interval_minutes: interval,
+            repeat,
+            enabled: true,
+            watch_path: watch_path.filter(|s| !s.trim().is_empty()),
+            last_watch_hash: None,
+            last_run_at: None,
+            next_run_at: next_run_at.unwrap_or(now + interval * 60),
+            last_thread_id: None,
+            last_status: "idle".to_string(),
+        };
+        let mut guard = self.schedules.lock().await;
+        guard.push(sched.clone());
+        save_schedules_to_disk(&self.data_dir, &guard)?;
+        Ok(sched)
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<bool> {
+        let mut guard = self.schedules.lock().await;
+        let before = guard.len();
+        guard.retain(|s| s.id != id);
+        let removed = guard.len() != before;
+        if removed {
+            save_schedules_to_disk(&self.data_dir, &guard)?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn trigger_schedule(self: &Arc<Self>, id: &str, check_watch: bool) -> Result<String> {
+        let sched = {
+            let guard = self.schedules.lock().await;
+            guard
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .context("Schedule not found")?
+        };
+        let now = now_epoch();
+
+        if check_watch {
+            if let Some(ref wp) = sched.watch_path {
+                if let Ok(hash) = compute_watch_hash(Path::new(wp)) {
+                    if sched.last_watch_hash.as_deref() == Some(hash.as_str()) {
+                        let mut guard = self.schedules.lock().await;
+                        if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
+                            item.last_run_at = Some(now);
+                            item.last_status = "skipped_unchanged".to_string();
+                            if item.repeat {
+                                item.next_run_at = now + item.interval_minutes.max(1) * 60;
+                            } else {
+                                item.enabled = false;
+                            }
+                            let _ = save_schedules_to_disk(&self.data_dir, &guard);
+                        }
+                        return Ok("skipped_unchanged".to_string());
+                    }
+                    let mut guard = self.schedules.lock().await;
+                    if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
+                        item.last_watch_hash = Some(hash);
+                    }
+                }
+            }
+        }
+
+        let thread_id = match sched.last_thread_id {
+            Some(ref existing) if load_session(&self.data_dir, existing).is_ok() => {
+                existing.clone()
+            }
+            _ => {
+                let created = self
+                    .create_thread(
+                        Some(format!("Scheduled: {}", sched.name)),
+                        sched.app_preset,
+                        sched.workspace_path.clone(),
+                    )
+                    .await?;
+                created.id
+            }
+        };
+
+        let result = self
+            .start_thread_turn(&thread_id, sched.prompt.clone(), false)
+            .await;
+
+        let mut guard = self.schedules.lock().await;
+        if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
+            item.last_run_at = Some(now);
+            item.last_thread_id = Some(thread_id.clone());
+            item.last_status = if result.is_ok() {
+                "running".to_string()
+            } else {
+                "error".to_string()
+            };
+            if item.repeat {
+                item.next_run_at = now + item.interval_minutes.max(1) * 60;
+            } else {
+                item.enabled = false;
+            }
+            let _ = save_schedules_to_disk(&self.data_dir, &guard);
+        }
+        result?;
+        Ok(thread_id)
+    }
+
+    pub async fn run_due_schedules_once(self: &Arc<Self>) {
+        let now = now_epoch();
+        let due_ids: Vec<String> = {
+            let guard = self.schedules.lock().await;
+            guard
+                .iter()
+                .filter(|s| s.enabled && s.next_run_at <= now)
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        for id in due_ids {
+            let _ = self.trigger_schedule(&id, true).await;
+        }
+    }
+}
+
+pub async fn start_mobile_host(
+    bind_addr: SocketAddr,
+    data_dir: PathBuf,
+    config: Arc<Mutex<DesktopConfig>>,
+    runtime: Arc<Mutex<RuntimeManager>>,
+    override_endpoint: Option<EndpointOverride>,
+    advertised_urls: Option<Vec<String>>,
+) -> Result<MobileHostHandle> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Could not bind Keel Mobile host on {bind_addr}"))?;
+    let actual_port = listener.local_addr()?.port();
+    let urls = advertised_urls.unwrap_or_else(|| detect_reachable_urls(actual_port));
+
+    let mut sans = Vec::new();
+    for u in &urls {
+        if let Ok(parsed) = reqwest::Url::parse(u) {
+            if let Some(host) = parsed.host_str() {
+                sans.push(host.to_string());
+            }
+        }
+    }
+
+    let identity = load_or_create_identity(&data_dir, &sans)?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certs = vec![CertificateDer::from(identity.cert_der.clone())];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+    let tls_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("build TLS server configuration")?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let host_name = detect_host_name();
+    let host_runtime = MobileHostRuntime::new(
+        data_dir,
+        config,
+        runtime,
+        host_name,
+        identity.token,
+        override_endpoint,
+    );
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Background 24/7 schedule ticker
+    let sched_runtime = Arc::clone(&host_runtime);
+    let mut sched_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    sched_runtime.run_due_schedules_once().await;
+                }
+                _ = sched_shutdown.changed() => {
+                    if *sched_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // TLS accept loop
+    let server_runtime = Arc::clone(&host_runtime);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _peer)) = accepted else { continue };
+                    let acceptor = acceptor.clone();
+                    let rt = Arc::clone(&server_runtime);
+                    tokio::spawn(async move {
+                        if let Ok(tls) = acceptor.accept(stream).await {
+                            let _ = handle_http_connection(tls, rt).await;
+                        }
+                    });
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(MobileHostHandle {
+        runtime: host_runtime,
+        port: actual_port,
+        urls,
+        fingerprint: identity.fingerprint,
+        shutdown_tx,
+    })
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<ParsedHttpRequest>> {
+    let mut req_line = String::new();
+    let n = reader.read_line(&mut req_line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if req_line.len() > MAX_HTTP_HEADER_BYTES {
+        bail!("HTTP request line too large");
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        bail!("Malformed HTTP request line");
+    }
+    let method = parts[0].to_string();
+    let target = parts[1];
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+
+    let mut headers = HashMap::new();
+    let mut total_hdr = req_line.len();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        total_hdr += read;
+        if total_hdr > MAX_HTTP_HEADER_BYTES {
+            bail!("HTTP headers too large");
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        bail!("HTTP body exceeds 4 MB limit");
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+
+    Ok(Some(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }))
+}
+
+async fn write_json_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    body: &Value,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(body)?;
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    writer.write_all(header.as_bytes()).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return pct_decode(v).ok();
+            }
+        }
+    }
+    None
+}
+
+async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S,
+    rt: Arc<MobileHostRuntime>,
+) -> Result<()> {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let Some(req) = read_http_request(&mut reader).await? else {
+        return Ok(());
+    };
+
+    let expected = rt.current_token().await;
+    let supplied = req
+        .headers
+        .get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+        write_json_response(
+            &mut write_half,
+            401,
+            "Unauthorized",
+            &json!({ "error": "Invalid or missing pairing token" }),
+        )
+        .await?;
+        let _ = write_half.shutdown().await;
+        return Ok(());
+    }
+
+    let segments: Vec<&str> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    match (req.method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "v1", "info"]) => {
+            let info = rt.info().await;
+            write_json_response(&mut write_half, 200, "OK", &serde_json::to_value(info)?).await?;
+        }
+        ("GET", ["api", "v1", "threads"]) => {
+            let threads = rt.list_threads().await;
+            write_json_response(&mut write_half, 200, "OK", &json!({ "threads": threads })).await?;
+        }
+        ("POST", ["api", "v1", "threads"]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let preset: AppPreset = payload
+                .get("app_preset")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(AppPreset::Chat);
+            let workspace_path = payload
+                .get("workspace_path")
+                .and_then(Value::as_str)
+                .map(String::from);
+            match rt.create_thread(title, preset, workspace_path).await {
+                Ok(detail) => {
+                    write_json_response(
+                        &mut write_half,
+                        201,
+                        "Created",
+                        &serde_json::to_value(detail)?,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", ["api", "v1", "threads", thread_id]) => match rt.thread_detail(thread_id).await {
+            Ok(detail) => {
+                write_json_response(&mut write_half, 200, "OK", &serde_json::to_value(detail)?)
+                    .await?;
+            }
+            Err(err) => {
+                write_json_response(
+                    &mut write_half,
+                    404,
+                    "Not Found",
+                    &json!({ "error": err.to_string() }),
+                )
+                .await?;
+            }
+        },
+        ("POST", ["api", "v1", "threads", thread_id, "messages"]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let enable_thinking = payload
+                .get("enable_thinking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match rt
+                .start_thread_turn(thread_id, prompt, enable_thinking)
+                .await
+            {
+                Ok((turn_id, after_seq)) => {
+                    write_json_response(
+                        &mut write_half,
+                        202,
+                        "Accepted",
+                        &json!({
+                            "thread_id": thread_id,
+                            "turn_id": turn_id,
+                            "status": "running",
+                            "after_seq": after_seq
+                        }),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", ["api", "v1", "threads", thread_id, "events"]) => {
+            let after_seq: u64 = query_param(&req.query, "after")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let (replay, mut rx, current_status) = rt.subscribe_events(thread_id, after_seq).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            write_half.write_all(header.as_bytes()).await?;
+            let mut last_sent = after_seq;
+            for ev in replay {
+                if ev.seq > last_sent {
+                    last_sent = ev.seq;
+                    let frame =
+                        format!("id: {}\nevent: {}\ndata: {}\n\n", ev.seq, ev.kind, ev.data);
+                    write_half.write_all(frame.as_bytes()).await?;
+                }
+            }
+            write_half.flush().await?;
+            if matches!(current_status.as_str(), "running" | "waiting_approval") {
+                let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+                loop {
+                    tokio::select! {
+                        recv = rx.recv() => {
+                            match recv {
+                                Ok(ev) => {
+                                    if ev.seq > last_sent {
+                                        last_sent = ev.seq;
+                                        let frame = format!("id: {}\nevent: {}\ndata: {}\n\n", ev.seq, ev.kind, ev.data);
+                                        if write_half.write_all(frame.as_bytes()).await.is_err()
+                                            || write_half.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                        if ev.kind == "status" {
+                                            let st = ev.data.get("status").and_then(Value::as_str).unwrap_or("");
+                                            if matches!(st, "done" | "error" | "idle") {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        _ = keepalive.tick() => {
+                            if write_half.write_all(b": ping\n\n").await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("POST", ["api", "v1", "threads", thread_id, "cancel"]) => {
+            let cancelled = rt.cancel_thread(thread_id).await;
+            write_json_response(
+                &mut write_half,
+                200,
+                "OK",
+                &json!({ "cancelled": cancelled }),
+            )
+            .await?;
+        }
+        ("POST", ["api", "v1", "threads", thread_id, "approvals", aid]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let decision = match payload.get("decision").and_then(Value::as_str) {
+                Some("allow_once" | "allow") => ApprovalDecision::AllowOnce,
+                Some("allow_always" | "always") => ApprovalDecision::AllowAlways,
+                _ => ApprovalDecision::Deny,
+            };
+            match rt.resolve_approval(thread_id, aid, decision).await {
+                Ok(()) => {
+                    write_json_response(&mut write_half, 200, "OK", &json!({ "resolved": true }))
+                        .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        404,
+                        "Not Found",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", ["api", "v1", "threads", thread_id, "edits", eid]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+            match rt.resolve_staged_edit(thread_id, eid, action).await {
+                Ok(status) => {
+                    write_json_response(&mut write_half, 200, "OK", &json!({ "status": status }))
+                        .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", ["api", "v1", "schedules"]) => {
+            let schedules = rt.list_schedules().await;
+            write_json_response(
+                &mut write_half,
+                200,
+                "OK",
+                &json!({ "schedules": schedules }),
+            )
+            .await?;
+        }
+        ("POST", ["api", "v1", "schedules"]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let preset: AppPreset = payload
+                .get("app_preset")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(AppPreset::Chat);
+            let workspace_path = payload
+                .get("workspace_path")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let interval_minutes = payload
+                .get("interval_minutes")
+                .and_then(Value::as_u64)
+                .unwrap_or(60);
+            let repeat = payload
+                .get("repeat")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let next_run_at = payload.get("next_run_at").and_then(Value::as_u64);
+            let watch_path = payload
+                .get("watch_path")
+                .and_then(Value::as_str)
+                .map(String::from);
+            match rt
+                .create_schedule(
+                    name,
+                    prompt,
+                    preset,
+                    workspace_path,
+                    interval_minutes,
+                    repeat,
+                    next_run_at,
+                    watch_path,
+                )
+                .await
+            {
+                Ok(sched) => {
+                    write_json_response(
+                        &mut write_half,
+                        201,
+                        "Created",
+                        &serde_json::to_value(sched)?,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("DELETE", ["api", "v1", "schedules", sid]) => match rt.delete_schedule(sid).await {
+            Ok(deleted) => {
+                write_json_response(&mut write_half, 200, "OK", &json!({ "deleted": deleted }))
+                    .await?;
+            }
+            Err(err) => {
+                write_json_response(
+                    &mut write_half,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": err.to_string() }),
+                )
+                .await?;
+            }
+        },
+        ("POST", ["api", "v1", "schedules", sid, "run"]) => {
+            match rt.trigger_schedule(sid, false).await {
+                Ok(thread_id) => {
+                    write_json_response(
+                        &mut write_half,
+                        202,
+                        "Accepted",
+                        &json!({ "thread_id": thread_id, "status": "running" }),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        _ => {
+            write_json_response(
+                &mut write_half,
+                404,
+                "Not Found",
+                &json!({ "error": "Unknown endpoint" }),
+            )
+            .await?;
+        }
+    }
+    let _ = write_half.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("keel_mhost_{label}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn pairing_uri_round_trips_and_rejects_bad_inputs() {
+        let fp = "a".repeat(64);
+        let uri = build_pairing_uri(
+            "Oliver Beelink",
+            &[
+                "https://192.168.1.42:11488".to_string(),
+                "https://100.88.12.5:11488".to_string(),
+            ],
+            &fp,
+            "super_secret_token_12345",
+        );
+        let parsed = parse_pairing_uri(&uri).unwrap();
+        assert_eq!(parsed.host_name, "Oliver Beelink");
+        assert_eq!(parsed.urls.len(), 2);
+        assert_eq!(parsed.fingerprint, fp);
+        assert_eq!(parsed.token, "super_secret_token_12345");
+
+        // Reject HTTP
+        let bad_http = format!(
+            "keelpair://v1?n=PC&u=http%3A%2F%2F127.0.0.1%3A11488&f={fp}&t=super_secret_token_12345"
+        );
+        assert!(parse_pairing_uri(&bad_http).is_err());
+
+        // Reject bad fingerprint length
+        let bad_fp = "keelpair://v1?n=PC&u=https%3A%2F%2F127.0.0.1%3A11488&f=deadbeef&t=super_secret_token_12345";
+        assert!(parse_pairing_uri(bad_fp).is_err());
+    }
+
+    #[test]
+    fn qr_renders_svg_and_terminal() {
+        let fp = "b".repeat(64);
+        let uri = build_pairing_uri(
+            "Beelink",
+            &["https://192.168.1.42:11488".into()],
+            &fp,
+            "abcdef0123456789abcdef",
+        );
+        let svg_out = render_qr_svg(&uri).unwrap();
+        assert!(svg_out.contains("<svg"));
+        let term = render_qr_terminal(&uri).unwrap();
+        assert!(term.lines().count() > 10);
+    }
+
+    #[test]
+    fn identity_persists_and_rotates_token_outside_config() {
+        let dir = temp_dir("ident");
+        let id1 = load_or_create_identity(&dir, &["127.0.0.1".into()]).unwrap();
+        assert_eq!(id1.fingerprint.len(), 64);
+        assert!(id1.token.len() >= 32);
+
+        let id2 = load_or_create_identity(&dir, &["127.0.0.1".into()]).unwrap();
+        assert_eq!(id1.fingerprint, id2.fingerprint);
+        assert_eq!(id1.token, id2.token);
+
+        let new_tok = rotate_host_token(&dir).unwrap();
+        assert_ne!(new_tok, id1.token);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_hash_detects_file_changes_at_zero_tokens() {
+        let dir = temp_dir("watch");
+        let f = dir.join("notes.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let h1 = compute_watch_hash(&dir).unwrap();
+        let h2 = compute_watch_hash(&dir).unwrap();
+        assert_eq!(h1, h2);
+        std::fs::write(&f, "hello world!").unwrap();
+        let h3 = compute_watch_hash(&dir).unwrap();
+        assert_ne!(h1, h3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pinned_tls_host_serves_info_threads_sse_and_schedules() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a minimal mock OpenAI SSE server on loopback
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = mock_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let sse = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Connection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Beelink!\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let _ = s.write_all(sse.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("live");
+        let cfg = Arc::new(Mutex::new(DesktopConfig::default()));
+        let rt = Arc::new(Mutex::new(RuntimeManager::default()));
+        let handle = start_mobile_host(
+            "127.0.0.1:0".parse().unwrap(),
+            dir.clone(),
+            cfg,
+            rt,
+            Some(EndpointOverride {
+                base_url: format!("http://127.0.0.1:{mock_port}/v1"),
+                model_name: "Inkling 2 Mini".to_string(),
+                model_id: Some("inkling-2-mini".to_string()),
+                api_key: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let status = handle.status().await;
+        let bundle = parse_pairing_uri(status.pairing_uri.as_deref().unwrap()).unwrap();
+        assert_eq!(bundle.fingerprint, handle.fingerprint);
+
+        // Pin the exact self-signed cert in reqwest so TLS verification passes
+        let cert = reqwest::Certificate::from_der(
+            &std::fs::read(dir.join("secrets/mobile_host_cert.der")).unwrap(),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(cert)
+            .build()
+            .unwrap();
+        let base = format!("https://127.0.0.1:{}", handle.port);
+
+        // Unauthorized rejected
+        let unauth = client
+            .get(format!("{base}/api/v1/info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // Authorized /info
+        let info: HostInfoResponse = client
+            .get(format!("{base}/api/v1/info"))
+            .bearer_auth(&bundle.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info.model_name, "Inkling 2 Mini");
+
+        // Create thread
+        let thread: HostThreadDetail = client
+            .post(format!("{base}/api/v1/threads"))
+            .bearer_auth(&bundle.token)
+            .json(&json!({ "title": "Test thread", "app_preset": "chat" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Dispatch async message
+        let send_resp = client
+            .post(format!("{base}/api/v1/threads/{}/messages", thread.id))
+            .bearer_auth(&bundle.token)
+            .json(&json!({ "prompt": "Say hi", "enable_thinking": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_resp.status(), 202);
+
+        // Stream SSE events with replay from 0
+        let sse_text = client
+            .get(format!(
+                "{base}/api/v1/threads/{}/events?after=0",
+                thread.id
+            ))
+            .bearer_auth(&bundle.token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(sse_text.contains("event: text"));
+        assert!(sse_text.contains("Beelink!"));
+        assert!(sse_text.contains("event: done"));
+
+        // Verify persisted thread detail
+        let detail: HostThreadDetail = client
+            .get(format!("{base}/api/v1/threads/{}", thread.id))
+            .bearer_auth(&bundle.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail.status, "done");
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(detail.messages[1].content, "Hello from Beelink!");
+
+        // Schedule CRUD + zero-token watch check
+        let watch_dir = dir.join("watched");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::write(watch_dir.join("a.txt"), "v1").unwrap();
+        let sched: HostSchedule = client
+            .post(format!("{base}/api/v1/schedules"))
+            .bearer_auth(&bundle.token)
+            .json(&json!({
+                "name": "Watch folder",
+                "prompt": "Check changes",
+                "app_preset": "chat",
+                "interval_minutes": 30,
+                "repeat": true,
+                "watch_path": watch_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sched.name, "Watch folder");
+
+        let del = client
+            .delete(format!("{base}/api/v1/schedules/{}", sched.id))
+            .bearer_auth(&bundle.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), 200);
+
+        handle.stop();
+        mock_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

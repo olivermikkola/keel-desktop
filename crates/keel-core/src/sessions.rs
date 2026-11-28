@@ -38,10 +38,20 @@ pub struct DesktopConfig {
     /// How much of the model sits on the graphics chip: `auto`, `full`, or `partial`.
     #[serde(default = "default_auto_choice")]
     pub graphics_share: String,
+    /// Optional local HTTPS host for pairing Keel Mobile via QR code.
+    #[serde(default)]
+    pub mobile_host_enabled: bool,
+    /// Port for the Keel Mobile local HTTPS host (default 11488).
+    #[serde(default = "default_mobile_host_port")]
+    pub mobile_host_port: u16,
 }
 
 fn default_auto_choice() -> String {
     "auto".to_string()
+}
+
+fn default_mobile_host_port() -> u16 {
+    crate::mobile_host::DEFAULT_MOBILE_HOST_PORT
 }
 
 impl Default for DesktopConfig {
@@ -64,6 +74,8 @@ impl Default for DesktopConfig {
             context_window: 0,
             run_where: default_auto_choice(),
             graphics_share: default_auto_choice(),
+            mobile_host_enabled: false,
+            mobile_host_port: default_mobile_host_port(),
         }
     }
 }
