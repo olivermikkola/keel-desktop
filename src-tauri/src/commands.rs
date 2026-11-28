@@ -54,6 +54,7 @@ pub struct AppState {
     pub initial_workspace: Option<String>,
     pub config: Arc<Mutex<DesktopConfig>>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
+    pub mobile_host: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>>,
     pub approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub always_allowed: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
@@ -2579,7 +2580,7 @@ pub async fn run_document_check(
         question.validate().map_err(|e| e.to_string())?;
     }
 
-    let mut batch = state.document_check.begin(run_id)?;
+    let mut batch = state.document_check.begin(run_id.clone())?;
     let documents: Vec<_> = documents
         .into_iter()
         .map(keel_core::decide::CheckDocumentInput::into_readable)
@@ -2612,8 +2613,9 @@ pub async fn run_document_check(
         None
     };
 
-    let mut results = Vec::with_capacity(documents.len());
-    for document in documents {
+    let document_total = documents.len();
+    let mut results = Vec::with_capacity(document_total);
+    for (document_index, document) in documents.into_iter().enumerate() {
         let doc = match document {
             Ok(doc) => doc,
             Err(result) => {
@@ -2625,7 +2627,20 @@ pub async fn run_document_check(
             keel_core::decide::split_document_chunks(&doc.text, keel_core::decide::MAX_CHUNK_CHARS);
         let mut answers = Vec::with_capacity(questions.len());
         let mut doc_error = None;
-        for question in &questions {
+        for (question_index, question) in questions.iter().enumerate() {
+            if batch.is_stopped() {
+                return Ok(None);
+            }
+            let _ = app.emit(
+                "keel://document-check-progress",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "document_index": document_index + 1,
+                    "document_total": document_total,
+                    "question_index": question_index + 1,
+                    "question_total": questions.len(),
+                }),
+            );
             let base_url = base_url.as_str();
             let model_name = model_name.as_str();
             let api_key = api_key.as_deref();
@@ -3134,6 +3149,177 @@ pub async fn run_audio_tts(
     run_audio_tts_prepared(&state, text, output_path).await
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateHostScheduleInput {
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub app_preset: AppPreset,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default = "default_sched_interval")]
+    pub interval_minutes: u64,
+    #[serde(default = "default_sched_repeat")]
+    pub repeat: bool,
+    #[serde(default)]
+    pub next_run_at: Option<u64>,
+    #[serde(default)]
+    pub watch_path: Option<String>,
+}
+
+fn default_sched_interval() -> u64 {
+    60
+}
+
+fn default_sched_repeat() -> bool {
+    true
+}
+
+#[tauri::command]
+pub async fn get_mobile_host_status(
+    state: State<'_, AppState>,
+) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+    let guard = state.mobile_host.lock().await;
+    if let Some(ref handle) = *guard {
+        Ok(handle.status().await)
+    } else {
+        let port = state.config.lock().await.mobile_host_port;
+        Ok(keel_core::mobile_host::stopped_status(port, None))
+    }
+}
+
+#[tauri::command]
+pub async fn set_mobile_host_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+    let chosen_port = {
+        let mut cfg = state.config.lock().await;
+        if let Some(p) = port.filter(|&p| p >= 1024) {
+            cfg.mobile_host_port = p;
+        } else if cfg.mobile_host_port == 0 {
+            cfg.mobile_host_port = keel_core::mobile_host::DEFAULT_MOBILE_HOST_PORT;
+        }
+        cfg.mobile_host_enabled = enabled;
+        save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+        cfg.mobile_host_port
+    };
+
+    let mut guard = state.mobile_host.lock().await;
+    if !enabled {
+        if let Some(handle) = guard.take() {
+            handle.stop();
+        }
+        return Ok(keel_core::mobile_host::stopped_status(chosen_port, None));
+    }
+
+    if let Some(ref existing) = *guard {
+        if existing.port == chosen_port {
+            return Ok(existing.status().await);
+        }
+        if let Some(old) = guard.take() {
+            old.stop();
+        }
+    }
+
+    let bind: std::net::SocketAddr = ([0, 0, 0, 0], chosen_port).into();
+    let handle = keel_core::mobile_host::start_mobile_host(
+        bind,
+        state.data_dir.clone(),
+        Arc::clone(&state.config),
+        Arc::clone(&state.runtime),
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let status = handle.status().await;
+    *guard = Some(handle);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn rotate_mobile_host_token(
+    state: State<'_, AppState>,
+) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+    let guard = state.mobile_host.lock().await;
+    if let Some(ref handle) = *guard {
+        handle.rotate_token().await.map_err(|e| e.to_string())
+    } else {
+        let _ = keel_core::mobile_host::rotate_host_token(&state.data_dir)
+            .map_err(|e| e.to_string())?;
+        let port = state.config.lock().await.mobile_host_port;
+        Ok(keel_core::mobile_host::stopped_status(port, None))
+    }
+}
+
+#[tauri::command]
+pub async fn list_host_schedules(
+    state: State<'_, AppState>,
+) -> Result<Vec<keel_core::mobile_host::HostSchedule>, String> {
+    let guard = state.mobile_host.lock().await;
+    if let Some(ref handle) = *guard {
+        Ok(handle.runtime.list_schedules().await)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn create_host_schedule(
+    state: State<'_, AppState>,
+    input: CreateHostScheduleInput,
+) -> Result<keel_core::mobile_host::HostSchedule, String> {
+    let guard = state.mobile_host.lock().await;
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| "Turn on Connect Keel Mobile first to add 24/7 schedules.".to_string())?;
+    handle
+        .runtime
+        .create_schedule(
+            input.name,
+            input.prompt,
+            input.app_preset,
+            input.workspace_path,
+            input.interval_minutes,
+            input.repeat,
+            input.next_run_at,
+            input.watch_path,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_host_schedule(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let guard = state.mobile_host.lock().await;
+    let Some(ref handle) = *guard else {
+        return Ok(false);
+    };
+    handle
+        .runtime
+        .delete_schedule(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn trigger_host_schedule(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    let guard = state.mobile_host.lock().await;
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| "Turn on Connect Keel Mobile first.".to_string())?;
+    handle
+        .runtime
+        .trigger_schedule(&id, false)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod audio_prepare_pack_vram_wiring {
     use super::*;
@@ -3169,6 +3355,7 @@ mod audio_prepare_pack_vram_wiring {
             initial_workspace: None,
             config: Arc::new(Mutex::new(DesktopConfig::default())),
             runtime: Arc::new(Mutex::new(RuntimeManager::new(19191))),
+            mobile_host: Arc::new(Mutex::new(None)),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             always_allowed: Arc::new(Mutex::new(HashMap::new())),
             active_abort: Arc::new(Mutex::new(None)),

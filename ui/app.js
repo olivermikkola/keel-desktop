@@ -481,6 +481,7 @@ async function init() {
     });
     await events.listen("keel://image-job", () => images.onJob());
     await events.listen("keel://video-job", () => images.onVideoJob());
+    await events.listen("keel://document-check-progress", (ev) => images.onDocumentCheckProgress(ev.payload));
     await events.listen("keel://agent-event", (ev) => handleAgentEvent(ev.payload));
     await events.listen("tauri://drag-enter", () => {
       document.querySelector(".models-drop-zone")?.classList.add("drop-active");
@@ -3707,6 +3708,85 @@ function openCustomizeModal() {
     };
     renderSettingsUpdate();
     body.appendChild(updateCard);
+
+    const mobileHostCard = document.createElement("div");
+    mobileHostCard.className = "card";
+    mobileHostCard.innerHTML = `<strong>Connect Keel Mobile</strong><p class="muted">Loading pairing status…</p>`;
+    body.appendChild(mobileHostCard);
+    const renderMobileHostCard = async () => {
+      try {
+        const st = await invoke("get_mobile_host_status");
+        const urlsHtml = (st.urls || [])
+          .map((u) => `<code style="display:inline-block;margin-right:6px">${escapeHtml(u)}</code>`)
+          .join("");
+        const qrBlock =
+          st.running && st.qr_svg
+            ? `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:10px 0">
+                <div style="background:#fff;padding:10px;border-radius:12px;line-height:0;box-shadow:0 1px 4px rgba(0,0,0,0.12)">${st.qr_svg}</div>
+                <div style="flex:1;min-width:190px;font-size:12.5px">
+                  <p style="margin:0 0 6px">Open <strong>Keel Mobile → Connections → Pair a computer</strong> and scan this QR code.</p>
+                  <p class="muted" style="margin:0 0 6px">Your phone stays free to run its own tiny model while this computer handles heavy or scheduled work in the background.</p>
+                  <div style="margin:6px 0">${urlsHtml}</div>
+                  <div class="muted">Active tasks: ${st.active_turns || 0} · Waiting approval: ${st.pending_approvals || 0} · 24/7 schedules: ${st.schedule_count || 0}</div>
+                </div>
+              </div>`
+            : `<p class="muted">Turn this on to pair your iPhone with a single QR scan. Uses pinned HTTPS on your home Wi-Fi (and Tailscale automatically if installed). Nothing goes through a third-party server.</p>`;
+        mobileHostCard.innerHTML = `
+          <div class="row" style="gap:8px;align-items:center">
+            <strong class="grow">Connect Keel Mobile</strong>
+            <button id="toggle-mobile-host-btn" type="button" class="btn ${st.running ? "" : "btn-primary"} btn-sm">${st.running ? "Turn off" : "Turn on & show QR"}</button>
+          </div>
+          ${qrBlock}
+          ${
+            st.running
+              ? `<div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+                  <button id="copy-mobile-pair-btn" type="button" class="btn btn-sm">Copy pairing link</button>
+                  <button id="rotate-mobile-pair-btn" type="button" class="btn btn-ghost btn-sm">Reset pairing code</button>
+                </div>`
+              : ""
+          }
+        `;
+        mobileHostCard.querySelector("#toggle-mobile-host-btn").onclick = async (ev) => {
+          ev.target.disabled = true;
+          try {
+            await invoke("set_mobile_host_enabled", { enabled: !st.running, port: null });
+            await renderMobileHostCard();
+            showToast(st.running ? "Keel Mobile host turned off." : "Ready to scan from Keel Mobile.");
+          } catch (err) {
+            showToast(friendlyRuntimeError(err));
+            ev.target.disabled = false;
+          }
+        };
+        const copyBtn = mobileHostCard.querySelector("#copy-mobile-pair-btn");
+        if (copyBtn && st.pairing_uri) {
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(st.pairing_uri);
+              showToast("Pairing link copied.");
+            } catch {
+              showToast("Could not access clipboard.");
+            }
+          };
+        }
+        const rotateBtn = mobileHostCard.querySelector("#rotate-mobile-pair-btn");
+        if (rotateBtn) {
+          rotateBtn.onclick = async () => {
+            rotateBtn.disabled = true;
+            try {
+              await invoke("rotate_mobile_host_token");
+              await renderMobileHostCard();
+              showToast("Generated a new pairing code. Previous phones will need to scan again.");
+            } catch (err) {
+              showToast(friendlyRuntimeError(err));
+              rotateBtn.disabled = false;
+            }
+          };
+        }
+      } catch (err) {
+        mobileHostCard.innerHTML = `<strong>Connect Keel Mobile</strong><p class="muted">${escapeHtml(String(err))}</p>`;
+      }
+    };
+    renderMobileHostCard();
 
     const trashCard = document.createElement("div");
     trashCard.className = "card hidden";
