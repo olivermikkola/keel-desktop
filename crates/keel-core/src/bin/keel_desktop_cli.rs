@@ -4,20 +4,102 @@ use keel_core::apps::AppPreset;
 use keel_core::compaction::ChatTurnMessage;
 use keel_core::harnesses::detect_harnesses;
 use keel_core::mcp::McpConfigFile;
+use keel_core::mobile_host::{
+    render_qr_terminal, start_mobile_host, EndpointOverride, DEFAULT_MOBILE_HOST_PORT,
+};
 use keel_core::models::default_catalog;
-use keel_core::runtime::find_llama_server;
+use keel_core::runtime::{find_llama_server, RuntimeManager};
+use keel_core::sessions::{default_config_dir, default_data_dir, load_config};
 use std::collections::HashSet;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "keel-desktop-cli {}\n\nUsage:\n  keel-desktop-cli --info\n  keel-desktop-cli --base-url <url> --model <name> [--workspace <dir>] [--auto-apply] [--auto-approve] <prompt>",
+            "keel-desktop-cli {}\n\nUsage:\n  keel-desktop-cli --info\n  keel-desktop-cli host [--bind 0.0.0.0:11488] [--base-url <url>] [--model <name>] [--data-dir <dir>] [--print-qr-once]\n  keel-desktop-cli --base-url <url> --model <name> [--workspace <dir>] [--auto-apply] [--auto-approve] <prompt>",
             keel_core::version()
         );
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("host") {
+        let mut bind: SocketAddr = format!("0.0.0.0:{DEFAULT_MOBILE_HOST_PORT}").parse()?;
+        let mut base_url: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut data_dir = default_data_dir();
+        let mut print_qr_once = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--bind" => {
+                    i += 1;
+                    if let Some(val) = args.get(i) {
+                        bind = val.parse()?;
+                    }
+                }
+                "--base-url" => {
+                    i += 1;
+                    base_url = args.get(i).cloned();
+                }
+                "--model" => {
+                    i += 1;
+                    model = args.get(i).cloned();
+                }
+                "--data-dir" => {
+                    i += 1;
+                    if let Some(val) = args.get(i) {
+                        data_dir = PathBuf::from(val);
+                    }
+                }
+                "--print-qr-once" => print_qr_once = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let cfg = load_config(&default_config_dir());
+        let endpoint = base_url.map(|url| EndpointOverride {
+            base_url: url,
+            model_name: model.clone().unwrap_or_else(|| "default".to_string()),
+            model_id: model,
+            api_key: None,
+        });
+        let handle = start_mobile_host(
+            bind,
+            data_dir,
+            Arc::new(Mutex::new(cfg)),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            endpoint,
+            None,
+        )
+        .await?;
+        let status = handle.status().await;
+        println!(
+            "Keel Mobile host running on {} (port {})",
+            status.host_name, status.port
+        );
+        for url in &status.urls {
+            println!("  Address: {url}");
+        }
+        println!("  Cert fingerprint: {}", status.fingerprint);
+        if let Some(ref uri) = status.pairing_uri {
+            if let Ok(qr) = render_qr_terminal(uri) {
+                println!("\nScan this QR code in Keel Mobile → Connections → Pair a computer:\n");
+                println!("{qr}");
+            }
+        }
+        if print_qr_once {
+            handle.stop();
+            return Ok(());
+        }
+        println!("Press Ctrl+C to stop.");
+        tokio::signal::ctrl_c().await?;
+        handle.stop();
         return Ok(());
     }
 

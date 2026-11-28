@@ -111,6 +111,16 @@ fn main() {
     }
     let runtime_arc = Arc::new(Mutex::new(runtime));
     let runtime_for_exit = Arc::clone(&runtime_arc);
+    let mobile_host_arc: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>> =
+        Arc::new(Mutex::new(None));
+    let mobile_host_for_exit = Arc::clone(&mobile_host_arc);
+    let mobile_host_for_setup = Arc::clone(&mobile_host_arc);
+    let config_arc = Arc::new(Mutex::new(cfg.clone()));
+    let config_for_setup = Arc::clone(&config_arc);
+    let runtime_for_setup = Arc::clone(&runtime_arc);
+    let data_dir_for_setup = data_dir.clone();
+    let auto_start_mobile_host = !ui_smoke && cfg.mobile_host_enabled;
+    let auto_start_mobile_port = cfg.mobile_host_port;
 
     let state = AppState {
         images: keel_core::images::ImageService::new(&data_dir)
@@ -121,8 +131,9 @@ fn main() {
         config_dir,
         data_dir,
         initial_workspace,
-        config: Arc::new(Mutex::new(cfg)),
+        config: config_arc,
         runtime: runtime_arc,
+        mobile_host: mobile_host_arc,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         always_allowed: Arc::new(Mutex::new(HashMap::new())),
         active_abort: Arc::new(Mutex::new(None)),
@@ -140,6 +151,33 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
+            if auto_start_mobile_host {
+                let port = if auto_start_mobile_port == 0 {
+                    keel_core::mobile_host::DEFAULT_MOBILE_HOST_PORT
+                } else {
+                    auto_start_mobile_port
+                };
+                tauri::async_runtime::spawn(async move {
+                    let bind: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
+                    match keel_core::mobile_host::start_mobile_host(
+                        bind,
+                        data_dir_for_setup,
+                        config_for_setup,
+                        runtime_for_setup,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
+                            *mobile_host_for_setup.lock().await = Some(handle);
+                        }
+                        Err(err) => {
+                            eprintln!("Could not auto-start Keel Mobile host: {err}");
+                        }
+                    }
+                });
+            }
             if ui_smoke {
                 let exit_handle = app.handle().clone();
                 app.listen("keel://native-smoke-result", move |event| {
@@ -276,12 +314,24 @@ fn main() {
             commands::prepare_audio_pack_vram,
             commands::run_audio_stt,
             commands::run_audio_tts,
+            commands::get_mobile_host_status,
+            commands::set_mobile_host_enabled,
+            commands::rotate_mobile_host_token,
+            commands::list_host_schedules,
+            commands::create_host_schedule,
+            commands::delete_host_schedule,
+            commands::trigger_host_schedule,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Keel Desktop");
 
     app.run(move |_handle, event| {
         if let RunEvent::Exit = event {
+            if let Ok(mut mh) = mobile_host_for_exit.try_lock() {
+                if let Some(h) = mh.take() {
+                    h.stop();
+                }
+            }
             if let Ok(mut rt) = runtime_for_exit.try_lock() {
                 rt.stop_sync();
             } else {
