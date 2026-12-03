@@ -1632,13 +1632,12 @@ function handleAgentEvent(ev) {
 }
 
 function renderApprovalCard(req) {
-  const cliApproval = appState.session?.app_preset === "code" && appState.bootstrap.config.harness_mode === "keel-cli";
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
       <div><strong>Approval required:</strong> ${escapeHtml(req.summary)}</div>
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
-        ${cliApproval ? "" : '<button id="appr-always" class="btn btn-sm">Allow for this chat</button>'}
+        <button id="appr-always" class="btn btn-sm">Allow for this chat</button>
         <button id="appr-deny" class="btn btn-rust btn-sm">Deny</button>
       </div>
     </div>
