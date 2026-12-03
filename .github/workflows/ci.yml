@@ -63,12 +63,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust tests
         run: cargo test --workspace
-      - name: Smoke-test actual native startup and IPC (Linux)
+      - name: Smoke-test native startup, IPC, and interactive previews (Linux)
         if: runner.os == 'Linux'
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run --auto-servernum timeout 120s cargo run -p keel-desktop -- --ui-smoke-test
+        run: xvfb-run --auto-servernum timeout 120s cargo run -p keel-desktop --features tauri/custom-protocol -- --ui-smoke-test
+      - name: Smoke-test native startup, IPC, and interactive previews
+        if: runner.os != 'Linux'
+        timeout-minutes: 8
+        run: cargo run -p keel-desktop --features tauri/custom-protocol -- --ui-smoke-test
       - name: Build release binaries
         run: cargo build --workspace --release
 

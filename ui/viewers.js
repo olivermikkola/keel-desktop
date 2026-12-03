@@ -1,3 +1,4 @@
+import { mountHtmlPreview } from "./preview.js";
 import { escapeHtml, isStudyChoiceCorrect, parseCsv, parseStudyDeck, renderMarkdown } from "./markdown.js";
 import { parseDiffLines } from "./state.js";
 
@@ -71,7 +72,7 @@ const CODE_EXTENSIONS = new Set([
 
 function injectPrintBridge(html) {
   const bridge =
-    `<script>window.addEventListener("message",function(e){if(e&&e.data&&e.data.keelPrint){window.print();}});</script>`;
+    `<script>window.addEventListener("message",function(e){if(e.source===parent&&e.data&&e.data.keelPrint){window.print();}});</script>`;
   const idx = html.toLowerCase().lastIndexOf("</body>");
   if (idx >= 0) {
     return `${html.slice(0, idx)}${bridge}${html.slice(idx)}`;
@@ -116,7 +117,6 @@ export function renderViewer(container, fileName, content, { onExportHtml } = {}
     const frame = document.createElement("iframe");
     frame.className = "viewer-iframe";
     frame.setAttribute("sandbox", "allow-scripts allow-modals");
-    frame.srcdoc = injectPrintBridge(content);
     printBtn.addEventListener("click", () => {
       try {
         frame.contentWindow?.postMessage({ keelPrint: true }, "*");
@@ -128,6 +128,7 @@ export function renderViewer(container, fileName, content, { onExportHtml } = {}
     bar.appendChild(printBtn);
     container.appendChild(bar);
     container.appendChild(frame);
+    mountHtmlPreview(frame, injectPrintBridge(content));
     return;
   }
 
@@ -284,7 +285,7 @@ export function renderViewer(container, fileName, content, { onExportHtml } = {}
   container.innerHTML = `<div class="viewer-scroll markdown-body">${renderMarkdown(content)}</div>`;
 }
 
-// Sandboxed srcdoc has no workspace URL. Embed referenced local images so generated
+// The sandboxed preview has no workspace URL. Embed referenced local images so generated
 // and workspace assets work in Websites and Slides while preserving the iframe sandbox.
 export async function inlineWorkspaceImages(html, fileName, readImage) {
   const doc = new DOMParser().parseFromString(html, "text/html");

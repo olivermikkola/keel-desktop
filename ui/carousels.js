@@ -1,3 +1,4 @@
+import { mountHtmlPreview } from "./preview.js";
 import { escapeHtml } from "./markdown.js";
 
 /** Moves an item in an array earlier (-1) or later (+1) without mutating input. */
@@ -191,7 +192,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
 
     const frame = host.querySelector("#slides-preview-frame");
     if (frame && state.activePreviewHtml) {
-      frame.srcdoc = state.activePreviewHtml;
+      mountHtmlPreview(frame, state.activePreviewHtml);
     }
 
     host.querySelector("#slides-folder").onclick = selectFolder;

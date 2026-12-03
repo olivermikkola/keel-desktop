@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">
+  <title>Keel artifact preview</title>
+</head>
+<body>
+<script>
+  if (parent !== window) {
+    function receivePreview(event) {
+      if (event.source !== parent || event.data?.type !== "keel:preview-html" || typeof event.data.html !== "string") {
+        return;
+      }
+      window.removeEventListener("message", receivePreview);
+      // The separate, sandboxed document keeps its own policy when its content changes.
+      document.open();
+      document.write(event.data.html);
+      document.close();
+    }
+    window.addEventListener("message", receivePreview);
+    parent.postMessage("keel:preview-ready", "*");
+  }
+</script>
+</body>
+</html>
