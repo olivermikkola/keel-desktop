@@ -2411,3 +2411,6 @@ button:focus:not(:focus-visible) {
   background: var(--bg);
 }
 
+
+.creative-draft-bar .grow { display: grid; min-width: 0; gap: 2px; }
+.creative-draft-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

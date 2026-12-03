@@ -396,6 +396,19 @@ function renderInlineFileSvg() {
   return `<svg class="tool-inline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`;
 }
 
+const CREATIVE_SAVE_LABELS = {
+  websites: "Save page",
+  sheets: "Save spreadsheet",
+  docs: "Save document",
+  study: "Save study cards",
+  slides: "Save presentation",
+};
+
+function previewableDraft(edit, preset = appState.session?.app_preset) {
+  return CREATIVE_SAVE_LABELS[preset] && edit.status === "pending"
+    && typeof edit.new_content === "string" && detectViewerForPreset(preset, [edit.path]);
+}
+
 function renderToolOrEditHtml(tool) {
   const staged = tool.edit_id
     ? (appState.session?.staged_edits || []).find((e) => e.id === tool.edit_id)
@@ -405,14 +418,17 @@ function renderToolOrEditHtml(tool) {
     const plus = staged.added_lines ?? 0;
     const minus = staged.removed_lines ?? 0;
     const isPending = staged.status === "pending";
+    const hasDraft = previewableDraft(staged);
     const statusLabel =
       staged.status === "applied"
         ? "Approved · written to workspace"
         : "Rejected · discarded";
     const footer = isPending
       ? `<div class="inline-edit-footer">
-           <button class="inline-edit-btn reject" ${appState.streaming ? "disabled" : ""} data-edit-reject="${escapeHtml(staged.id)}">Reject</button>
-           <button class="inline-edit-btn approve" ${appState.streaming ? "disabled" : ""} data-edit-approve="${escapeHtml(staged.id)}">Approve</button>
+           <button class="inline-edit-btn reject" ${appState.streaming ? "disabled" : ""} data-edit-reject="${escapeHtml(staged.id)}">${hasDraft ? "Discard" : "Reject"}</button>
+           ${hasDraft
+             ? `<button class="inline-edit-btn approve" data-edit-preview="${escapeHtml(staged.id)}">Preview draft</button>`
+             : `<button class="inline-edit-btn approve" ${appState.streaming ? "disabled" : ""} data-edit-approve="${escapeHtml(staged.id)}">Approve</button>`}
          </div>`
       : `<div class="inline-edit-resolved ${staged.status === "applied" ? "applied" : ""}">
            <span>${statusLabel}</span>
@@ -429,7 +445,9 @@ function renderToolOrEditHtml(tool) {
             ${minus > 0 ? `<span class="diff-minus">-${minus}</span>` : ""}
           </span>
         </summary>
-        <div class="inline-edit-diff-wrap">${renderDiffHtml(staged.diff || "")}</div>
+        ${hasDraft
+          ? `<details class="inline-edit-diff-wrap"><summary>View changes</summary>${renderDiffHtml(staged.diff || "")}</details>`
+          : `<div class="inline-edit-diff-wrap">${renderDiffHtml(staged.diff || "")}</div>`}
         ${footer}
       </details>
     `;
@@ -747,7 +765,8 @@ async function loadSession(id) {
   appState.activeView = modeForPreset(appState.session.app_preset);
   appState.viewerOpen = hasViewerContent();
   appState.viewerTab = appState.activeView === "code" ? "code" : "preview";
-  appState.viewerFile = detectViewerForPreset(appState.session.app_preset, appState.workspaceFiles);
+  const draft = [...appState.session.staged_edits].reverse().find((edit) => previewableDraft(edit));
+  appState.viewerFile = draft?.path || detectViewerForPreset(appState.session.app_preset, appState.workspaceFiles);
   restoreDraft();
   renderAll();
 }
@@ -1752,6 +1771,10 @@ async function sendCurrentPrompt() {
       const latest = appState.session.staged_edits[appState.session.staged_edits.length - 1];
       appState.selectedEditId = latest.id;
       appState.viewerFile = latest.path;
+      if (previewableDraft(latest)) {
+        appState.viewerOpen = true;
+        appState.viewerTab = "preview";
+      }
     }
   } catch (err) {
     els.promptInput.value = prompt;
@@ -1791,7 +1814,8 @@ function renderViewerPane() {
 }
 
 function renderViewerOptions() {
-  const files = appState.workspaceFiles.filter((f) => !f.endsWith("/"));
+  const draftFiles = (appState.session?.staged_edits || []).filter((edit) => previewableDraft(edit)).map((edit) => edit.path);
+  const files = [...new Set([...appState.workspaceFiles.filter((f) => !f.endsWith("/")), ...draftFiles])];
   if (!appState.viewerFile || !files.includes(appState.viewerFile)) {
     appState.viewerFile =
       detectViewerForPreset(appState.session?.app_preset || "general", files) || files[0] || null;
@@ -1815,7 +1839,10 @@ function diffViewCallbacks() {
     onApprove: async (editId, btn) => {
       if (btn) btn.disabled = true;
       try {
-        appState.session = await invoke("apply_staged_edit_cmd", { sessionId: appState.session.id, editId });
+        const sessionId = appState.session.id;
+        const updated = await invoke("apply_staged_edit_cmd", { sessionId, editId });
+        if (appState.session?.id !== sessionId) return;
+        appState.session = updated;
         await refreshWorkspaceFiles();
         renderAll();
       } catch (err) {
@@ -1855,6 +1882,34 @@ async function loadViewerContent() {
   const ws = activeWorkspacePath();
   if (!ws || !appState.viewerFile) {
     renderViewer(els.viewerContent, null, "");
+    return;
+  }
+  const file = appState.viewerFile;
+  const sessionId = appState.session?.id;
+  const draft = appState.viewerTab === "preview" && [...(appState.session?.staged_edits || [])].reverse()
+    .find((edit) => edit.path === file && previewableDraft(edit));
+  if (draft) {
+    const content = /\.html?$/i.test(file)
+      ? await inlineWorkspaceImages(draft.new_content, file, (relPath) =>
+        invoke(relPath.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image", {
+          workspacePath: ws, relPath,
+        }))
+      : draft.new_content;
+    if (appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
+        || !appState.session.staged_edits.some((edit) => edit.id === draft.id && previewableDraft(edit))) return;
+    renderViewer(els.viewerContent, file, content, { draft: true });
+    const bar = document.createElement("div");
+    bar.className = "viewer-toolbar creative-draft-bar";
+    bar.innerHTML = `
+      <div class="grow">
+        <strong>${appState.streaming ? "Draft preview" : "Ready to save"}</strong>
+        <span class="muted" title="${escapeHtml(ws)}">${escapeHtml(shortPath(ws))}/${escapeHtml(file)}</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="save-creative-draft" ${appState.streaming ? "disabled" : ""}>
+        ${CREATIVE_SAVE_LABELS[appState.session.app_preset]}
+      </button>`;
+    bar.querySelector("button").onclick = (event) => diffViewCallbacks().onApprove(draft.id, event.currentTarget);
+    els.viewerContent.prepend(bar);
     return;
   }
   try {
@@ -4217,6 +4272,18 @@ function wireUi() {
         if (editMessage.dataset.retryMessage) await sendCurrentPrompt(); else els.promptInput.focus();
       } catch (err) {
         showToast(friendlyRuntimeError(err));
+      }
+      return;
+    }
+    const previewButton = e.target.closest("[data-edit-preview]");
+    if (previewButton) {
+      const draft = appState.session?.staged_edits.find((edit) => edit.id === previewButton.dataset.editPreview);
+      if (draft && previewableDraft(draft)) {
+        appState.viewerFile = draft.path;
+        appState.selectedEditId = draft.id;
+        appState.viewerOpen = true;
+        appState.viewerTab = "preview";
+        renderViewerPane();
       }
       return;
     }

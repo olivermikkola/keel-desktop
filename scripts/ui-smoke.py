@@ -161,14 +161,19 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  s.messages.push({id:'u'+Date.now(),role:'user',content:args.input.prompt,attachments:args.input.attachments || []});
  let tool_calls=[];
  if(s.app_preset!=='chat') {
- const edit={id:crypto.randomUUID(),path:'brief.md',summary:'Create brief.md',diff:'--- brief.md\n+++ brief.md\n+# Brief',added_lines:1,removed_lines:0,status:'pending'};
+ const edit={id:crypto.randomUUID(),path:'brief.md',summary:'Create brief.md',diff:'--- brief.md\n+++ brief.md\n+# Brief',new_content:'# Brief',added_lines:1,removed_lines:0,status:'pending'};
+ if (s.app_preset==='websites') {
+  Object.assign(edit,{path:'index.html',summary:'Create index.html',diff:'--- /dev/null\n+++ index.html\n+<h1>Moon Bean</h1>',new_content:'<!doctype html><h1>Moon Bean</h1><button onclick="this.textContent=&quot;Sold out&quot;">Open</button>'});
+ }
+ const prior = s.staged_edits.find(e=>e.path===edit.path && e.status==='pending');
+ if (prior) prior.status='discarded';
  s.staged_edits.push(edit);
- tool_calls=[{name:'create_file',arguments:{path:'brief.md'},result:'Staged for review',edit_id:edit.id,is_error:false}];
+ tool_calls=[{name:'create_file',arguments:{path:edit.path},result:'Staged for review',edit_id:edit.id,is_error:false}];
  emit('keel://agent-event',{type:'staged_edit_added',edit});
  }
  s.messages.push({id:'a'+Date.now(),role:'assistant',content:'Ready to help.',tool_calls});s.title=args.input.prompt;
  result=s;break;}
- case 'apply_staged_edit_cmd': {const s=sessions.find(s=>s.id===args.sessionId);s.staged_edits.find(e=>e.id===args.editId).status='applied'; files.push('brief.md');fileContent['brief.md']='# Brief';result=s;break;}
+ case 'apply_staged_edit_cmd': {const s=sessions.find(s=>s.id===args.sessionId);const edit=s.staged_edits.find(e=>e.id===args.editId);edit.status='applied';files.push(edit.path);fileContent[edit.path]=edit.new_content;result=s;break;}
  case 'create_code_worktree': {const s=sessions.find(s=>s.id===args.sessionId);s.code_checkout={original:s.workspace_path,isolated:'/test/worktrees/'+s.id,base:'deadbeef12345678'};s.applied_code_patch=null;s.last_code_test=null;result=s;break;}
  case 'review_code_worktree': {result={paths:['calc.py','test_calc.py'],diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-return a - b\n+return a + b\n'};break;}
  case 'run_code_test': {const s=sessions.find(s=>s.id===args.sessionId);const pass=!args.command.includes('fail');s.last_code_test={command:args.command,exit_code:pass?0:1,output:pass?'2 passed':'1 failed',passed:pass};result=s;break;}
@@ -366,6 +371,16 @@ async def first_run(browser, port):
     await page.screenshot(path=str(OUTPUT / 'first-run-creation.png'))
     await page.locator('#send-btn').click()
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='send_message'&&c.args.input.prompt==='Make a moon cafe page'&&c.args.input.workspace_path==='/test/Creations/Web Pages demo')")
+    draft = page.frame_locator('.viewer-iframe')
+    await draft.get_by_role('heading', name='Moon Bean', exact=True).wait_for()
+    await draft.get_by_role('button', name='Open', exact=True).click()
+    await draft.get_by_role('button', name='Sold out', exact=True).wait_for()
+    assert await page.get_by_role('button', name='Export HTML', exact=True).count() == 0
+    assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='apply_staged_edit_cmd')")
+    await page.screenshot(path=str(OUTPUT / 'first-run-interactive-draft.png'))
+    await page.get_by_role('button', name='Save page', exact=True).click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='apply_staged_edit_cmd')")
+    await page.get_by_role('button', name='Export HTML', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
 
