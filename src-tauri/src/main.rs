@@ -116,6 +116,12 @@ fn main() {
         .map(|p| p.join("data"))
         .unwrap_or_else(default_data_dir);
     let mut cfg = load_config(&config_dir);
+    let keel_cli_available = keel_core::harnesses::detect_harnesses()
+        .iter()
+        .any(|harness| harness.id == "keel-cli" && harness.available);
+    if cfg.adopt_keel_cli_if_unpinned(keel_cli_available) {
+        let _ = keel_core::sessions::save_config(&config_dir, &cfg);
+    }
     if let Some(ref ws) = initial_workspace {
         cfg.recent_workspaces.retain(|w| w != ws);
         cfg.recent_workspaces.insert(0, ws.clone());

@@ -25,6 +25,9 @@ pub struct DesktopConfig {
     pub custom_instructions: String,
     pub auto_apply_edits: bool,
     pub harness_mode: String,
+    /// Set when the person chooses an engine, or after the first switch to an installed Keel CLI.
+    #[serde(default)]
+    pub harness_pinned: bool,
     pub custom_model_paths: HashMap<String, String>,
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
@@ -68,6 +71,7 @@ impl Default for DesktopConfig {
             custom_instructions: String::new(),
             auto_apply_edits: false,
             harness_mode: "keel".to_string(),
+            harness_pinned: false,
             custom_model_paths: HashMap::new(),
             recent_workspaces: Vec::new(),
             trusted_mcp_workspaces: Vec::new(),
@@ -94,6 +98,17 @@ impl DesktopConfig {
         self.trusted_mcp_workspaces
             .iter()
             .any(|item| item == &key || item == raw.as_ref())
+    }
+
+    /// Code's canonical engine is the Keel CLI. An unpinned built-in choice moves
+    /// there once, when `keel` is installed. A later Settings choice stays put.
+    pub fn adopt_keel_cli_if_unpinned(&mut self, cli_available: bool) -> bool {
+        if self.harness_pinned || !cli_available || self.harness_mode != "keel" {
+            return false;
+        }
+        self.harness_mode = "keel-cli".to_string();
+        self.harness_pinned = true;
+        true
     }
 
     pub fn set_mcp_workspace_trusted(&mut self, workspace: &Path, trusted: bool) {
@@ -442,7 +457,13 @@ mod tests {
             r#"{"selected_model_id":"lfm3-1.7b","external_base_url":null,"external_model_name":null,"llama_server_path":"/kept/llama-server","custom_instructions":"","auto_apply_edits":false,"harness_mode":"keel","custom_model_paths":{},"recent_workspaces":[]}"#,
         )
         .unwrap();
-        let loaded = load_config(&dir);
+        let mut loaded = load_config(&dir);
+        assert!(!loaded.harness_pinned);
+        assert!(loaded.adopt_keel_cli_if_unpinned(true));
+        assert_eq!(loaded.harness_mode, "keel-cli");
+        assert!(!loaded.adopt_keel_cli_if_unpinned(true));
+        loaded.harness_mode = "keel".into();
+        assert!(!loaded.adopt_keel_cli_if_unpinned(true));
         assert_eq!(loaded.selected_model_id, "lfm3-1.7b");
         assert_eq!(loaded.run_where, "auto");
         assert_eq!(loaded.graphics_share, "auto");

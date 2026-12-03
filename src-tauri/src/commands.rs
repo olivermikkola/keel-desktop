@@ -1963,6 +1963,7 @@ pub async fn save_customize_settings(
     cfg.custom_instructions = update.custom_instructions;
     cfg.auto_apply_edits = update.auto_apply_edits;
     cfg.harness_mode = update.harness_mode;
+    cfg.harness_pinned = true;
     cfg.llama_server_path = update.llama_server_path.filter(|s| !s.trim().is_empty());
     if let Some(ctx) = update.context_window {
         cfg.context_window = if ctx == 0 { 0 } else { ctx.clamp(2048, 32768) };
