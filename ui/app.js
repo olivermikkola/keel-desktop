@@ -884,11 +884,13 @@ async function exportKeelSessionLog() {
 }
 
 function renderHomeView() {
+  const request = appState.streaming && [...(appState.session?.messages || [])].reverse()
+    .find((message) => message.role === "user");
   renderHome(els.viewHome, {
     sessions: appState.bootstrap?.sessions || [],
     activeRun: appState.streaming && appState.session ? {
       id: appState.session.id,
-      title: appState.session.title,
+      title: request?.content.replace(/\s+/g, " ").trim().slice(0, 100) || appState.session.title,
       needsApproval: !!els.approvalSlot.childElementCount,
     } : null,
     open: (id) => appState.streaming && id === appState.session.id
