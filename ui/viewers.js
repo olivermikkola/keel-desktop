@@ -80,7 +80,7 @@ function injectPrintBridge(html) {
   return `${html}\n${bridge}`;
 }
 
-export function renderViewer(container, fileName, content, { onExportHtml } = {}) {
+export function renderViewer(container, fileName, content, { onExportHtml, draft = false } = {}) {
   if (!fileName) {
     container.innerHTML = `<div class="viewer-empty">No previewable file found in this workspace yet. Ask Keel to create one, or pick a file from the dropdown above.</div>`;
     return;
@@ -126,7 +126,7 @@ export function renderViewer(container, fileName, content, { onExportHtml } = {}
     });
     bar.appendChild(downloadBtn);
     bar.appendChild(printBtn);
-    container.appendChild(bar);
+    if (!draft) container.appendChild(bar);
     container.appendChild(frame);
     mountHtmlPreview(frame, injectPrintBridge(content));
     return;

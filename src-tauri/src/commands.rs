@@ -230,6 +230,27 @@ pub async fn prepare_sample_workspace(state: State<'_, AppState>) -> Result<Stri
 }
 
 #[tauri::command]
+pub async fn prepare_creation_workspace(
+    state: State<'_, AppState>,
+    preset: AppPreset,
+) -> Result<String, String> {
+    let title = match preset {
+        AppPreset::Websites
+        | AppPreset::Sheets
+        | AppPreset::Docs
+        | AppPreset::Study
+        | AppPreset::Slides => preset.title(),
+        _ => return Err("Choose what you want to make first.".into()),
+    };
+    let projects = state.data_dir.join("Creations");
+    std::fs::create_dir_all(&projects).map_err(|error| error.to_string())?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let folder = projects.join(format!("{title} {}", &id[..8]));
+    std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+    Ok(folder.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub async fn set_workspace_folder(
     state: State<'_, AppState>,
     path: String,

@@ -90,27 +90,27 @@ impl AppPreset {
             ],
             AppPreset::Websites => &[
                 "Make a one-page site for a local cafe, open weekdays 8-16",
-                "Make a clean product landing page with dark mode",
+                "Make a neon website for Moon Bean, a cafe on the moon that opens at midnight",
                 "Make a simple interactive to-do list page",
             ],
             AppPreset::Sheets => &[
                 "Make a monthly budget table with rent, food, transport, and savings",
-                "Which row in my spreadsheet has the highest total?",
-                "Summarize my spreadsheet data by category",
+                "Build a grocery budget for a weekend camping trip",
+                "Make a simple weekly workout tracker",
             ],
             AppPreset::Docs => &[
                 "Write a one-page project brief",
-                "Turn my notes into a structured report",
-                "Write a clear summary document for this folder",
+                "Draft a friendly invite for a game night",
+                "Write a one-page plan for a neighborhood book swap",
             ],
             AppPreset::Study => &[
-                "Make flashcards from the notes in this folder",
+                "Make 8 flashcards about the parts of a plant",
                 "Quiz me with 5 multiple-choice questions about the solar system",
                 "Make 10 flashcards of Finnish phrases for traveling",
             ],
             AppPreset::Slides => &[
                 "Make a 5-slide pitch deck for a neighborhood bakery",
-                "Turn my notes into a 6-slide presentation",
+                "Make a 6-slide deck about a weekend art festival",
                 "Make a short slide deck explaining how solar panels work",
             ],
         }
@@ -205,7 +205,7 @@ impl AppPreset {
                 "You are Keel, a local AI agent working inside the user's selected workspace folder. Inspect files before editing them. Keep changes minimal and accurate. Propose edits with propose_edit or create_file, and only request run_shell when compiling, testing, or running a command is genuinely needed. Use web_search only when public documentation or current facts are required; it needs user approval."
             }
             AppPreset::Websites => {
-                "This chat is the Websites app. Use list_files to find existing assets/ PNGs; reference them with relative img src paths when appropriate. Build what the user asks as a self-contained web page in index.html (with inline CSS and JavaScript unless separate files are requested). Keep the layout responsive and clean, with real content instead of placeholders, and avoid external network fonts or CDN scripts so it previews reliably offline. To update an existing page, read it first and use propose_edit."
+                "This chat is the Websites app. Use list_files to find existing assets/ PNGs; reference them with relative img src paths when appropriate. Build what the user asks as a self-contained web page in index.html (with inline CSS and JavaScript unless separate files are requested). Keep the layout responsive and clean, with real content instead of placeholders, and avoid external network fonts or CDN scripts so it previews reliably offline. To update an existing page, read it first and use propose_edit. If the tool says the file is staged, tell the user there is a draft to preview and save."
             }
             AppPreset::Sheets => {
                 "This chat is the Sheets app. Work with CSV tables in the workspace. To answer questions about a .csv file, query it with run_sql (for example SELECT * FROM \"sales.csv\") and report exact numbers from the result. When asked to create or update a table, write a .csv file using create_file or propose_edit with a header row first, quoting any field containing commas."

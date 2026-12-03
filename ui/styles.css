@@ -345,7 +345,7 @@ body {
 /* 5 Circular App Icons */
 .apps-circle-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
   padding: 6px 0;
   border-top: 1px solid var(--border);
@@ -2411,3 +2411,6 @@ button:focus:not(:focus-visible) {
   background: var(--bg);
 }
 
+
+.creative-draft-bar .grow { display: grid; min-width: 0; gap: 2px; }
+.creative-draft-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -343,6 +343,7 @@ fn main() {
             commands::export_document_check_csv,
             commands::pick_workspace_folder,
             commands::prepare_sample_workspace,
+            commands::prepare_creation_workspace,
             commands::set_workspace_folder,
             commands::list_workspace_files_cmd,
             commands::read_workspace_file_raw,
