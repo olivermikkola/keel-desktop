@@ -302,6 +302,7 @@ fn main() {
             productivity::save_project,
             productivity::get_project,
             productivity::list_library,
+            productivity::reveal_library_file,
             productivity::delete_project,
             productivity::search_threads,
             productivity::update_thread,

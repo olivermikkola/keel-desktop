@@ -213,7 +213,18 @@ export function createEveryday(api) {
       <input id="library-search" class="input" placeholder="Search your documents, pictures, videos, or files…" aria-label="Search library" value="${safe(query)}"/>
       <div class="library-grid">${filtered.map((item, index) => {
         const isVideo = libraryCategoryFor(item) === "videos";
-        return `<button class="library-card" data-library-index="${index}"><span class="capability-badge">${safe(libraryBadgeLabel(item))}</span><strong>${safe(item.name)}</strong><span class="muted mono">${safe(item.workspace_path)}</span><span class="library-open">${isVideo ? "Play video ↗" : "Open ↗"}</span></button>`;
+        const missing = item.available === false;
+        return `<article class="library-card" data-library-index="${index}">
+          <span class="capability-badge">${safe(libraryBadgeLabel(item))}</span>
+          <strong>${safe(item.name)}</strong>
+          <span class="muted mono">${safe(item.workspace_path)}</span>
+          ${missing ? '<span class="muted">File moved or missing</span>' : ""}
+          <div class="row library-card-actions">
+            ${missing ? "" : `<button class="btn btn-sm" data-library-open>${isVideo ? "Play video" : "Open"}</button>`}
+            ${item.conversation_id ? `<button class="btn btn-sm btn-ghost" data-library-conversation title="${safe(item.conversation_title || "")}">Conversation</button>` : ""}
+            <button class="btn btn-sm btn-ghost" data-library-reveal>${missing ? "Open folder" : "Show file"}</button>
+          </div>
+        </article>`;
       }).join("") || '<div class="image-empty"><p>Nothing matches yet.</p><p class="muted">Create a document in Work, or make pictures, videos, and slides in Apps.</p></div>'}</div>`;
       container.querySelectorAll("[data-library-cat]").forEach((btn) => {
         btn.onclick = () => { activeCategory = btn.dataset.libraryCat; draw(query); };
@@ -225,10 +236,18 @@ export function createEveryday(api) {
         input.focus();
         input.setSelectionRange(position, position);
       };
-      container.querySelectorAll("[data-library-index]").forEach((button) => {
+      container.querySelectorAll("[data-library-index]").forEach((card) => {
+        const item = filtered[Number(card.dataset.libraryIndex)];
+        card.querySelector("[data-library-reveal]").onclick = () => {
+          invoke("reveal_library_file", { workspacePath: item.workspace_path, relPath: item.path })
+            .catch((error) => toast(String(error)));
+        };
+        const conversation = card.querySelector("[data-library-conversation]");
+        if (conversation) conversation.onclick = () => api.openConversation(item.conversation_id)
+          .catch((error) => toast(String(error)));
+        const button = card.querySelector("[data-library-open]");
+        if (!button) return;
         button.onclick = () => {
-          const item = filtered[Number(button.dataset.libraryIndex)];
-          if (!item) return;
           if (libraryCategoryFor(item) === "videos") {
             modal(item.name, (body) => {
               body.innerHTML = `<video id="lib-video-player" class="generated-image" controls playsinline style="max-height:460px;background:#000"></video><p class="muted mono">${safe(item.workspace_path)}/${safe(item.path)}</p><div class="row" style="gap:8px"><button id="lib-copy-path" class="btn btn-sm">Copy file path</button></div>`;
@@ -242,7 +261,7 @@ export function createEveryday(api) {
             });
             return;
           }
-          api.openArtifact(item);
+          api.openArtifact(item).catch((error) => toast(String(error)));
         };
       });
     };

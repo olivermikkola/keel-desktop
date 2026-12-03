@@ -134,7 +134,18 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  }
  case 'list_trashed_threads':result=[];break;
  case 'empty_trash':result=null;break;
- case 'list_library':result=files.map(path=>({id:path,name:path,path,kind:path.split('.').pop(),workspace_path:'/test/project',project_id:projects[0]?.id || null,updated_at:Date.now()/1000}));break;
+ case 'list_library': {
+  const project_id=projects[0]?.id || null;
+  const source=sessions.find(s=>s.staged_edits.some(e=>e.status==='applied'));
+  const origin={conversation_id:source?.id || null,conversation_title:source?.title || null};
+  window.__test.libraryConversation=origin.conversation_id;
+  result=[
+   ...[...new Set(files)].map(path=>({id:path,name:path,path,kind:path.split('.').pop(),workspace_path:'/test/project',project_id,available:true,...origin})),
+   ...(window.__photoSlides||[]).map(d=>({id:d.id,name:d.title,path:d.html_path,kind:'slides',workspace_path:d.workspace_path,project_id,available:true})),
+   {id:'moved',name:'Moved page',path:'moved.html',kind:'html',workspace_path:'/test/project',project_id,available:false,...origin}
+  ];break;
+ }
+ case 'reveal_library_file':result=null;break;
  case 'get_setup_plan':result={memory_bytes:17179869184,runtime_path:null,runtime_asset:{bytes:20000000},recommended_model:{id:'test',name:'Recommended model',detail:'A balanced local assistant',bytes:1000000000}};break;
  case 'setup_local_ai':runtime={...runtime,state:'running',active_model_id:'test'};result=runtime;break;
  case 'pick_workspace_folder':result=window.__test.cancelPicker ? null : '/test/project';break;
@@ -705,7 +716,21 @@ async def main(port):
 
         await page.locator('[data-view=library]').click()
         await page.locator('.library-card').first.wait_for()
+        missing = page.locator('.library-card').filter(has_text='Moved page')
+        await missing.get_by_text('File moved or missing', exact=True).wait_for()
+        assert await missing.locator('[data-library-open]').count() == 0
+        await missing.get_by_role('button', name='Open folder').click()
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='reveal_library_file'&&c.args.relPath==='moved.html')")
         await page.screenshot(path=str(OUTPUT / 'library.png'))
+        deck = page.locator('.library-card').filter(has_text='Your big headline')
+        await deck.get_by_role('button', name='Open', exact=True).click()
+        await page.locator('#slides-preview-frame').wait_for()
+        await page.wait_for_function("window.__test.calls.filter(c=>c.cmd==='read_photo_slides_html').length>=2")
+        await page.locator('[data-view=library]').click()
+        origin = page.locator('.library-card').filter(has_text='brief.md')
+        await origin.get_by_role('button', name='Conversation', exact=True).click()
+        await page.wait_for_function("window.__test.calls.filter(c=>c.cmd==='load_session_cmd').at(-1)?.args.id===window.__test.libraryConversation")
+        await page.locator('.inline-edit-card summary').first.wait_for()
         await page.locator('[data-view=connectors]').click()
         await page.locator('#conn-pick-ws').wait_for()
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='refresh_mcp_servers')")
