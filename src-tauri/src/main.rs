@@ -365,6 +365,9 @@ fn main() {
             if let Ok(mut rt) = runtime_for_exit.try_lock() {
                 rt.stop_sync();
             } else {
+                // A message may still be starting the runner and holding the lock.
+                // Kill the noted pid now so quitting frees the GPU either way.
+                keel_core::runtime::kill_noted_runner();
                 let rt_arc = runtime_for_exit.clone();
                 tauri::async_runtime::block_on(async move {
                     if let Ok(mut rt) =
