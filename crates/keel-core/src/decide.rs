@@ -266,22 +266,31 @@ pub fn parse_check_answer(raw: &str, question: &CheckQuestion, chunk_text: &str)
         part: None,
         total_parts: 1,
     };
-    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
-    let mut field = |name: &str| {
-        let (label, value) = lines.next()?.split_once(':')?;
-        label
+    let mut raw_answer = None;
+    let mut raw_confidence = None;
+    let mut evidence = None;
+    for line in body.lines() {
+        let line = line
             .trim()
-            .eq_ignore_ascii_case(name)
-            .then_some(value.trim())
-    };
+            .trim_start_matches(['-', '*', '#', '>', '`', ' ']);
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let label = label.trim().trim_matches(['*', '_', '`']);
+        let value = value.trim();
+        if label.eq_ignore_ascii_case("answer") && raw_answer.is_none() {
+            raw_answer = Some(value);
+        } else if label.eq_ignore_ascii_case("confidence") && raw_confidence.is_none() {
+            raw_confidence = Some(value);
+        } else if label.eq_ignore_ascii_case("evidence") && evidence.is_none() {
+            evidence = Some(value);
+        }
+    }
     let (Some(raw_answer), Some(raw_confidence), Some(evidence)) =
-        (field("answer"), field("confidence"), field("evidence"))
+        (raw_answer, raw_confidence, evidence)
     else {
         return result;
     };
-    if lines.next().is_some() {
-        return result;
-    }
     let raw_answer = raw_answer.trim_matches(['"', '\'', '*']);
     let options = question.effective_options();
     let option = options
@@ -593,6 +602,13 @@ mod tests {
         assert_eq!(best.part, Some(2));
         assert_eq!(best.total_parts, 2);
 
+        let chatty = parse_check_answer(
+            &format!("Here is the check:\n{raw}\nI hope that helps."),
+            &q,
+            source,
+        );
+        assert_eq!(chatty.answer, parsed.answer);
+        assert_eq!(chatty.evidence, parsed.evidence);
         let numbered = parse_check_answer(&raw.replace("ANSWER: Bill", "ANSWER: 1"), &q, source);
         assert_eq!(numbered, parsed);
         let low = parse_check_answer(&raw.replace("92%", "1%"), &q, source);

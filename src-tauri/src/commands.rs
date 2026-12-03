@@ -2467,7 +2467,7 @@ pub async fn generate_video_script(
             &user,
             limit,
             api_key.as_deref(),
-            false,
+            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -2576,7 +2576,7 @@ pub async fn generate_photo_slides_text(
             &user,
             limit,
             api_key.as_deref(),
-            false,
+            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;

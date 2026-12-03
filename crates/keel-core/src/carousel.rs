@@ -165,6 +165,29 @@ Write nothing else. Each line looks like this:\n\
     Ok((system, user.trim_end().to_string()))
 }
 
+fn numbered_reply_line(line: &str) -> &str {
+    let trimmed = line.trim().trim_start_matches(['*', '-', '#', '>', ' ']);
+    trimmed
+        .strip_prefix("Slide")
+        .or_else(|| trimmed.strip_prefix("slide"))
+        .or_else(|| trimmed.strip_prefix("Scene"))
+        .or_else(|| trimmed.strip_prefix("scene"))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+fn split_slide_pair(after: &str) -> (&str, &str) {
+    if let Some((head, body)) = after.split_once('|') {
+        return (head, body);
+    }
+    for separator in [" — ", " – ", " - "] {
+        if let Some((head, body)) = after.split_once(separator) {
+            return (head, body);
+        }
+    }
+    (after, "")
+}
+
 fn clean_piece(raw: &str) -> String {
     raw.trim()
         .trim_matches(['"', '“', '”', '*', '_', ' '])
@@ -185,7 +208,7 @@ pub fn parse_carousel_reply(raw: &str, photo_count: usize) -> Result<Vec<Carouse
     let total = line_count(photo_count);
     let mut found: HashMap<usize, (String, String)> = HashMap::new();
     for line in body.lines() {
-        let trimmed = line.trim().trim_start_matches(['*', '-', '#', '>', ' ']);
+        let trimmed = numbered_reply_line(line);
         let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digit_len == 0 {
             continue;
@@ -196,18 +219,13 @@ pub fn parse_carousel_reply(raw: &str, photo_count: usize) -> Result<Vec<Carouse
         if !(1..=total).contains(&number) || found.contains_key(&number) {
             continue;
         }
-        let rest = &trimmed[digit_len..];
-        let Some(mark) = rest.chars().next() else {
-            continue;
+        let rest = trimmed[digit_len..].trim();
+        let after = match rest.chars().next() {
+            Some(mark @ ('.' | ')' | ':')) => rest[mark.len_utf8()..].trim(),
+            Some(_) => rest,
+            None => continue,
         };
-        if !matches!(mark, '.' | ')' | ':') {
-            continue;
-        }
-        let after = rest[mark.len_utf8()..].trim();
-        let (raw_head, raw_body) = match after.split_once('|') {
-            Some((h, b)) => (h, b),
-            None => (after, ""),
-        };
+        let (raw_head, raw_body) = split_slide_pair(after);
         let head = clean_piece(raw_head);
         if head.is_empty() {
             continue;
@@ -542,6 +560,16 @@ mod tests {
         assert_eq!(slides[1].kind, SlideKind::Photo);
         assert_eq!(slides[2].kind, SlideKind::Closing);
         assert_eq!(slides[0].headline.split(' ').count(), MAX_HEADLINE_WORDS);
+
+        let loose = parse_carousel_reply(
+            "Slide 1. Harbor morning\nSlide 2. Quiet dock - Boats wait for the tide.\n3) Home — Come back soon.\n",
+            1,
+        )
+        .unwrap();
+        assert_eq!(loose[0].headline, "Harbor morning");
+        assert_eq!(loose[1].body, "Boats wait for the tide.");
+        assert_eq!(loose[2].headline, "Home");
+        assert_eq!(loose[2].body, "Come back soon.");
     }
 
     #[test]

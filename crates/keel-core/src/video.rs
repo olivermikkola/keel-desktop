@@ -478,9 +478,32 @@ Write nothing else: no title, no notes, no emoji. Each line looks like this:\n\
     Ok((system, user.trim_end().to_string()))
 }
 
+fn numbered_reply_line(line: &str) -> &str {
+    let trimmed = line.trim().trim_start_matches(['*', '-', '#', '>', ' ']);
+    trimmed
+        .strip_prefix("Slide")
+        .or_else(|| trimmed.strip_prefix("slide"))
+        .or_else(|| trimmed.strip_prefix("Scene"))
+        .or_else(|| trimmed.strip_prefix("scene"))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+fn split_script_pair(after: &str) -> (&str, Option<&str>) {
+    if let Some((said, caption)) = after.split_once('|') {
+        return (said.trim(), Some(caption.trim()));
+    }
+    for separator in [" — ", " – ", " - "] {
+        if let Some((said, caption)) = after.split_once(separator) {
+            return (said.trim(), Some(caption.trim()));
+        }
+    }
+    (after, None)
+}
+
 fn clean_script_piece(raw: &str) -> String {
     raw.trim()
-        .trim_matches(['"', '“', '”', '*', '_', ' '])
+        .trim_matches(['"', '“', '”', '*', '_', '|', ' '])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -497,7 +520,7 @@ pub fn parse_video_script_reply(raw: &str, scene_count: usize) -> Result<Vec<Vid
         .unwrap_or(raw);
     let mut found: HashMap<usize, VideoScriptLine> = HashMap::new();
     for line in body.lines() {
-        let trimmed = line.trim().trim_start_matches(['*', '-', '#', '>', ' ']);
+        let trimmed = numbered_reply_line(line);
         let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digit_len == 0 {
             continue;
@@ -508,18 +531,13 @@ pub fn parse_video_script_reply(raw: &str, scene_count: usize) -> Result<Vec<Vid
         if !(1..=scene_count).contains(&number) || found.contains_key(&number) {
             continue;
         }
-        let rest = &trimmed[digit_len..];
-        let Some(first_mark) = rest.chars().next() else {
-            continue;
+        let rest = trimmed[digit_len..].trim();
+        let after_mark = match rest.chars().next() {
+            Some(mark @ ('.' | ')' | ':')) => rest[mark.len_utf8()..].trim(),
+            Some(_) => rest,
+            None => continue,
         };
-        if !matches!(first_mark, '.' | ')' | ':') {
-            continue;
-        }
-        let after_mark = rest[first_mark.len_utf8()..].trim();
-        let (raw_said, raw_cap) = match after_mark.split_once('|') {
-            Some((a, b)) => (a.trim(), Some(b.trim())),
-            None => (after_mark, None),
-        };
+        let (raw_said, raw_cap) = split_script_pair(after_mark);
         // Strip accidental one-word labels like "Test: ..." or "Note: ...".
         let said_without_label = match raw_said.split_once(':') {
             Some((prefix, tail))
@@ -1932,6 +1950,14 @@ mod tests {
         assert_eq!(lines[0].caption.as_deref(), Some("LOCAL FIRST"));
         assert_eq!(lines[1].narration, "A fast video maker too.");
         assert_eq!(lines[2].narration, "It to stay on your own computer.");
+
+        let piped = parse_video_script_reply(
+            "1. The harbor wakes at dawn. | Calm sunrise |\n2. Boats wait by the dock. | Quiet water |\n",
+            2,
+        )
+        .unwrap();
+        assert_eq!(piped[0].caption.as_deref(), Some("Calm sunrise"));
+        assert_eq!(piped[1].caption.as_deref(), Some("Quiet water"));
 
         let scenes =
             script_lines_to_scenes(&lines, &["a.jpg".into(), "b.jpg".into(), "c.jpg".into()]);
