@@ -1322,7 +1322,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    /// The Desktop-cli lookup honours `XDG_DATA_HOME`, which only Linux reads;
+    /// macOS resolves the same directory from `~/Library/Application Support`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn find_on_path_uses_a_desktop_cli_when_path_only_has_hermes() {
         let _guard = env_lock();
