@@ -36,10 +36,47 @@ const NATIVE_SMOKE_SCRIPT: &str = r#"
             payload.unreadablePhoto = result?.document_id === 'photo'
                 && result.answers.length === 0
                 && result.error.startsWith('No text was extracted');
+
+            const { renderViewer } = await import('./viewers.js');
+            const preview = document.createElement('div');
+            document.body.append(preview);
+            const interaction = new Promise((resolve) => {
+                const complete = (event) => {
+                    if (event.source !== preview.querySelector('iframe')?.contentWindow
+                        || event.data?.type !== 'keel:smoke-preview') return;
+                    clearTimeout(timeout);
+                    window.removeEventListener('message', complete);
+                    resolve(event.origin === 'null' && event.data.isolated && event.data.clicked);
+                };
+                const timeout = setTimeout(() => {
+                    window.removeEventListener('message', complete);
+                    resolve(false);
+                }, 5000);
+                window.addEventListener('message', complete);
+            });
+            renderViewer(preview, 'index.html', `<!doctype html>
+                <button onclick="this.textContent = 'Added'">Add</button>
+                <script>
+                    const button = document.querySelector('button');
+                    button.click();
+                    let isolated = false;
+                    try { void parent.document; } catch { isolated = true; }
+                    addEventListener('securitypolicyviolation', (event) => {
+                        if (event.effectiveDirective !== 'connect-src') return;
+                        parent.postMessage({
+                            type: 'keel:smoke-preview',
+                            clicked: button.textContent === 'Added',
+                            isolated
+                        }, '*');
+                    });
+                    fetch('https://preview-smoke.invalid/').catch(() => {});
+                </script>`);
+            payload.isolatedPreview = await interaction;
         } catch (error) {
             payload.error = String(error);
         }
     }
+
     await window.__TAURI__.event.emit('keel://native-smoke-result', payload);
 })();
 "#;
@@ -182,6 +219,20 @@ fn main() {
     };
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("keel-preview", |_, request| {
+            use tauri::http::{header, Method, Response, StatusCode};
+            if request.method() != Method::GET || request.uri().path() != "/preview-frame.html" {
+                return Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(&b""[..])
+                    .unwrap();
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts allow-modals")
+                .body(&include_bytes!("../../ui/preview-frame.html")[..])
+                .unwrap()
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -220,8 +271,8 @@ fn main() {
                 let exit_handle = app.handle().clone();
                 app.listen("keel://native-smoke-result", move |event| {
                     let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap_or_default();
-                    let passed = payload["ready"] == true && payload["composer"] == true && payload["preset"] == "chat" && payload["unreadablePhoto"] == true;
-                    if passed { println!("PASS: native Tauri startup, chat composer, and no-text photo handling without a configured model."); }
+                    let passed = payload["ready"] == true && payload["composer"] == true && payload["preset"] == "chat" && payload["unreadablePhoto"] == true && payload["isolatedPreview"] == true;
+                    if passed { println!("PASS: native Tauri startup, no-text photo handling, and interactive preview with an isolated parent and blocked network."); }
                     else { eprintln!("Native frontend startup failed: {payload}"); }
                     exit_handle.exit(if passed {0} else {1});
                 });

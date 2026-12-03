@@ -1,3 +1,4 @@
+import { mountHtmlPreview } from "./preview.js";
 import { escapeHtml } from "./markdown.js";
 
 /** Offline Arena compare panel — host chrome only; HTML comes from keel_arena view. */
@@ -147,7 +148,7 @@ export function createArenaCompare({ invoke, notice }) {
     });
 
     const frame = container.querySelector(".arena-iframe");
-    if (frame) frame.srcdoc = frameHtml();
+    if (frame) mountHtmlPreview(frame, frameHtml());
   }
 
   return {
