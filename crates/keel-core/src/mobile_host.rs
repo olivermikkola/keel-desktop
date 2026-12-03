@@ -50,6 +50,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUFFERED_EVENTS: usize = 2000;
 const MAX_WATCH_ENTRIES: usize = 500;
+const MAX_SCHEDULE_RUNS: usize = 20;
 
 fn now_epoch() -> u64 {
     SystemTime::now()
@@ -145,6 +146,40 @@ pub struct HostSseEvent {
     pub data: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleRunStatus {
+    Running,
+    Done,
+    Error,
+    Stopped,
+    Interrupted,
+    SkippedUnchanged,
+}
+
+impl ScheduleRunStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+            Self::SkippedUnchanged => "skipped_unchanged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    pub id: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub thread_id: Option<String>,
+    pub status: ScheduleRunStatus,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostSchedule {
     pub id: String,
@@ -172,6 +207,8 @@ pub struct HostSchedule {
     pub last_thread_id: Option<String>,
     #[serde(default = "default_idle")]
     pub last_status: String,
+    #[serde(default)]
+    pub runs: Vec<ScheduleRun>,
 }
 
 fn default_interval_minutes() -> u64 {
@@ -216,6 +253,8 @@ struct ThreadRunState {
     pending_approvals: HashMap<String, PendingHostApproval>,
     always_allowed: HashSet<String>,
     abort: Option<AbortHandle>,
+    schedule_run_id: Option<String>,
+    turn_id: Option<String>,
 }
 
 impl ThreadRunState {
@@ -230,6 +269,8 @@ impl ThreadRunState {
             pending_approvals: HashMap::new(),
             always_allowed: HashSet::new(),
             abort: None,
+            schedule_run_id: None,
+            turn_id: None,
         }
     }
 
@@ -265,6 +306,7 @@ pub struct MobileHostRuntime {
     token: Mutex<String>,
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
+    schedule_dispatch: Mutex<()>,
 }
 
 pub struct MobileHostHandle {
@@ -774,7 +816,19 @@ impl MobileHostRuntime {
         override_endpoint: Option<EndpointOverride>,
         ensure_model: Option<EnsureModel>,
     ) -> Arc<Self> {
-        let schedules = load_schedules_from_disk(&data_dir);
+        let mut schedules = load_schedules_from_disk(&data_dir);
+        let now = now_epoch();
+        for schedule in &mut schedules {
+            for run in &mut schedule.runs {
+                if run.status == ScheduleRunStatus::Running {
+                    run.status = ScheduleRunStatus::Interrupted;
+                    run.finished_at = Some(now);
+                }
+            }
+            if schedule.last_status == ScheduleRunStatus::Running.label() {
+                schedule.last_status = ScheduleRunStatus::Interrupted.label().to_string();
+            }
+        }
         Arc::new(Self {
             data_dir,
             config,
@@ -785,6 +839,7 @@ impl MobileHostRuntime {
             token: Mutex::new(token),
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
+            schedule_dispatch: Mutex::new(()),
         })
     }
 
@@ -1003,43 +1058,64 @@ impl MobileHostRuntime {
         prompt: String,
         enable_thinking: bool,
     ) -> Result<(String, u64)> {
+        self.start_thread_turn_for_schedule(thread_id, prompt, enable_thinking, None, None)
+            .await
+    }
+
+    async fn start_thread_turn_for_schedule(
+        self: &Arc<Self>,
+        thread_id: &str,
+        prompt: String,
+        enable_thinking: bool,
+        schedule_run_id: Option<String>,
+        watch_hash: Option<String>,
+    ) -> Result<(String, u64)> {
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
             bail!("Prompt must not be empty");
         }
-        let mut session = load_session(&self.data_dir, thread_id)?;
         let (base_url, model_name, context_size, api_key) = self.resolve_endpoint().await?;
         let cfg = self.config.lock().await.clone();
+        let turn_id = uuid::Uuid::new_v4().to_string();
 
-        {
-            let mut guard = self.lock_turns();
-            let state = guard
+        let (session, after_seq) = {
+            let mut turns = self.lock_turns();
+            let state = turns
                 .entry(thread_id.to_string())
                 .or_insert_with(ThreadRunState::new);
-            if state.status == "running" || state.status == "waiting_approval" {
+            if state.turn_id.is_some() {
                 bail!("This thread is already running a turn");
             }
-        }
-
-        if session.messages.is_empty()
-            && (session.title == "New chat" || session.title.trim().is_empty())
-        {
-            let tidy = tidy_chat_title(&clean_prompt, 48);
-            if !tidy.is_empty() {
-                session.title = tidy;
+            let mut session = load_session(&self.data_dir, thread_id)?;
+            if session.messages.is_empty()
+                && (session.title == "New chat" || session.title.trim().is_empty())
+            {
+                let tidy = tidy_chat_title(&clean_prompt, 48);
+                if !tidy.is_empty() {
+                    session.title = tidy;
+                }
             }
-        }
-        session.messages.push(UiMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: "user".to_string(),
-            content: clean_prompt.clone(),
-            thinking: None,
-            tool_calls: Vec::new(),
-            attachments: Vec::new(),
-            status: "complete".to_string(),
-        });
-        session.updated_at = now_epoch();
-        save_session(&self.data_dir, &session)?;
+            session.messages.push(UiMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: "user".to_string(),
+                content: clean_prompt.clone(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                status: "complete".to_string(),
+            });
+            session.updated_at = now_epoch();
+            save_session(&self.data_dir, &session)?;
+            state.turn_id = Some(turn_id.clone());
+            state.status = "running".to_string();
+            state.error = None;
+            state.schedule_run_id.clone_from(&schedule_run_id);
+            let seq = state.emit(
+                "status",
+                json!({ "status": "running", "turn_id": turn_id, "error": Value::Null }),
+            );
+            (session, seq)
+        };
 
         let history: Vec<ChatTurnMessage> = session
             .messages
@@ -1047,20 +1123,6 @@ impl MobileHostRuntime {
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| ChatTurnMessage::text(&m.role, &m.content))
             .collect();
-
-        let turn_id = uuid::Uuid::new_v4().to_string();
-        let after_seq = {
-            let mut guard = self.lock_turns();
-            let state = guard
-                .entry(thread_id.to_string())
-                .or_insert_with(ThreadRunState::new);
-            state.status = "running".to_string();
-            state.error = None;
-            state.emit(
-                "status",
-                json!({ "status": "running", "turn_id": turn_id, "error": Value::Null }),
-            )
-        };
 
         let workspace_root = session.active_workspace();
         let app_preset = session.app_preset;
@@ -1074,6 +1136,7 @@ impl MobileHostRuntime {
         let auto_apply_edits = cfg.auto_apply_edits;
         let host = Arc::clone(self);
         let tid = thread_id.to_string();
+        let active_turn = turn_id.clone();
 
         let handle = tokio::spawn(async move {
             let mut allowed = {
@@ -1086,8 +1149,10 @@ impl MobileHostRuntime {
 
             let emit_host = Arc::clone(&host);
             let emit_tid = tid.clone();
+            let emit_turn_id = active_turn.clone();
             let approve_host = Arc::clone(&host);
             let approve_tid = tid.clone();
+            let approve_turn_id = active_turn.clone();
 
             let outcome = run_agent_turn(
                 TurnParams {
@@ -1108,7 +1173,10 @@ impl MobileHostRuntime {
                 &mut allowed,
                 move |ev| {
                     let mut guard = emit_host.lock_turns();
-                    let Some(st) = guard.get_mut(&emit_tid) else {
+                    let Some(st) = guard
+                        .get_mut(&emit_tid)
+                        .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
+                    else {
                         return;
                     };
                     match ev {
@@ -1146,6 +1214,7 @@ impl MobileHostRuntime {
                 move |aid, tool, summary, arguments| {
                     let h = Arc::clone(&approve_host);
                     let id = approve_tid.clone();
+                    let turn_id = approve_turn_id.clone();
                     async move {
                         let (tx, rx) = oneshot::channel();
                         let args_json =
@@ -1158,7 +1227,10 @@ impl MobileHostRuntime {
                         };
                         {
                             let mut guard = h.lock_turns();
-                            if let Some(st) = guard.get_mut(&id) {
+                            if let Some(st) = guard
+                                .get_mut(&id)
+                                .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
+                            {
                                 st.status = "waiting_approval".to_string();
                                 st.pending_approvals.insert(
                                     aid.clone(),
@@ -1185,7 +1257,10 @@ impl MobileHostRuntime {
                         let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
                         {
                             let mut guard = h.lock_turns();
-                            if let Some(st) = guard.get_mut(&id) {
+                            if let Some(st) = guard
+                                .get_mut(&id)
+                                .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
+                            {
                                 st.pending_approvals.remove(&aid);
                                 if decision == ApprovalDecision::AllowAlways {
                                     st.always_allowed.insert(tool.clone());
@@ -1207,51 +1282,68 @@ impl MobileHostRuntime {
             )
             .await;
 
-            match outcome {
-                Ok(out) => {
-                    if let Ok(mut fresh) = load_session(&host.data_dir, &tid) {
-                        fresh.messages.push(UiMessage {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            role: "assistant".to_string(),
-                            content: out.content,
-                            thinking: out.thinking,
-                            tool_calls: out.tool_logs,
-                            attachments: Vec::new(),
-                            status: "complete".to_string(),
+            let (status, error) = {
+                let mut guard = host.lock_turns();
+                let Some(st) = guard
+                    .get_mut(&tid)
+                    .filter(|state| state.turn_id.as_ref() == Some(&active_turn))
+                else {
+                    return;
+                };
+                let (result, stats) = match outcome {
+                    Ok(out) => {
+                        let stats = json!({
+                            "prompt_tokens": out.prompt_tokens,
+                            "completion_tokens": out.completion_tokens,
+                            "tokens_per_sec": out.tokens_per_sec,
                         });
-                        for edit in out.staged_edits {
-                            if !fresh.staged_edits.iter().any(|e| e.id == edit.id) {
-                                fresh.staged_edits.push(edit);
+                        let saved = load_session(&host.data_dir, &tid).and_then(|mut fresh| {
+                            fresh.messages.push(UiMessage {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                role: "assistant".to_string(),
+                                content: out.content,
+                                thinking: out.thinking,
+                                tool_calls: out.tool_logs,
+                                attachments: Vec::new(),
+                                status: "complete".to_string(),
+                            });
+                            for edit in out.staged_edits {
+                                if !fresh.staged_edits.iter().any(|e| e.id == edit.id) {
+                                    fresh.staged_edits.push(edit);
+                                }
                             }
-                        }
-                        fresh.updated_at = now_epoch();
-                        let _ = save_session(&host.data_dir, &fresh);
+                            fresh.updated_at = now_epoch();
+                            save_session(&host.data_dir, &fresh)
+                        });
+                        (saved, Some(stats))
                     }
-                    let mut guard = host.lock_turns();
-                    if let Some(st) = guard.get_mut(&tid) {
-                        st.always_allowed = allowed;
-                        st.abort = None;
-                        st.status = "done".to_string();
-                        st.emit(
-                            "done",
-                            json!({
-                                "prompt_tokens": out.prompt_tokens,
-                                "completion_tokens": out.completion_tokens,
-                                "tokens_per_sec": out.tokens_per_sec
-                            }),
-                        );
-                        st.emit("status", json!({ "status": "done", "error": Value::Null }));
-                    }
+                    Err(error) => (Err(error), None),
+                };
+                let (status, error) = match result {
+                    Ok(()) => (ScheduleRunStatus::Done, None),
+                    Err(error) => (ScheduleRunStatus::Error, Some(error.to_string())),
+                };
+                st.always_allowed = allowed;
+                st.abort = None;
+                st.turn_id = None;
+                st.schedule_run_id = None;
+                st.status = status.label().to_string();
+                st.error.clone_from(&error);
+                if let Some(stats) = stats.filter(|_| error.is_none()) {
+                    st.emit("done", stats);
                 }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let mut guard = host.lock_turns();
-                    if let Some(st) = guard.get_mut(&tid) {
-                        st.abort = None;
-                        st.status = "error".to_string();
-                        st.error = Some(msg.clone());
-                        st.emit("status", json!({ "status": "error", "error": msg }));
-                    }
+                st.emit(
+                    "status",
+                    json!({ "status": status.label(), "error": error }),
+                );
+                (status, error)
+            };
+            if let Some(run_id) = schedule_run_id {
+                if let Err(error) = host
+                    .finish_schedule_run(&run_id, status, error, watch_hash)
+                    .await
+                {
+                    eprintln!("Could not save schedule run outcome: {error}");
                 }
             }
         });
@@ -1259,7 +1351,9 @@ impl MobileHostRuntime {
         {
             let mut guard = self.lock_turns();
             if let Some(st) = guard.get_mut(thread_id) {
-                st.abort = Some(handle.abort_handle());
+                if st.turn_id.as_ref() == Some(&turn_id) {
+                    st.abort = Some(handle.abort_handle());
+                }
             }
         }
 
@@ -1267,19 +1361,30 @@ impl MobileHostRuntime {
     }
 
     pub async fn cancel_thread(&self, thread_id: &str) -> bool {
-        let mut guard = self.lock_turns();
-        let Some(st) = guard.get_mut(thread_id) else {
-            return false;
-        };
-        if let Some(abort) = st.abort.take() {
+        let schedule_run_id = {
+            let mut guard = self.lock_turns();
+            let Some(st) = guard.get_mut(thread_id) else {
+                return false;
+            };
+            let Some(abort) = st.abort.take() else {
+                return false;
+            };
             abort.abort();
+            st.turn_id = None;
             st.pending_approvals.clear();
             st.status = "idle".to_string();
             st.emit("status", json!({ "status": "idle", "error": "Stopped." }));
-            true
-        } else {
-            false
+            st.schedule_run_id.take()
+        };
+        if let Some(run_id) = schedule_run_id {
+            if let Err(error) = self
+                .finish_schedule_run(&run_id, ScheduleRunStatus::Stopped, None, None)
+                .await
+            {
+                eprintln!("Could not save stopped schedule run: {error}");
+            }
         }
+        true
     }
 
     pub async fn resolve_approval(
@@ -1384,9 +1489,10 @@ impl MobileHostRuntime {
             watch_path: watch_path.filter(|s| !s.trim().is_empty()),
             last_watch_hash: None,
             last_run_at: None,
-            next_run_at: next_run_at.unwrap_or(now + interval * 60),
+            next_run_at: next_run_at.unwrap_or(now.saturating_add(interval.saturating_mul(60))),
             last_thread_id: None,
             last_status: "idle".to_string(),
+            runs: Vec::new(),
         };
         let mut guard = self.schedules.lock().await;
         guard.push(sched.clone());
@@ -1405,79 +1511,166 @@ impl MobileHostRuntime {
         Ok(removed)
     }
 
+    async fn finish_schedule_run(
+        &self,
+        id: &str,
+        status: ScheduleRunStatus,
+        error: Option<String>,
+        watch_hash: Option<String>,
+    ) -> Result<()> {
+        let mut guard = self.schedules.lock().await;
+        let mut updated = guard.clone();
+        let Some((schedule, index)) = updated.iter_mut().find_map(|schedule| {
+            let index = schedule.runs.iter().position(|run| run.id == id)?;
+            Some((schedule, index))
+        }) else {
+            return Ok(());
+        };
+        let run = &mut schedule.runs[index];
+        if run.status != ScheduleRunStatus::Running {
+            return Ok(());
+        }
+        run.status = status;
+        run.error = error;
+        run.finished_at = Some(now_epoch());
+        if index == 0 {
+            schedule.last_status = status.label().to_string();
+            if status == ScheduleRunStatus::Done && watch_hash.is_some() {
+                schedule.last_watch_hash = watch_hash;
+            }
+        }
+        let saved = save_schedules_to_disk(&self.data_dir, &updated);
+        *guard = updated;
+        saved
+    }
+
     pub async fn trigger_schedule(self: &Arc<Self>, id: &str, check_watch: bool) -> Result<String> {
+        let _dispatch = self.schedule_dispatch.lock().await;
         let sched = {
             let guard = self.schedules.lock().await;
             guard
                 .iter()
-                .find(|s| s.id == id)
+                .find(|schedule| schedule.id == id)
                 .cloned()
                 .context("Schedule not found")?
         };
         let now = now_epoch();
-
-        if check_watch {
-            if let Some(ref wp) = sched.watch_path {
-                if let Ok(hash) = compute_watch_hash(Path::new(wp)) {
-                    if sched.last_watch_hash.as_deref() == Some(hash.as_str()) {
-                        let mut guard = self.schedules.lock().await;
-                        if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
-                            item.last_run_at = Some(now);
-                            item.last_status = "skipped_unchanged".to_string();
-                            if item.repeat {
-                                item.next_run_at = now + item.interval_minutes.max(1) * 60;
-                            } else {
-                                item.enabled = false;
-                            }
-                            let _ = save_schedules_to_disk(&self.data_dir, &guard);
-                        }
-                        return Ok("skipped_unchanged".to_string());
-                    }
-                    let mut guard = self.schedules.lock().await;
-                    if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
-                        item.last_watch_hash = Some(hash);
-                    }
-                }
-            }
+        if check_watch && (!sched.enabled || sched.next_run_at > now) {
+            bail!("Schedule is not due");
         }
+        if sched
+            .runs
+            .first()
+            .is_some_and(|run| run.status == ScheduleRunStatus::Running)
+        {
+            bail!("This schedule is already running");
+        }
+        let watch_hash = if check_watch {
+            sched
+                .watch_path
+                .as_deref()
+                .and_then(|path| compute_watch_hash(Path::new(path)).ok())
+        } else {
+            None
+        };
+        let skipped = watch_hash.is_some() && watch_hash == sched.last_watch_hash;
+        let status = if skipped {
+            ScheduleRunStatus::SkippedUnchanged
+        } else {
+            ScheduleRunStatus::Running
+        };
+        let run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut guard = self.schedules.lock().await;
+            let mut updated = guard.clone();
+            let item = updated
+                .iter_mut()
+                .find(|schedule| schedule.id == id)
+                .context("Schedule not found")?;
+            item.last_run_at = Some(now);
+            item.last_status = status.label().to_string();
+            if item.repeat {
+                item.next_run_at =
+                    now.saturating_add(item.interval_minutes.max(1).saturating_mul(60));
+            } else {
+                item.enabled = false;
+            }
+            item.runs.insert(
+                0,
+                ScheduleRun {
+                    id: run_id.clone(),
+                    started_at: now,
+                    finished_at: skipped.then_some(now),
+                    thread_id: None,
+                    status,
+                    error: None,
+                },
+            );
+            item.runs.truncate(MAX_SCHEDULE_RUNS);
+            save_schedules_to_disk(&self.data_dir, &updated)?;
+            *guard = updated;
+        }
+        if skipped {
+            return Ok(status.label().to_string());
+        }
+        let result = self.launch_schedule_run(&sched, &run_id, watch_hash).await;
+        if let Err(error) = &result {
+            self.finish_schedule_run(
+                &run_id,
+                ScheduleRunStatus::Error,
+                Some(error.to_string()),
+                None,
+            )
+            .await?;
+        }
+        result
+    }
 
+    async fn launch_schedule_run(
+        self: &Arc<Self>,
+        sched: &HostSchedule,
+        run_id: &str,
+        watch_hash: Option<String>,
+    ) -> Result<String> {
         let thread_id = match sched.last_thread_id {
             Some(ref existing) if load_session(&self.data_dir, existing).is_ok() => {
                 existing.clone()
             }
             _ => {
-                let created = self
-                    .create_thread(
-                        Some(format!("Scheduled: {}", sched.name)),
-                        sched.app_preset,
-                        sched.workspace_path.clone(),
-                    )
-                    .await?;
-                created.id
+                self.create_thread(
+                    Some(format!("Scheduled: {}", sched.name)),
+                    sched.app_preset,
+                    sched.workspace_path.clone(),
+                )
+                .await?
+                .id
             }
         };
-
-        let result = self
-            .start_thread_turn(&thread_id, sched.prompt.clone(), false)
-            .await;
-
-        let mut guard = self.schedules.lock().await;
-        if let Some(item) = guard.iter_mut().find(|s| s.id == id) {
-            item.last_run_at = Some(now);
+        {
+            let mut guard = self.schedules.lock().await;
+            let mut updated = guard.clone();
+            let item = updated
+                .iter_mut()
+                .find(|schedule| schedule.id == sched.id)
+                .context("Schedule not found")?;
+            let run = item
+                .runs
+                .iter_mut()
+                .find(|run| run.id == run_id)
+                .context("Schedule run not found")?;
+            run.thread_id = Some(thread_id.clone());
             item.last_thread_id = Some(thread_id.clone());
-            item.last_status = if result.is_ok() {
-                "running".to_string()
-            } else {
-                "error".to_string()
-            };
-            if item.repeat {
-                item.next_run_at = now + item.interval_minutes.max(1) * 60;
-            } else {
-                item.enabled = false;
-            }
-            let _ = save_schedules_to_disk(&self.data_dir, &guard);
+            save_schedules_to_disk(&self.data_dir, &updated)?;
+            *guard = updated;
         }
-        result?;
+        self.start_thread_turn_for_schedule(
+            &thread_id,
+            sched.prompt.clone(),
+            false,
+            Some(run_id.to_string()),
+            watch_hash,
+        )
+        .await?;
         Ok(thread_id)
     }
 
@@ -2156,7 +2349,8 @@ mod tests {
         let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_port = mock_listener.local_addr().unwrap().port();
         let mock_task = tokio::spawn(async move {
-            if let Ok((mut s, _)) = mock_listener.accept().await {
+            for _ in 0..2 {
+                let (mut s, _) = mock_listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let sse = concat!(
@@ -2170,6 +2364,8 @@ mod tests {
                 );
                 let _ = s.write_all(sse.as_bytes()).await;
             }
+            let _waiting = mock_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
         });
 
         let dir = temp_dir("live");
@@ -2303,6 +2499,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sched.name, "Watch folder");
+        let routine_thread = handle
+            .runtime
+            .trigger_schedule(&sched.id, false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let schedules = handle.runtime.list_schedules().await;
+                if schedules[0].last_status == "done" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = load_schedules_from_disk(&dir);
+        assert_eq!(saved[0].runs[0].status, ScheduleRunStatus::Done);
+        assert_eq!(
+            saved[0].runs[0].thread_id.as_deref(),
+            Some(routine_thread.as_str())
+        );
+        assert!(saved[0].runs[0].finished_at.is_some());
+        assert_eq!(
+            load_session(&dir, &routine_thread).unwrap().messages[1].content,
+            "Hello from Beelink!"
+        );
+
+        let second_thread = handle
+            .runtime
+            .trigger_schedule(&sched.id, false)
+            .await
+            .unwrap();
+        assert_eq!(second_thread, routine_thread);
+        assert!(handle
+            .runtime
+            .trigger_schedule(&sched.id, false)
+            .await
+            .is_err());
+        assert!(handle.runtime.cancel_thread(&routine_thread).await);
+        let saved = load_schedules_from_disk(&dir);
+        assert_eq!(saved[0].last_status, "stopped");
+        assert_eq!(saved[0].runs[0].status, ScheduleRunStatus::Stopped);
+        assert_eq!(saved[0].runs[1].status, ScheduleRunStatus::Done);
 
         let del = client
             .delete(format!("{base}/api/v1/schedules/{}", sched.id))
@@ -2314,6 +2554,56 @@ mod tests {
 
         handle.stop();
         mock_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn schedule_history_distinguishes_start_failure_and_restart() {
+        let dir = temp_dir("schedule_recovery");
+        let make_host = || {
+            MobileHostRuntime::new(
+                dir.clone(),
+                Arc::new(Mutex::new(DesktopConfig::default())),
+                Arc::new(Mutex::new(RuntimeManager::default())),
+                "test-host".to_string(),
+                "token".to_string(),
+                None,
+                None,
+            )
+        };
+        let host = make_host();
+        let schedule = host
+            .create_schedule(
+                "Local notes".to_string(),
+                "Summarize".to_string(),
+                AppPreset::Chat,
+                None,
+                5,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(host.trigger_schedule(&schedule.id, false).await.is_err());
+        let mut saved = load_schedules_from_disk(&dir);
+        assert_eq!(saved[0].runs[0].status, ScheduleRunStatus::Error);
+        assert!(saved[0].runs[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("No AI model")));
+        saved[0].runs[0].status = ScheduleRunStatus::Running;
+        saved[0].runs[0].finished_at = None;
+        saved[0].runs[0].error = None;
+        saved[0].last_status = "running".into();
+        save_schedules_to_disk(&dir, &saved).unwrap();
+        drop(host);
+
+        let recovered = make_host().list_schedules().await;
+        assert_eq!(recovered[0].last_status, "interrupted");
+        assert_eq!(recovered[0].runs[0].status, ScheduleRunStatus::Interrupted);
+        assert!(recovered[0].runs[0].finished_at.is_some());
+        assert_eq!(recovered[0].last_thread_id, saved[0].last_thread_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
