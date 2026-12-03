@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::AbortHandle;
 
@@ -843,6 +843,21 @@ pub async fn auto_start_model(
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatus, String> {
     auto_start_local_model(&app, &state).await
+}
+
+/// Phone messages and due schedules start the same local model a desktop
+/// message would. Opening the app does not.
+pub(crate) fn model_starter(app: AppHandle) -> keel_core::mobile_host::EnsureModel {
+    Arc::new(move || {
+        let app = app.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            auto_start_local_model(&app, &state)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::msg)
+        })
+    })
 }
 
 #[tauri::command]
@@ -3222,6 +3237,7 @@ pub async fn get_mobile_host_status(
 
 #[tauri::command]
 pub async fn set_mobile_host_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     port: Option<u16>,
@@ -3263,6 +3279,7 @@ pub async fn set_mobile_host_enabled(
         Arc::clone(&state.runtime),
         None,
         None,
+        Some(model_starter(app)),
     )
     .await
     .map_err(|e| e.to_string())?;

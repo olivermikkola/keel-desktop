@@ -193,6 +193,7 @@ fn main() {
                 } else {
                     auto_start_mobile_port
                 };
+                let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let bind: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
                     match keel_core::mobile_host::start_mobile_host(
@@ -202,6 +203,7 @@ fn main() {
                         runtime_for_setup,
                         None,
                         None,
+                        Some(crate::commands::model_starter(app_handle)),
                     )
                     .await
                     {

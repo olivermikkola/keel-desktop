@@ -19,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -248,12 +250,18 @@ impl ThreadRunState {
     }
 }
 
+/// Starts the local model when a phone message or a due schedule needs it.
+/// Opening the desktop does not load the model; this callback does, on demand.
+pub type EnsureModel =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
 pub struct MobileHostRuntime {
     pub data_dir: PathBuf,
     pub config: Arc<Mutex<DesktopConfig>>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
     pub host_name: String,
     pub override_endpoint: Option<EndpointOverride>,
+    ensure_model: Option<EnsureModel>,
     token: Mutex<String>,
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
@@ -764,6 +772,7 @@ impl MobileHostRuntime {
         host_name: String,
         token: String,
         override_endpoint: Option<EndpointOverride>,
+        ensure_model: Option<EnsureModel>,
     ) -> Arc<Self> {
         let schedules = load_schedules_from_disk(&data_dir);
         Arc::new(Self {
@@ -772,6 +781,7 @@ impl MobileHostRuntime {
             runtime,
             host_name,
             override_endpoint,
+            ensure_model,
             token: Mutex::new(token),
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
@@ -946,6 +956,21 @@ impl MobileHostRuntime {
                 ov.api_key.clone(),
             ));
         }
+        if let Some(ready) = self.endpoint_from_runtime().await {
+            return Ok(ready);
+        }
+        if let Some(ensure) = &self.ensure_model {
+            ensure()
+                .await
+                .context("Couldn't start the AI for this message.")?;
+            if let Some(ready) = self.endpoint_from_runtime().await {
+                return Ok(ready);
+            }
+        }
+        bail!("No AI model is running on this computer yet. Start a model in Keel Desktop first.")
+    }
+
+    async fn endpoint_from_runtime(&self) -> Option<(String, String, usize, Option<String>)> {
         let cfg = self.config.lock().await.clone();
         let st = self.runtime.lock().await.status();
         let context_size = st
@@ -953,22 +978,23 @@ impl MobileHostRuntime {
             .filter(|&c| c > 0)
             .or_else(|| (cfg.context_window > 0).then_some(cfg.context_window))
             .unwrap_or(16_384) as usize;
-        if st.state == "running" && !st.base_url.is_empty() {
+        if matches!(st.state.as_str(), "running" | "external") && !st.base_url.is_empty() {
             let model = st
                 .active_model_id
-                .or(cfg.external_model_name)
+                .or(cfg.external_model_name.clone())
+                .filter(|id| !id.trim().is_empty())
                 .unwrap_or_else(|| cfg.selected_model_id.clone());
             let key = load_external_api_key(&self.data_dir, &st.base_url);
-            return Ok((st.base_url, model, context_size, key));
+            return Some((st.base_url, model, context_size, key));
         }
         if let Some(ext_url) = cfg.external_base_url.filter(|u| !u.trim().is_empty()) {
             let model = cfg
                 .external_model_name
                 .unwrap_or_else(|| "default".to_string());
             let key = load_external_api_key(&self.data_dir, &ext_url);
-            return Ok((ext_url, model, context_size, key));
+            return Some((ext_url, model, context_size, key));
         }
-        bail!("No AI model is running on this computer yet. Start a model in Keel Desktop first.")
+        None
     }
 
     pub async fn start_thread_turn(
@@ -1478,6 +1504,7 @@ pub async fn start_mobile_host(
     runtime: Arc<Mutex<RuntimeManager>>,
     override_endpoint: Option<EndpointOverride>,
     advertised_urls: Option<Vec<String>>,
+    ensure_model: Option<EnsureModel>,
 ) -> Result<MobileHostHandle> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -1512,6 +1539,7 @@ pub async fn start_mobile_host(
         host_name,
         identity.token,
         override_endpoint,
+        ensure_model,
     );
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -2159,6 +2187,7 @@ mod tests {
                 api_key: None,
             }),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2285,6 +2314,45 @@ mod tests {
 
         handle.stop();
         mock_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_starts_the_local_model_when_it_is_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = temp_dir("ensure");
+        let cfg = Arc::new(Mutex::new(DesktopConfig::default()));
+        let rt = Arc::new(Mutex::new(RuntimeManager::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rt_for_start = Arc::clone(&rt);
+        let calls_for_start = Arc::clone(&calls);
+        let ensure: EnsureModel = Arc::new(move || {
+            let rt_for_start = Arc::clone(&rt_for_start);
+            let calls_for_start = Arc::clone(&calls_for_start);
+            Box::pin(async move {
+                calls_for_start.fetch_add(1, Ordering::SeqCst);
+                rt_for_start
+                    .lock()
+                    .await
+                    .set_external_url("http://127.0.0.1:9/v1", Some("local-test".to_string()));
+                Ok(())
+            })
+        });
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            cfg,
+            rt,
+            "test-host".to_string(),
+            "token".to_string(),
+            None,
+            Some(ensure),
+        );
+        let (url, model, _, _) = host.resolve_endpoint().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(url, "http://127.0.0.1:9/v1");
+        assert_eq!(model, "local-test");
+        let _ = host.resolve_endpoint().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
