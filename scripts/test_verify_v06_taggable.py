@@ -26,8 +26,11 @@ def run_verify(env: dict[str, str] | None = None) -> subprocess.CompletedProcess
     )
 
 
-def write_fixture(root: Path, *, cargo_version: str = "0.7.2") -> None:
-    """Minimal tree the taggable gate reads."""
+def write_fixture(
+    root: Path, *, cargo_version: str = "0.7.2", tauri_version: str | None = None
+) -> None:
+    """Minimal tree the taggable gate reads. Cargo.toml is the source of truth."""
+    tauri_version = tauri_version or cargo_version
     (root / "Cargo.toml").write_text(
         f'[workspace.package]\nversion = "{cargo_version}"\n',
         encoding="utf-8",
@@ -35,22 +38,22 @@ def write_fixture(root: Path, *, cargo_version: str = "0.7.2") -> None:
     tauri = root / "src-tauri"
     tauri.mkdir(parents=True)
     (tauri / "tauri.conf.json").write_text(
-        '{"version": "0.7.2"}\n',
+        f'{{"version": "{tauri_version}"}}\n',
         encoding="utf-8",
     )
     ui = root / "ui"
     ui.mkdir(parents=True)
-    (ui / "index.html").write_text("Keel Desktop 0.7.2\n", encoding="utf-8")
+    (ui / "index.html").write_text(f"Keel v{cargo_version}\n", encoding="utf-8")
     wf = root / ".github" / "workflows"
     wf.mkdir(parents=True)
     (wf / "release.yml").write_text(
-        'on:\n  workflow_dispatch:\n    inputs:\n      tag:\n        default: "v0.7.2"\n',
+        f'on:\n  workflow_dispatch:\n    inputs:\n      tag:\n        default: "v{cargo_version}"\n',
         encoding="utf-8",
     )
     (wf / "eval-targets-evidence.yml").write_text("name: Eval targets evidence\n", encoding="utf-8")
     docs = root / "docs" / "releases"
     docs.mkdir(parents=True)
-    (docs / "v0.7.2.md").write_text("# v0.7.2\n", encoding="utf-8")
+    (docs / f"v{cargo_version}.md").write_text(f"# v{cargo_version}\n", encoding="utf-8")
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     (scripts / "publish_eval_targets.py").write_text("# stub\n", encoding="utf-8")
@@ -64,16 +67,24 @@ class VerifyV06TaggableTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Version gate passed", proc.stdout)
 
-    def test_wrong_cargo_version_fails_closed(self) -> None:
+    def test_mismatched_tauri_version_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Path(tmp)
-            write_fixture(fixture, cargo_version="0.5.0")
+            write_fixture(fixture, cargo_version="0.7.2", tauri_version="0.7.1")
             proc = run_verify(env={"KEEL_TAGGABLE_ROOT": str(fixture)})
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
             combined = proc.stdout + proc.stderr
             self.assertIn("FAIL", combined)
-            self.assertIn("Cargo.toml", combined)
+            self.assertIn("tauri.conf.json", combined)
             self.assertIn("Not taggable yet", combined)
+
+    def test_a_new_version_only_needs_one_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp)
+            write_fixture(fixture, cargo_version="1.4.0")
+            proc = run_verify(env={"KEEL_TAGGABLE_ROOT": str(fixture)})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Version gate passed for v1.4.0", proc.stdout)
 
     def test_missing_release_notes_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
