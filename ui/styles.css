@@ -2414,3 +2414,10 @@ button:focus:not(:focus-visible) {
 
 .creative-draft-bar .grow { display: grid; min-width: 0; gap: 2px; }
 .creative-draft-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-section { margin: 24px 0; max-width: 860px; }
+.home-section h2 { font-size: 15px; }
+.home-section ul { padding: 0; list-style: none; }
+.home-run { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px; margin: 8px 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.home-run p { margin: 4px 0 0; }
+.home-actions { flex-wrap: wrap; gap: 8px; }
+>>>>>>> 365e1a4 (Show current runs and work that needs attention on Home)

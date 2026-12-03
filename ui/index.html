@@ -34,6 +34,10 @@
         <input id="thread-search" class="sidebar-search" placeholder="Search conversations" aria-label="Search conversations" />
 
         <nav class="mode-nav" aria-label="Primary Views">
+          <button class="mode-nav-item" data-view="home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8v9h-6v-6H9v6H3z"/></svg>
+            <span>Home</span>
+          </button>
           <button class="mode-nav-item active" data-view="chat">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
             <span>Chat</span>
@@ -200,6 +204,7 @@
           </aside>
         </div>
 
+        <div id="view-home" class="tools-workspace hidden"></div>
         <div id="view-library" class="tools-workspace hidden"></div>
 
         <div id="view-tools" class="tools-workspace hidden"></div>
