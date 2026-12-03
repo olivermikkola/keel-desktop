@@ -97,7 +97,7 @@ pub fn detect_harnesses() -> Vec<HarnessOption> {
         id: "keel".to_string(),
         name: "Keel Harness".to_string(),
         description:
-            "Built-in small-model engine with staged diffs, SQLite/CSV sandbox, and stdio MCP. Default Code engine."
+            "Built-in small-model engine with staged diffs, SQLite/CSV sandbox, and stdio MCP. Used when Keel Code is not installed, or when you choose it in Settings."
                 .to_string(),
         available: true,
         binary_path: None,
@@ -181,12 +181,38 @@ fn windows_local_appdata_shim_dirs(local: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+#[cfg(test)]
 fn first_existing_in_dir(dir: &Path, names: &[String]) -> Option<PathBuf> {
     for name in names {
         let cand = dir.join(name);
         if cand.is_file() {
             return Some(cand);
         }
+    }
+    None
+}
+
+/// A `keel` name that only forwards to Hermes is not the Keel Code CLI.
+fn is_keel_code_binary(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 512];
+    let n = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
+    let text = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+    !(text.starts_with("#!") && text.contains("hermes"))
+}
+
+fn find_named_in_dir(dir: &Path, names: &[String], bin: &str) -> Option<PathBuf> {
+    for name in names {
+        let candidate = dir.join(name);
+        if !candidate.is_file() {
+            continue;
+        }
+        if bin == "keel" && !is_keel_code_binary(&candidate) {
+            continue;
+        }
+        return Some(candidate);
     }
     None
 }
@@ -199,30 +225,37 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     };
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            if let Some(found) = first_existing_in_dir(&dir, &names) {
+            if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                 return Some(found);
             }
         }
     }
     if let Some(home) = dirs::home_dir() {
         for extra in [".local/bin", ".cargo/bin", ".bun/bin"] {
-            if let Some(found) = first_existing_in_dir(&home.join(extra), &names) {
+            if let Some(found) = find_named_in_dir(&home.join(extra), &names, bin) {
                 return Some(found);
             }
         }
         // Typical Windows install / package-manager shim locations outside PATH.
         if cfg!(target_os = "windows") {
             for dir in windows_home_shim_dirs(&home) {
-                if let Some(found) = first_existing_in_dir(&dir, &names) {
+                if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                     return Some(found);
                 }
             }
         }
     }
+    // A copy installed for Desktop, so a Hermes profile named `keel` on PATH
+    // does not hide the real Keel Code CLI.
+    if let Some(dir) = dirs::data_local_dir() {
+        if let Some(found) = find_named_in_dir(&dir.join("keel-desktop").join("cli"), &names, bin) {
+            return Some(found);
+        }
+    }
     if cfg!(target_os = "windows") {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             for dir in windows_local_appdata_shim_dirs(&PathBuf::from(local)) {
-                if let Some(found) = first_existing_in_dir(&dir, &names) {
+                if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                     return Some(found);
                 }
             }
@@ -1256,6 +1289,75 @@ mod tests {
         let found = found.expect("PATH should surface fake keel");
         assert_eq!(found, bin);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_on_path_skips_a_hermes_profile_named_keel() {
+        let _guard = env_lock();
+        let root = std::env::temp_dir().join(format!("keel_path_hermes_{}", uuid::Uuid::new_v4()));
+        let shim_dir = root.join("shim");
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let shim_name = if cfg!(windows) { "keel.cmd" } else { "keel" };
+        let real_name = if cfg!(windows) { "keel.exe" } else { "keel" };
+        std::fs::write(
+            shim_dir.join(shim_name),
+            b"#!/bin/sh\nexec hermes -p keel \"$@\"\n",
+        )
+        .unwrap();
+        let real = real_dir.join(real_name);
+        std::fs::write(&real, b"\x7fELF").unwrap();
+        let prev_path = std::env::var_os("PATH");
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&shim_dir, &real_dir]).unwrap(),
+        );
+        let found = find_on_path("keel");
+        match prev_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+        assert_eq!(found.as_deref(), Some(real.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Desktop-cli lookup honours `XDG_DATA_HOME`, which only Linux reads;
+    /// macOS resolves the same directory from `~/Library/Application Support`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn find_on_path_uses_a_desktop_cli_when_path_only_has_hermes() {
+        let _guard = env_lock();
+        let root = std::env::temp_dir().join(format!("keel_desktop_cli_{}", uuid::Uuid::new_v4()));
+        let shim_dir = root.join("shim");
+        let data = root.join("data");
+        let cli_dir = data.join("keel-desktop").join("cli");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let shim_name = if cfg!(windows) { "keel.cmd" } else { "keel" };
+        let real_name = if cfg!(windows) { "keel.exe" } else { "keel" };
+        std::fs::write(
+            shim_dir.join(shim_name),
+            b"#!/bin/sh\nexec hermes -p keel \"$@\"\n",
+        )
+        .unwrap();
+        let real = cli_dir.join(real_name);
+        std::fs::write(&real, b"\x7fELF").unwrap();
+        let prev_path = std::env::var_os("PATH");
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("PATH", &shim_dir);
+        std::env::set_var("XDG_DATA_HOME", &data);
+        let found = find_on_path("keel");
+        match prev_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+        match prev_data {
+            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        assert_eq!(found.as_deref(), Some(real.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

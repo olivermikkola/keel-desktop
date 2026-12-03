@@ -283,7 +283,7 @@ function welcomeFlag() {
   }
 }
 
-/** Starts the installed model without the person having to find a button. */
+/** Starts the installed model for a message, or when the person clicks Start. */
 async function wakeAssistant() {
   const id = modelToWake(appState.bootstrap);
   if (!id || appState.waking) return false;
@@ -624,10 +624,7 @@ async function init() {
   renderAll();
   window.__KEEL_READY__ = { preset: appState.session.app_preset };
   if (isFirstRun(welcomeFlag(), appState.bootstrap)) welcome.show();
-  else {
-    markWelcomeDone();
-    wakeAssistant();
-  }
+  else markWelcomeDone();
   setInterval(async () => {
     if (!appState.bootstrap) return;
     try {
@@ -1632,13 +1629,12 @@ function handleAgentEvent(ev) {
 }
 
 function renderApprovalCard(req) {
-  const cliApproval = appState.session?.app_preset === "code" && appState.bootstrap.config.harness_mode === "keel-cli";
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
       <div><strong>Approval required:</strong> ${escapeHtml(req.summary)}</div>
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
-        ${cliApproval ? "" : '<button id="appr-always" class="btn btn-sm">Allow for this chat</button>'}
+        <button id="appr-always" class="btn btn-sm">Allow for this chat</button>
         <button id="appr-deny" class="btn btn-rust btn-sm">Deny</button>
       </div>
     </div>
@@ -4144,7 +4140,7 @@ function wireUi() {
     }
     const continueBtn = e.target.closest("[data-continue-message]");
     if (continueBtn && !appState.streaming) {
-      els.promptInput.value = "Continue where you left off.";
+      els.promptInput.value = "Continue where you left off. Keep the partial answer and the proposed edits that are already staged, and finish the task from there.";
       saveDraft();
       await sendCurrentPrompt();
       return;

@@ -76,6 +76,7 @@ async fn main() -> Result<()> {
             Arc::new(Mutex::new(RuntimeManager::default())),
             endpoint,
             None,
+            None,
         )
         .await?;
         let status = handle.status().await;

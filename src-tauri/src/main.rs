@@ -116,6 +116,12 @@ fn main() {
         .map(|p| p.join("data"))
         .unwrap_or_else(default_data_dir);
     let mut cfg = load_config(&config_dir);
+    let keel_cli_available = keel_core::harnesses::detect_harnesses()
+        .iter()
+        .any(|harness| harness.id == "keel-cli" && harness.available);
+    if cfg.adopt_keel_cli_if_unpinned(keel_cli_available) {
+        let _ = keel_core::sessions::save_config(&config_dir, &cfg);
+    }
     if let Some(ref ws) = initial_workspace {
         cfg.recent_workspaces.retain(|w| w != ws);
         cfg.recent_workspaces.insert(0, ws.clone());
@@ -187,6 +193,7 @@ fn main() {
                 } else {
                     auto_start_mobile_port
                 };
+                let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let bind: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
                     match keel_core::mobile_host::start_mobile_host(
@@ -196,6 +203,7 @@ fn main() {
                         runtime_for_setup,
                         None,
                         None,
+                        Some(crate::commands::model_starter(app_handle)),
                     )
                     .await
                     {
@@ -365,6 +373,9 @@ fn main() {
             if let Ok(mut rt) = runtime_for_exit.try_lock() {
                 rt.stop_sync();
             } else {
+                // A message may still be starting the runner and holding the lock.
+                // Kill the noted pid now so quitting frees the GPU either way.
+                keel_core::runtime::kill_noted_runner();
                 let rt_arc = runtime_for_exit.clone();
                 tauri::async_runtime::block_on(async move {
                     if let Ok(mut rt) =

@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::AbortHandle;
 
@@ -843,6 +843,21 @@ pub async fn auto_start_model(
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatus, String> {
     auto_start_local_model(&app, &state).await
+}
+
+/// Phone messages and due schedules start the same local model a desktop
+/// message would. Opening the app does not.
+pub(crate) fn model_starter(app: AppHandle) -> keel_core::mobile_host::EnsureModel {
+    Arc::new(move || {
+        let app = app.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            auto_start_local_model(&app, &state)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::msg)
+        })
+    })
 }
 
 #[tauri::command]
@@ -1761,6 +1776,14 @@ async fn stream_keel_cli(
     *state.active_cli_stop.lock().await = Some(stop);
     let mut recording_error = None;
     let started = Instant::now();
+    let allowance_key = format!(
+        "{}:{}",
+        recorder.session.id,
+        recorder.session.workspace_path.as_deref().unwrap_or("")
+    );
+    let always_allowed = Arc::clone(&state.always_allowed);
+    let approvals = Arc::clone(&state.approvals);
+    let app_for_approval = app.clone();
     let result = run_keel_cli_turn(
         KeelCliTurn {
             root: &root,
@@ -1776,19 +1799,42 @@ async fn stream_keel_cli(
             }
             let _ = app.emit("keel://agent-event", event);
         },
-        |id, tool, summary, arguments| async move {
-            let (sender, receiver) = oneshot::channel();
-            state.approvals.lock().await.insert(id.clone(), sender);
-            let _ = app.emit(
-                "keel://agent-event",
-                AgentEvent::ApprovalRequired {
-                    id,
-                    tool,
-                    summary,
-                    arguments,
-                },
-            );
-            receiver.await.unwrap_or(ApprovalDecision::Deny)
+        move |id, tool, summary, arguments| {
+            let always_allowed = Arc::clone(&always_allowed);
+            let approvals = Arc::clone(&approvals);
+            let app_for_approval = app_for_approval.clone();
+            let allowance_key = allowance_key.clone();
+            async move {
+                if always_allowed
+                    .lock()
+                    .await
+                    .get(&allowance_key)
+                    .is_some_and(|allowed| allowed.contains(&tool))
+                {
+                    return ApprovalDecision::AllowOnce;
+                }
+                let (sender, receiver) = oneshot::channel();
+                approvals.lock().await.insert(id.clone(), sender);
+                let _ = app_for_approval.emit(
+                    "keel://agent-event",
+                    AgentEvent::ApprovalRequired {
+                        id,
+                        tool: tool.clone(),
+                        summary,
+                        arguments,
+                    },
+                );
+                let decision = receiver.await.unwrap_or(ApprovalDecision::Deny);
+                if decision == ApprovalDecision::AllowAlways {
+                    always_allowed
+                        .lock()
+                        .await
+                        .entry(allowance_key)
+                        .or_default()
+                        .insert(tool);
+                }
+                decision
+            }
         },
     )
     .await;
@@ -1963,6 +2009,7 @@ pub async fn save_customize_settings(
     cfg.custom_instructions = update.custom_instructions;
     cfg.auto_apply_edits = update.auto_apply_edits;
     cfg.harness_mode = update.harness_mode;
+    cfg.harness_pinned = true;
     cfg.llama_server_path = update.llama_server_path.filter(|s| !s.trim().is_empty());
     if let Some(ctx) = update.context_window {
         cfg.context_window = if ctx == 0 { 0 } else { ctx.clamp(2048, 32768) };
@@ -2435,7 +2482,7 @@ pub async fn generate_video_script(
             &user,
             limit,
             api_key.as_deref(),
-            false,
+            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -2544,7 +2591,7 @@ pub async fn generate_photo_slides_text(
             &user,
             limit,
             api_key.as_deref(),
-            false,
+            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -3190,6 +3237,7 @@ pub async fn get_mobile_host_status(
 
 #[tauri::command]
 pub async fn set_mobile_host_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     port: Option<u16>,
@@ -3231,6 +3279,7 @@ pub async fn set_mobile_host_enabled(
         Arc::clone(&state.runtime),
         None,
         None,
+        Some(model_starter(app)),
     )
     .await
     .map_err(|e| e.to_string())?;

@@ -2,8 +2,98 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+
+/// Pid of the managed runner. A quit signal can fire while the runtime lock is
+/// held, so the exit path kills this pid without taking that lock.
+static RUNNER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn note_runner_pid(pid: Option<u32>) {
+    RUNNER_PID.store(pid.unwrap_or(0), Ordering::SeqCst);
+}
+
+/// Stops the managed runner even when the runtime lock is busy.
+/// The kernel still delivers this if the desktop process is killed on Linux,
+/// via the parent-death signal armed at spawn.
+pub fn kill_noted_runner() {
+    let pid = RUNNER_PID.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        force_kill_pid(pid);
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+fn install_quit_handler() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            quit_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            quit_handler as *const () as libc::sighandler_t,
+        );
+    });
+}
+
+#[cfg(unix)]
+extern "C" fn quit_handler(sig: i32) {
+    kill_noted_runner();
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// The runner dies with this process: on drop, on a quit signal, and on Linux
+/// even if the desktop is killed before those handlers run.
+fn bind_runner_lifetime(command: &mut Command) {
+    command.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        install_quit_handler();
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            arm_linux_parent_death();
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn arm_linux_parent_death() {
+    // PR_SET_PDEATHSIG: the kernel signals this process when its parent dies,
+    // including SIGKILL and a crash, which never run Drop.
+    const PR_SET_PDEATHSIG: i32 = 1;
+    unsafe {
+        libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL as u64);
+        if libc::getppid() == 1 {
+            libc::raise(libc::SIGKILL);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeStatus {
@@ -282,12 +372,14 @@ impl RuntimeManager {
             command.arg(arg);
         }
         command.stdout(Stdio::null()).stderr(Stdio::from(log));
+        bind_runner_lifetime(&mut command);
         // llama-server binds its own socket. Keep the reservation until the
         // command and its log are ready, then release it immediately before spawn.
         drop(reserved_port);
         let child = command
             .spawn()
             .context("Keel's built-in AI engine couldn't start.")?;
+        note_runner_pid(child.id());
 
         self.child = Some(child);
         self.active_model_id = Some(next.model_id.clone());
@@ -344,23 +436,40 @@ impl RuntimeManager {
     }
 
     pub async fn stop(&mut self) {
+        self.kill_child();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        self.active_model_path = None;
-        self.active_model_id = None;
-        self.active_context_size = None;
-        self.loaded = None;
-        self.last_error = None;
-        self.last_error_details = None;
+        self.clear_loaded();
     }
 
     pub fn stop_sync(&mut self) {
+        self.kill_child();
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
-            let _ = child.try_wait();
+            for _ in 0..50 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
+        self.clear_loaded();
+    }
+
+    fn kill_child(&mut self) {
+        let Some(pid) = self.child.as_ref().and_then(|child| child.id()) else {
+            return;
+        };
+        if RUNNER_PID.load(Ordering::SeqCst) == pid {
+            kill_noted_runner();
+        } else {
+            force_kill_pid(pid);
+        }
+    }
+
+    fn clear_loaded(&mut self) {
         self.active_model_path = None;
         self.active_model_id = None;
         self.active_context_size = None;
@@ -371,7 +480,11 @@ impl RuntimeManager {
 
     pub fn status(&mut self) -> RuntimeStatus {
         if let Some(child) = &mut self.child {
+            let pid = child.id();
             if let Ok(Some(_exit)) = child.try_wait() {
+                if pid.is_some_and(|pid| RUNNER_PID.load(Ordering::SeqCst) == pid) {
+                    note_runner_pid(None);
+                }
                 self.child = None;
                 self.active_model_id = None;
                 self.active_model_path = None;
@@ -989,5 +1102,43 @@ mod runner_check_tests {
     fn a_working_program_passes_the_check() {
         check_runner_starts(Path::new("/usr/bin/true")).unwrap();
         assert!(check_runner_starts(Path::new("/usr/bin/false")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_noted_runner_stops_the_process_without_the_child_handle() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        note_runner_pid(Some(child.id()));
+        kill_noted_runner();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_runner_dies_when_its_parent_dies() {
+        let mut command = Command::new("python3");
+        command
+            .arg("-c")
+            .arg(
+                "import ctypes; libc=ctypes.CDLL(None); sig=ctypes.c_int(); \
+                 libc.prctl(2, ctypes.byref(sig)); raise SystemExit(0 if sig.value==9 else 1)",
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        bind_runner_lifetime(&mut command);
+        let status = command.status().await.unwrap();
+        assert!(
+            status.success(),
+            "runner was not armed with parent-death SIGKILL"
+        );
     }
 }

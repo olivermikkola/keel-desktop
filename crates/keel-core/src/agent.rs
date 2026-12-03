@@ -90,20 +90,44 @@ pub async fn complete_plain_text(
         .json()
         .await
         .context("Your AI model returned an unreadable reply.")?;
-    let raw = body
+    let content = body
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let stripped = if let Some((_, after)) = raw.rsplit_once("</think>") {
-        after.trim()
+        .unwrap_or("");
+    let reasoning = body
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| body.pointer("/choices/0/message/reasoning"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw = if content.trim().is_empty() {
+        reasoning
     } else {
-        raw
+        content
     };
+    let stripped = visible_model_reply(raw);
     if stripped.is_empty() {
         bail!("Your AI model returned an empty reply. Try again.");
     }
-    Ok(stripped.to_string())
+    Ok(stripped)
+}
+
+/// Keeps the answer a small local model actually wrote.
+///
+/// Some models close a thinking tag after the answer and leave nothing after
+/// it. The numbered lines or the three check lines are still the reply.
+pub fn visible_model_reply(raw: &str) -> String {
+    let raw = raw.trim();
+    let text = if let Some((before, after)) = raw.rsplit_once("</think>") {
+        let after = after.trim();
+        if after.is_empty() {
+            before.trim()
+        } else {
+            after
+        }
+    } else {
+        raw
+    };
+    text.trim().trim_start_matches("<think>").trim().to_string()
 }
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1275,6 +1299,18 @@ fn build_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_reply_keeps_an_answer_closed_by_a_think_tag() {
+        let buried = "<think>\n1. Harbor morning | Boats wait for the tide.\n</think>";
+        assert_eq!(
+            visible_model_reply(buried),
+            "1. Harbor morning | Boats wait for the tide."
+        );
+        let after = "draft</think>\nANSWER: Yes\nCONFIDENCE: 100%\nEVIDENCE: Amount due: $42.00";
+        assert!(visible_model_reply(after).starts_with("ANSWER: Yes"));
+        assert!(visible_model_reply("   ").is_empty());
+    }
 
     #[tokio::test]
     async fn unreachable_loopback_error_never_leaks_http_endpoint_details() {

@@ -585,6 +585,123 @@ pub fn build_staged_edit(
     }
 }
 
+/// Apply a unified diff to `original`. Used when a Keel CLI `file_edit` event
+/// carries a diff but not the full new file contents.
+pub fn apply_unified_diff(original: &str, diff: &str) -> Result<String> {
+    let mut lines: Vec<String> = original.split('\n').map(str::to_string).collect();
+    if original.ends_with('\n') {
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+    } else if original.is_empty() {
+        lines.clear();
+    }
+    let diff_lines: Vec<&str> = diff.split('\n').collect();
+    let mut index = 0;
+    let mut saw_hunk = false;
+    let mut no_trailing_newline = false;
+    while index < diff_lines.len() {
+        let line = diff_lines[index];
+        if !line.starts_with("@@") {
+            index += 1;
+            continue;
+        }
+        saw_hunk = true;
+        let old_start = parse_hunk_old_start(line)?;
+        index += 1;
+        let mut hunk = Vec::new();
+        while index < diff_lines.len() && !diff_lines[index].starts_with("@@") {
+            if diff_lines[index].starts_with('\\') {
+                if diff_lines[index].contains("No newline") {
+                    no_trailing_newline = true;
+                }
+                index += 1;
+                continue;
+            }
+            hunk.push(diff_lines[index]);
+            index += 1;
+        }
+        apply_diff_hunk(&mut lines, old_start, &hunk)?;
+    }
+    if !saw_hunk {
+        bail!("The diff has no changes to apply");
+    }
+    let mut out = lines.join("\n");
+    if !lines.is_empty() && !no_trailing_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn parse_hunk_old_start(header: &str) -> Result<usize> {
+    let range = header
+        .split_whitespace()
+        .nth(1)
+        .context("The diff hunk is missing its old range")?;
+    let start = range
+        .trim_start_matches('-')
+        .split(',')
+        .next()
+        .context("The diff hunk has an empty old range")?;
+    start
+        .parse::<usize>()
+        .with_context(|| format!("The diff hunk range `{range}` is not a line number"))
+}
+
+fn apply_diff_hunk(lines: &mut Vec<String>, old_start: usize, hunk: &[&str]) -> Result<()> {
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    for line in hunk {
+        if line.is_empty() {
+            continue;
+        } else if let Some(text) = line.strip_prefix(' ') {
+            old_lines.push(text.to_string());
+            new_lines.push(text.to_string());
+        } else if let Some(text) = line.strip_prefix('-') {
+            old_lines.push(text.to_string());
+        } else if let Some(text) = line.strip_prefix('+') {
+            new_lines.push(text.to_string());
+        } else {
+            bail!("Unrecognized diff line: {line}");
+        }
+    }
+    let preferred = old_start.saturating_sub(1).min(lines.len());
+    let at = if old_lines.is_empty() {
+        preferred
+    } else {
+        find_hunk_span(lines, &old_lines, preferred)?
+    };
+    lines.splice(at..at + old_lines.len(), new_lines);
+    Ok(())
+}
+
+fn find_hunk_span(lines: &[String], old_lines: &[String], preferred: usize) -> Result<usize> {
+    if old_lines.is_empty() {
+        return Ok(preferred.min(lines.len()));
+    }
+    let exact = preferred + old_lines.len() <= lines.len()
+        && lines[preferred..preferred + old_lines.len()] == old_lines[..];
+    if exact {
+        return Ok(preferred);
+    }
+    if old_lines.len() > lines.len() {
+        bail!("The diff no longer matches the file. Review it against the current contents.");
+    }
+    let last = lines.len() - old_lines.len();
+    let mut best: Option<(usize, usize)> = None;
+    for start in 0..=last {
+        if lines[start..start + old_lines.len()] == old_lines[..] {
+            let distance = start.abs_diff(preferred);
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((start, distance));
+            }
+        }
+    }
+    best.map(|(start, _)| start).with_context(|| {
+        "The diff no longer matches the file. Review it against the current contents."
+    })
+}
+
 pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
     ensure_not_mcp_config(&edit.path)?;
     if let Some(ref np) = edit.new_path {
@@ -596,8 +713,22 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let content = edit.new_content.as_deref().unwrap_or("");
-            std::fs::write(&resolved, content)?;
+            let content = if let Some(content) = edit.new_content.clone() {
+                content
+            } else if !edit.diff.trim().is_empty() {
+                let current = if resolved.is_file() {
+                    std::fs::read_to_string(&resolved).with_context(|| {
+                        format!("Reading {} before applying its diff", edit.path)
+                    })?
+                } else {
+                    String::new()
+                };
+                apply_unified_diff(&current, &edit.diff)?
+            } else {
+                bail!("This edit has no new file contents to apply");
+            };
+            std::fs::write(&resolved, &content)?;
+            edit.new_content = Some(content);
         }
         StagedEditKind::Delete => {
             if resolved.exists() {
@@ -1086,6 +1217,44 @@ mod tests {
         assert!(tail.contains("395: line-0395-"));
         assert!(tail.contains("400: line-0400-"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cli_diff_applies_onto_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("keel_diff_apply_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        let diff = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() { println!(\"hi\"); }\n";
+        let patched = apply_unified_diff("fn main() {}\n", diff).unwrap();
+        assert_eq!(patched, "fn main() { println!(\"hi\"); }\n");
+
+        let mut edit = StagedEdit {
+            id: "call-1".into(),
+            kind: StagedEditKind::Edit,
+            path: "main.rs".into(),
+            new_path: None,
+            summary: "Keel CLI edit · main.rs".into(),
+            old_content: None,
+            new_content: None,
+            diff: diff.into(),
+            added_lines: 1,
+            removed_lines: 1,
+            status: StagedEditStatus::Pending,
+        };
+        apply_staged_edit(&dir, &mut edit).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("main.rs")).unwrap(),
+            "fn main() { println!(\"hi\"); }\n"
+        );
+        assert_eq!(edit.status, StagedEditStatus::Applied);
+
+        let created = apply_unified_diff(
+            "",
+            "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n",
+        )
+        .unwrap();
+        assert_eq!(created, "hello\nworld\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

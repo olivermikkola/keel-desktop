@@ -368,12 +368,14 @@ async def first_run(browser, port):
     await page.close()
 
 async def second_launch(browser, port):
-    """The model is already installed: opening the app starts it, and a message typed early is not lost."""
+    """The model stays off until a message is sent, and that message is not lost while it wakes."""
     page = await new_page(browser, port, hold_start=True)
-    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='auto_start_model')")
-    await page.locator('#model-pill-label').get_by_text('Waking up your AI', exact=False).wait_for()
+    await page.locator('#model-pill-label').get_by_text('Start your AI', exact=False).wait_for()
+    assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='auto_start_model')")
     await page.locator('#prompt-input').fill('Hello early Keel')
     await page.locator('#send-btn').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='auto_start_model')")
+    await page.locator('#model-pill-label').get_by_text('Waking up your AI', exact=False).wait_for()
     await page.get_by_text('Your message sends as soon as your AI is ready', exact=True).wait_for()
     assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='send_message')")
     await page.screenshot(path=str(OUTPUT / 'second-launch-waking.png'))
@@ -394,9 +396,10 @@ async def main(port):
         await page.goto(f'http://127.0.0.1:{port}')
         await page.get_by_role('heading', name='What can I help with?', exact=True).wait_for()
         assert await page.locator('#workspace-pill-btn').is_hidden()
-        # The installed model starts by itself on launch; nobody has to find a button.
-        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='auto_start_model')")
-        await page.locator('#model-pill-label').get_by_text('Test local model', exact=False).wait_for()
+        # Opening the app leaves the installed model off so it does not take the GPU.
+        await page.locator('#model-pill-label').get_by_text('Start your AI', exact=False).wait_for()
+        await page.locator('#telemetry-left').get_by_text('Your AI is off. Send a message to start it.', exact=True).wait_for()
+        assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='auto_start_model')")
         # Quick model switcher opens right in place from the top pill.
         await page.locator('#model-pill-btn').click()
         await page.locator('#model-switcher-menu').get_by_text('ON THIS COMPUTER', exact=False).wait_for()

@@ -501,6 +501,47 @@ fn continue_history_keeps_partial_interrupted_answer_without_footer_or_pure_erro
 }
 
 #[test]
+fn continue_history_includes_pending_proposed_edits() {
+    use keel_core::tools::{StagedEdit, StagedEditKind, StagedEditStatus};
+    let mut session = empty_session();
+    session
+        .messages
+        .push(user("Fix the pull request template."));
+    session.messages.push(UiMessage {
+        id: "stopped-partial".into(),
+        role: "assistant".into(),
+        content: "The template is missing a test plan.\n\nReply stopped. Your partial answer and proposed edits have been kept.".into(),
+        status: "failed".into(),
+        ..user("")
+    });
+    session.messages.push(UiMessage {
+        id: "continue-turn".into(),
+        ..user("Continue where you left off.")
+    });
+    session.staged_edits.push(StagedEdit {
+        id: "edit-1".into(),
+        kind: StagedEditKind::Edit,
+        path: ".github/pull_request_template.md".into(),
+        new_path: None,
+        summary: "Add a test plan".into(),
+        old_content: None,
+        new_content: None,
+        diff: "--- a/.github/pull_request_template.md\n+++ b/.github/pull_request_template.md\n@@ -1 +1,2 @@\n template\n+## Test plan\n".into(),
+        added_lines: 1,
+        removed_lines: 0,
+        status: StagedEditStatus::Pending,
+    });
+
+    let history = keel_core::context::history(&session, None, 8192);
+    assert_eq!(history[1].content, "The template is missing a test plan.");
+    assert!(history[2]
+        .content
+        .contains(".github/pull_request_template.md"));
+    assert!(history[2].content.contains("## Test plan"));
+    assert!(history[2].content.contains("already staged"));
+}
+
+#[test]
 fn document_importer_accepts_common_source_and_config_extensions() {
     for (name, sample) in [
         ("main.go", "package main\nfunc main() {}\n"),
