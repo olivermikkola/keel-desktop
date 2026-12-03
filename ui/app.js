@@ -427,7 +427,7 @@ function renderToolOrEditHtml(tool) {
       ? `<div class="inline-edit-footer">
            <button class="inline-edit-btn reject" ${appState.streaming ? "disabled" : ""} data-edit-reject="${escapeHtml(staged.id)}">${hasDraft ? "Discard" : "Reject"}</button>
            ${hasDraft
-             ? `<button class="inline-edit-btn approve" data-edit-preview="${escapeHtml(staged.id)}">Preview draft</button>`
+             ? `<button class="inline-edit-btn approve" ${appState.streaming ? "disabled" : ""} data-edit-preview="${escapeHtml(staged.id)}">Preview draft</button>`
              : `<button class="inline-edit-btn approve" ${appState.streaming ? "disabled" : ""} data-edit-approve="${escapeHtml(staged.id)}">Approve</button>`}
          </div>`
       : `<div class="inline-edit-resolved ${staged.status === "applied" ? "applied" : ""}">
@@ -1889,6 +1889,10 @@ async function loadViewerContent() {
   const draft = appState.viewerTab === "preview" && [...(appState.session?.staged_edits || [])].reverse()
     .find((edit) => edit.path === file && previewableDraft(edit));
   if (draft) {
+    if (appState.streaming) {
+      els.viewerContent.innerHTML = '<div class="viewer-empty" role="status">Preparing the draft for preview…</div>';
+      return;
+    }
     const content = /\.html?$/i.test(file)
       ? await inlineWorkspaceImages(draft.new_content, file, (relPath) =>
         invoke(relPath.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image", {
@@ -1902,10 +1906,10 @@ async function loadViewerContent() {
     bar.className = "viewer-toolbar creative-draft-bar";
     bar.innerHTML = `
       <div class="grow">
-        <strong>${appState.streaming ? "Draft preview" : "Ready to save"}</strong>
+        <strong>Ready to save</strong>
         <span class="muted" title="${escapeHtml(ws)}">${escapeHtml(shortPath(ws))}/${escapeHtml(file)}</span>
       </div>
-      <button type="button" class="btn btn-primary btn-sm" id="save-creative-draft" ${appState.streaming ? "disabled" : ""}>
+      <button type="button" class="btn btn-primary btn-sm" id="save-creative-draft">
         ${CREATIVE_SAVE_LABELS[appState.session.app_preset]}
       </button>`;
     bar.querySelector("button").onclick = (event) => diffViewCallbacks().onApprove(draft.id, event.currentTarget);

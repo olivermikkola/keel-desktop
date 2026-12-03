@@ -371,6 +371,7 @@ async def first_run(browser, port):
     await page.screenshot(path=str(OUTPUT / 'first-run-creation.png'))
     await page.locator('#send-btn').click()
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='send_message'&&c.args.input.prompt==='Make a moon cafe page'&&c.args.input.workspace_path==='/test/Creations/Web Pages demo')")
+    await page.get_by_role('button', name='Save page', exact=True).wait_for()
     draft = page.frame_locator('.viewer-iframe')
     await draft.get_by_role('heading', name='Moon Bean', exact=True).wait_for()
     await draft.get_by_role('button', name='Open', exact=True).click()
