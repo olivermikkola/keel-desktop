@@ -170,7 +170,15 @@ export function createImageWorkspace({
     container.innerHTML = `
       <div class="hub-heading"><span class="eyebrow">APPS</span><h1>What do you want to make?</h1>
       <p>Pick an app below. Everything runs privately on your computer — no cloud account required.</p></div>
-      <div class="apps-section-head"><h2>Create pictures, videos &amp; audio</h2><p class="muted">Optional creative tools that save straight to your folder.</p></div>
+      <div class="apps-section-head"><h2>Build, write &amp; study</h2></div>
+      <div class="apps-preset-grid">${everydayCards.map((app) => `
+        <article class="capability-card preset-app-card">
+          <h3>${escapeHtml(app.title)}</h3>
+          <p>${escapeHtml(app.summary)}</p>
+          <p class="muted app-example">${escapeHtml(app.example)}</p>
+          <button class="btn btn-sm" data-open-preset="${escapeHtml(app.id)}" aria-label="Start ${escapeHtml(app.title)}">Start</button>
+        </article>`).join("")}</div>
+      <div class="apps-section-head"><h2>Pictures, video &amp; more</h2></div>
       <div class="capability-grid">${CAPABILITIES.map((cap) => `
         <article class="capability-card ${cap.id === state.activeTool ? "selected" : ""}">
           <div class="row"><h3>${escapeHtml(cap.title)}</h3><span class="capability-badge">${capabilityBadgeLabel(cap)}</span></div>
@@ -179,14 +187,6 @@ export function createImageWorkspace({
             : cap.id === "text" ? '<button class="btn btn-sm" id="tool-models">Choose AI model</button>'
             : cap.id === "audio" && openSettings ? '<button class="btn btn-sm" id="tool-audio-settings">Open audio settings</button>'
             : ""}
-        </article>`).join("")}</div>
-      <div class="apps-section-head"><h2>Write, plan &amp; study</h2><p class="muted">Each app opens a focused workspace ready for that job.</p></div>
-      <div class="apps-preset-grid">${everydayCards.map((app) => `
-        <article class="capability-card preset-app-card">
-          <div class="row"><h3>${escapeHtml(app.title)}</h3><span class="capability-badge">Ready</span></div>
-          <p>${escapeHtml(app.summary)}</p>
-          <p class="muted app-example">${escapeHtml(app.example)}</p>
-          <button class="btn btn-sm" data-open-preset="${escapeHtml(app.id)}">Start</button>
         </article>`).join("")}</div>
       <section id="app-workspace" tabindex="-1" aria-label="${escapeHtml(workspaceTitle)}">
       ${state.activeTool === "video" ? '<div id="video-studio-host"></div>' : state.activeTool === "carousels" ? '<div id="photo-slides-host"></div>' : state.activeTool === "decide" ? '<div id="document-check-host"></div>' : `

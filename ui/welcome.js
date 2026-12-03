@@ -95,7 +95,7 @@ export function createWelcome(api) {
       <ol class="welcome-steps">${steps}</ol>
       ${chips ? `<div class="welcome-wait"><p>Too slow? Pick a question now. Keel answers the second it is ready.</p><div class="welcome-chips">${chips}</div></div>` : ""}
       <div class="welcome-desktop-actions"><button id="welcome-background" data-primary class="btn" type="button">Keep exploring while it downloads</button>${stage === "start" ? "" : ' <button id="welcome-pause" class="btn btn-ghost" type="button">Pause download</button>'}</div>`;
-    body.querySelector("#welcome-background").onclick = hide;
+    body.querySelector("#welcome-background").onclick = explore;
     const pause = body.querySelector("#welcome-pause");
     if (pause) pause.onclick = async () => {
       pause.disabled = true;
@@ -121,7 +121,7 @@ export function createWelcome(api) {
         <button id="welcome-skip" class="btn btn-ghost btn-sm" type="button">Keep exploring</button>
       </div>`;
     body.querySelector("#welcome-resume").onclick = start;
-    body.querySelector("#welcome-skip").onclick = hide;
+    body.querySelector("#welcome-skip").onclick = explore;
   }
 
   function renderError() {
@@ -196,7 +196,7 @@ export function createWelcome(api) {
         api.markDone();
         hide();
         await api.refresh();
-        toast("Connected. Ask your first question.");
+        toast("Your AI is connected.");
         api.ready();
       } catch (failure) {
         body.querySelector("#welcome-existing-error").textContent = friendlyRuntimeError(failure);
@@ -222,7 +222,7 @@ export function createWelcome(api) {
       api.markDone();
       hide();
       await api.refresh();
-      toast("Your AI is ready. Ask it anything.");
+      toast("Your AI is ready.");
       api.ready();
     } catch (failure) {
       busy = false;
@@ -239,7 +239,8 @@ export function createWelcome(api) {
   }
 
   function hide() { root.classList.add("hidden"); api.changed(); }
-  function skip() { api.markDone(); hide(); }
+  function explore() { hide(); api.explore(); }
+  function skip() { api.markDone(); explore(); }
 
   function open() {
     root.classList.remove("hidden");

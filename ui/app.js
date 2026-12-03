@@ -207,7 +207,13 @@ const welcome = createWelcome({
     if (appState.session && !appState.session.messages.length && !appState.streaming) renderChat();
   },
   queuePrompt: queueFirstPrompt,
-  ready: async () => { renderAll(); await sendQueuedPrompt(); els.promptInput.focus(); },
+  explore: showFirstRunApps,
+  ready: async () => {
+    if (await showFirstRunApps()) return;
+    renderAll();
+    await sendQueuedPrompt();
+    if (MODES[appState.activeView]) els.promptInput.focus();
+  },
 });
 
 function saveDraft() {
@@ -265,6 +271,19 @@ function applyAppearance(next) {
   } catch {
     // Ignore storage errors.
   }
+}
+
+let firstRunSessionId = null;
+
+async function showFirstRunApps() {
+  const session = appState.session;
+  if (!session || session.id !== firstRunSessionId || appState.activeView !== "chat"
+      || session.messages.length || els.promptInput.value.trim()
+      || appState.pendingDocuments.length || appState.sendWhenReady) return false;
+  firstRunSessionId = null;
+  await setActiveView("tools");
+  els.viewTools.querySelector("[data-open-preset]")?.focus({ preventScroll: true });
+  return true;
 }
 
 function markWelcomeDone() {
@@ -623,8 +642,10 @@ async function init() {
   await images.reload();
   renderAll();
   window.__KEEL_READY__ = { preset: appState.session.app_preset };
-  if (isFirstRun(welcomeFlag(), appState.bootstrap)) welcome.show();
-  else markWelcomeDone();
+  if (isFirstRun(welcomeFlag(), appState.bootstrap)) {
+    if (!initialWs) firstRunSessionId = appState.session.id;
+    welcome.show();
+  } else markWelcomeDone();
   setInterval(async () => {
     if (!appState.bootstrap) return;
     try {
@@ -747,15 +768,16 @@ async function refreshWorkspaceFiles() {
   }
 }
 
-async function openWorkspace({ sample = false, carryDraft = false, folderPath = null } = {}) {
+async function openWorkspace({ sample = false, creation = null, carryDraft = false, folderPath = null } = {}) {
   if (appState.choosingWorkspace || appState.streaming) return false;
   appState.choosingWorkspace = true;
   try {
-    const path = folderPath
-      ? folderPath
-      : sample
-        ? await invoke("prepare_sample_workspace")
-        : await invoke("pick_workspace_folder", { currentPath: appState.workspacePath });
+    let path = folderPath;
+    if (!path) {
+      if (creation) path = await invoke("prepare_creation_workspace", { preset: creation });
+      else if (sample) path = await invoke("prepare_sample_workspace");
+      else path = await invoke("pick_workspace_folder", { currentPath: appState.workspacePath });
+    }
     if (!path) return false;
     const session = appState.session;
     const mode = modeForPreset(session?.app_preset);
@@ -869,16 +891,23 @@ function renderSidebar() {
   els.appsList.innerHTML = "";
   const activePreset = appState.session?.app_preset || "general";
   els.appsList.classList.toggle("hidden", appState.activeView !== "work");
-  const circleIds = ["websites", "sheets", "docs", "study", "slides"];
-  for (const id of circleIds) {
+  const workApps = [
+    ["websites", "Web Pages"],
+    ["sheets", "Sheets"],
+    ["docs", "Docs"],
+    ["study", "Study"],
+    ["slides", "Slides"],
+  ];
+  for (const [id, label] of workApps) {
     const preset = b.presets.find((p) => p.id === id);
     if (!preset) continue;
     const btn = document.createElement("button");
     btn.className = `app-circle-btn ${activePreset === preset.id ? "active" : ""}`;
     btn.title = preset.summary;
+    btn.setAttribute("aria-label", preset.title);
     btn.innerHTML = `
       <div class="app-circle-ring">${APP_ICONS[id] || APP_ICONS.docs}</div>
-      <span>${escapeHtml(preset.title)}</span>
+      <span>${escapeHtml(label)}</span>
     `;
     btn.onclick = () => createNewSession(preset.id);
     els.appsList.appendChild(btn);
@@ -1423,7 +1452,9 @@ function renderChat() {
     const setup = welcome.status();
     const setupBusy = setup.busy;
     const canWake = Boolean(modelToWake(b));
-    const needsFolder = modeForPreset(preset.id) !== "chat" && !appState.workspacePath;
+    const mode = modeForPreset(preset.id);
+    const needsFolder = mode !== "chat" && !appState.workspacePath;
+    const creativePreset = mode === "work" && preset.id !== "general";
     const recentFolders = needsFolder
       ? (b.config?.recent_workspaces || []).slice(0, 4)
       : [];
@@ -1431,7 +1462,7 @@ function renderChat() {
       ? `<div class="recent-folders-row">${recentFolders.map((dir) => `<button type="button" class="btn btn-ghost btn-sm" data-recent-folder="${escapeHtml(dir)}" title="${escapeHtml(dir)}">${escapeHtml(shortPath(dir))}</button>`).join("")}</div>`
       : "";
     const action = needsFolder
-      ? `<button class="btn btn-primary" id="empty-open-folder">Open folder</button>${preset.id === "general" ? ' <button class="btn btn-ghost" id="empty-sample-folder">Try with sample files</button>' : ""}${recentFoldersHtml}`
+      ? `${creativePreset ? '<button class="btn btn-primary" id="empty-create-folder">Start a new project</button> ' : ""}<button class="btn ${creativePreset ? "btn-ghost" : "btn-primary"}" id="empty-open-folder">${creativePreset ? "Use an existing folder" : "Open folder"}</button>${preset.id === "general" ? ' <button class="btn btn-ghost" id="empty-sample-folder">Try with sample files</button>' : ""}${recentFoldersHtml}`
       : live || appState.waking ? "" : setup.paused ? '<button class="btn btn-primary" id="chat-setup-btn">Resume setup</button>' : setupBusy ? '<button class="btn btn-primary" id="chat-setup-btn">See setup progress</button>' : canWake ? '<button class="btn btn-primary" id="chat-setup-btn">Start your AI</button>' : '<button class="btn btn-primary" id="chat-setup-btn">Set up my AI</button>';
     const status = appState.waking ? '<p class="empty-status" role="status">Waking up your AI. You can type your question now.</p>' : "";
     const openCli = preset.id === "code" && b.config.harness_mode === "keel-cli"
@@ -1451,11 +1482,13 @@ function renderChat() {
         <h1>${escapeHtml(heading)}</h1>
         <p>${escapeHtml(preset.summary)}</p>
         ${action}${openCli}${journalBtns}${status}${boundaryNotice}
+        ${creativePreset ? '<p class="muted">Pick an example to edit before sending.</p>' : ""}
         <div class="starters-grid">${starters}</div>
       </div>
     `;
     els.chatScroll.querySelector("#chat-setup-btn")?.addEventListener("click", () => (canWake && !setupBusy && !setup.paused ? wakeAssistant() : welcome.show()));
     els.chatScroll.querySelector("#empty-open-folder")?.addEventListener("click", () => openWorkspace());
+    els.chatScroll.querySelector("#empty-create-folder")?.addEventListener("click", () => openWorkspace({ creation: preset.id }));
     els.chatScroll.querySelector("#empty-sample-folder")?.addEventListener("click", () => openWorkspace({ sample: true }));
     els.chatScroll.querySelectorAll("[data-recent-folder]").forEach((btn) => {
       btn.addEventListener("click", () => openWorkspace({ folderPath: btn.getAttribute("data-recent-folder") }));
@@ -1464,10 +1497,16 @@ function renderChat() {
     els.chatScroll.querySelector("#empty-reveal-cli-journal")?.addEventListener("click", () => revealKeelSessionLog());
     els.chatScroll.querySelector("#empty-export-cli-journal")?.addEventListener("click", () => exportKeelSessionLog());
     els.chatScroll.querySelectorAll("[data-starter]").forEach((btn) => {
-      btn.onclick = () => {
-        els.promptInput.value = btn.getAttribute("data-starter");
+      btn.onclick = async () => {
+        els.promptInput.value = btn.dataset.starter;
         saveDraft();
-        sendCurrentPrompt();
+        if (creativePreset) {
+          if (needsFolder) await openWorkspace({ creation: preset.id, carryDraft: true });
+          autoSizePromptInput();
+          els.promptInput.focus();
+        } else {
+          await sendCurrentPrompt();
+        }
       };
     });
     return;

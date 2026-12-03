@@ -139,6 +139,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'setup_local_ai':runtime={...runtime,state:'running',active_model_id:'test'};result=runtime;break;
  case 'pick_workspace_folder':result=window.__test.cancelPicker ? null : '/test/project';break;
  case 'prepare_sample_workspace':result='/test/Sample Work';break;
+ case 'prepare_creation_workspace':result='/test/Creations/Web Pages demo';break;
  case 'set_workspace_folder': {
  const s=sessions.find(s=>s.id===args.sessionId); if(s) s.workspace_path=args.path;
  cfg.recent_workspaces=[args.path];result=args.path;break;}
@@ -353,13 +354,27 @@ async def first_run(browser, port):
     await page.wait_for_function("window.__test.calls.filter(c=>c.cmd==='setup_local_ai').length===2")
     await page.evaluate("window.__test.finishSetup()")
     await page.locator('#welcome-overlay').wait_for(state='hidden')
+    await page.get_by_role('heading', name='What do you want to make?').wait_for()
+    await page.screenshot(path=str(OUTPUT / 'first-run-apps.png'))
+    await page.get_by_role('button', name='Start Web Pages').click()
+    await page.locator('#empty-create-folder').wait_for()
+    await page.locator('[data-starter]').first.click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='set_workspace_folder'&&c.args.path==='/test/Creations/Web Pages demo')")
+    assert await page.locator('#prompt-input').input_value() == 'Help me get started'
+    assert not await page.evaluate("window.__test.calls.some(c=>['pick_workspace_folder','send_message'].includes(c.cmd))")
+    await page.locator('#prompt-input').fill('Make a moon cafe page')
+    await page.screenshot(path=str(OUTPUT / 'first-run-creation.png'))
+    await page.locator('#send-btn').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='send_message'&&c.args.input.prompt==='Make a moon cafe page'&&c.args.input.workspace_path==='/test/Creations/Web Pages demo')")
     assert not page.errors, page.errors
     await page.close()
 
-    # Skipping is fine: the empty chat keeps a one-click way back, and the app never nags with the welcome again.
+    # Skipping opens Apps. Chat still offers setup and the welcome stays dismissed on restart.
     page = await new_page(browser, port, first_run=True)
     await page.locator('#welcome-skip').click()
     await page.locator('#welcome-overlay').wait_for(state='hidden')
+    await page.get_by_role('heading', name='What do you want to make?').wait_for()
+    await page.locator('.mode-nav-item[data-view="chat"]').click()
     await page.locator('#chat-setup-btn').get_by_text('Set up my AI', exact=True).wait_for()
     await page.reload()
     await page.get_by_role('heading', name='What can I help with?', exact=True).wait_for()

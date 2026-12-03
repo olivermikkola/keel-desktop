@@ -90,27 +90,27 @@ impl AppPreset {
             ],
             AppPreset::Websites => &[
                 "Make a one-page site for a local cafe, open weekdays 8-16",
-                "Make a clean product landing page with dark mode",
+                "Make a neon website for Moon Bean, a cafe on the moon that opens at midnight",
                 "Make a simple interactive to-do list page",
             ],
             AppPreset::Sheets => &[
                 "Make a monthly budget table with rent, food, transport, and savings",
-                "Which row in my spreadsheet has the highest total?",
-                "Summarize my spreadsheet data by category",
+                "Build a grocery budget for a weekend camping trip",
+                "Make a simple weekly workout tracker",
             ],
             AppPreset::Docs => &[
                 "Write a one-page project brief",
-                "Turn my notes into a structured report",
-                "Write a clear summary document for this folder",
+                "Draft a friendly invite for a game night",
+                "Write a one-page plan for a neighborhood book swap",
             ],
             AppPreset::Study => &[
-                "Make flashcards from the notes in this folder",
+                "Make 8 flashcards about the parts of a plant",
                 "Quiz me with 5 multiple-choice questions about the solar system",
                 "Make 10 flashcards of Finnish phrases for traveling",
             ],
             AppPreset::Slides => &[
                 "Make a 5-slide pitch deck for a neighborhood bakery",
-                "Turn my notes into a 6-slide presentation",
+                "Make a 6-slide deck about a weekend art festival",
                 "Make a short slide deck explaining how solar panels work",
             ],
         }
