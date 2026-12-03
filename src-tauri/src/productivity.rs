@@ -376,24 +376,45 @@ pub struct LibraryItem {
     pub path: String,
     pub workspace_path: String,
     pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub conversation_title: Option<String>,
+    pub available: bool,
     pub kind: String,
     pub updated_at: u64,
 }
 #[tauri::command]
 pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>, String> {
     let mut items = std::collections::HashMap::new();
-    for summary in sessions::list_sessions(&state.data_dir) {
+    let mut workspaces = std::collections::BTreeMap::new();
+    for path in &state.config.lock().await.recent_workspaces {
+        workspaces.insert(path.clone(), None);
+    }
+    for project in projects::list_projects(&state.data_dir) {
+        if let Some(path) = project.workspace_path {
+            workspaces.insert(path, Some(project.id));
+        }
+    }
+    let mut summaries = sessions::list_sessions(&state.data_dir);
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for summary in summaries {
         let Ok(session) = sessions::load_session(&state.data_dir, &summary.id) else {
             continue;
         };
         let Some(workspace) = session.workspace_path else {
             continue;
         };
-        for edit in session
-            .staged_edits
-            .iter()
-            .filter(|edit| edit.status == keel_core::tools::StagedEditStatus::Applied)
-        {
+        let project_id = workspaces.entry(workspace.clone()).or_default();
+        if project_id.is_none() {
+            *project_id = session.project_id.clone();
+        }
+        for edit in session.staged_edits.iter().filter(|edit| {
+            edit.status == keel_core::tools::StagedEditStatus::Applied
+                && edit.kind != keel_core::tools::StagedEditKind::Delete
+        }) {
             let path = edit.new_path.as_ref().unwrap_or(&edit.path).clone();
             let key = format!("{workspace}:{path}");
             let kind = std::path::Path::new(&path)
@@ -407,6 +428,9 @@ pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>
                 path,
                 workspace_path: workspace.clone(),
                 project_id: session.project_id.clone(),
+                conversation_id: Some(session.id.clone()),
+                conversation_title: Some(session.title.clone()),
+                available: false,
                 kind,
                 updated_at: session.updated_at,
             };
@@ -422,6 +446,9 @@ pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>
                 path,
                 workspace_path: job.workspace_path,
                 project_id: None,
+                conversation_id: None,
+                conversation_title: None,
+                available: false,
                 kind: "png".into(),
                 updated_at: job.created_at,
             });
@@ -436,18 +463,67 @@ pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>
                 path,
                 workspace_path: job.workspace_path,
                 project_id: None,
+                conversation_id: None,
+                conversation_title: None,
+                available: false,
                 kind: "mp4".into(),
                 updated_at: job.created_at,
             });
         }
     }
-    let mut result: Vec<_> = items.into_values().collect();
-    result.retain(|item| {
-        keel_core::tools::confine_path(std::path::Path::new(&item.workspace_path), &item.path)
-            .is_ok_and(|p| p.is_file())
+    for (workspace, project_id) in workspaces {
+        for deck in keel_core::carousel::list_workspace_carousels(std::path::Path::new(&workspace))
+        {
+            let path = deck.html_path;
+            let key = format!("{workspace}:{path}");
+            items.entry(key.clone()).or_insert_with(|| LibraryItem {
+                id: key,
+                name: deck.title,
+                path,
+                workspace_path: workspace.clone(),
+                project_id: project_id.clone(),
+                conversation_id: None,
+                conversation_title: None,
+                available: false,
+                kind: "slides".into(),
+                updated_at: deck.created_at,
+            });
+        }
+    }
+    let mut result: Vec<_> = items
+        .into_values()
+        .filter_map(|mut item| {
+            let root = std::path::Path::new(&item.workspace_path);
+            let path = keel_core::tools::confine_path(root, &item.path).ok()?;
+            item.available = path.is_file();
+            Some(item)
+        })
+        .collect();
+    result.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
     });
-    result.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn reveal_library_file(
+    app: AppHandle,
+    workspace_path: String,
+    rel_path: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let root = keel_core::tools::validate_workspace_root(std::path::Path::new(&workspace_path))
+        .map_err(|error| error.to_string())?;
+    let path =
+        keel_core::tools::confine_path(&root, &rel_path).map_err(|error| error.to_string())?;
+    if path.is_file() {
+        app.opener().reveal_item_in_dir(path)
+    } else {
+        app.opener().open_path(root.to_string_lossy(), None::<&str>)
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

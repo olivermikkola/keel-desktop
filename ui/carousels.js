@@ -356,21 +356,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     };
 
     host.querySelectorAll("[data-open-deck]").forEach((btn) => {
-      btn.onclick = async () => {
-        const relPath = btn.dataset.openDeck;
-        try {
-          state.activePreviewHtml = await invoke("read_photo_slides_html", {
-            workspacePath: getWorkspace(),
-            relPath,
-          });
-          const found = state.decks.find((d) => d.html_path === relPath);
-          state.activePreviewTitle = found?.title || relPath;
-          state.activePreviewPath = relPath;
-          renderInto(host);
-        } catch (err) {
-          notice(String(err));
-        }
-      };
+      btn.onclick = () => openDeck(host, btn.dataset.openDeck);
     });
 
     host.querySelectorAll("[data-edit-deck]").forEach((btn) => {
@@ -389,6 +375,21 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     });
   }
 
+  async function openDeck(host, relPath) {
+    const workspacePath = getWorkspace();
+    try {
+      const html = await invoke("read_photo_slides_html", { workspacePath, relPath });
+      if (workspacePath !== getWorkspace()) return;
+      const found = state.decks.find((deck) => deck.html_path === relPath);
+      state.activePreviewHtml = html;
+      state.activePreviewTitle = found?.title || relPath;
+      state.activePreviewPath = relPath;
+      renderInto(host);
+    } catch (error) {
+      notice(String(error));
+    }
+  }
+
   async function reload(host) {
     const ws = getWorkspace();
     if (!ws) {
@@ -404,5 +405,5 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     if (host) renderInto(host);
   }
 
-  return { renderInto, reload };
+  return { renderInto, reload, openDeck };
 }

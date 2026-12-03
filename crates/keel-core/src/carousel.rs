@@ -486,7 +486,9 @@ pub fn build_carousel_deck(
 
 /// Lists saved Photo Slides manifests inside `<workspace>/photo-slides/`.
 pub fn list_workspace_carousels(workspace_root: &Path) -> Vec<CarouselDeckSummary> {
-    let dir = workspace_root.join("photo-slides");
+    let Ok(dir) = crate::tools::confine_path(workspace_root, "photo-slides") else {
+        return Vec::new();
+    };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -496,6 +498,13 @@ pub fn list_workspace_carousels(workspace_root: &Path) -> Vec<CarouselDeckSummar
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(path) = crate::tools::confine_path(workspace_root, &format!("photo-slides/{name}"))
+        else {
+            continue;
+        };
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(deck) = serde_json::from_str::<CarouselDeckSummary>(&raw) {
                 if crate::tools::confine_path(workspace_root, &deck.html_path)

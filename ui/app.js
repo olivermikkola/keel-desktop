@@ -172,22 +172,31 @@ const everyday = createEveryday({
     if (project?.workspace_path) appState.workspacePath = project.workspace_path;
     await createNewSession(project?.workspace_path ? "general" : "chat");
   },
+  openConversation: (id) => loadSession(id),
   openArtifact: async (item) => {
-    const preset = item.kind === "html" ? "websites" : item.kind === "csv" ? "sheets" : item.kind === "md" ? "docs" : "general";
+    if (item.kind === "slides") {
+      appState.workspacePath = item.workspace_path;
+      appState.activeProjectId = item.project_id;
+      await refreshWorkspaceFiles();
+      await setActiveView("tools");
+      await images.openPhotoSlides(item.path);
+      return;
+    }
+    const kind = (item.kind || "").toLowerCase();
+    const preset = ["html", "htm"].includes(kind) ? "websites" : kind === "csv" ? "sheets" : kind === "md" ? "docs" : "general";
     const previewKinds = new Set(["html", "htm", "csv", "md", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
-    appState.workspacePath = item.workspace_path;
-    appState.activeProjectId = item.project_id;
-    const existing = (appState.bootstrap?.sessions || []).find(
-      (s) => s.workspace_path === item.workspace_path && modeForPreset(s.app_preset) === "work",
-    );
-    if (existing) {
-      await loadSession(existing.id);
-    } else {
-      await createNewSession(preset);
+    const existing = (appState.bootstrap?.sessions || []).find((session) => session.id === item.conversation_id)
+      || (appState.bootstrap?.sessions || []).find((session) =>
+        session.workspace_path === item.workspace_path && modeForPreset(session.app_preset) === "work",
+      );
+    if (existing) await loadSession(existing.id);
+    if (!existing || activeWorkspacePath() !== item.workspace_path) {
+      appState.activeProjectId = item.project_id;
+      await createNewSession(preset, item.workspace_path);
     }
     appState.viewerFile = item.path;
     appState.viewerOpen = true;
-    appState.viewerTab = previewKinds.has((item.kind || "").toLowerCase()) ? "preview" : "code";
+    appState.viewerTab = previewKinds.has(kind) ? "preview" : "code";
     renderAll();
   },
 });

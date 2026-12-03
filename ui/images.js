@@ -421,6 +421,10 @@ export function createImageWorkspace({
   }
   return {
     render(target) { container = target; render(); },
+    async openPhotoSlides(path) {
+      await openStudio("carousels");
+      await carouselsStudio.openDeck(container.querySelector("#photo-slides-host"), path);
+    },
     isDocumentCheckOpen() { return state.activeTool === "decide"; },
     addDroppedDocuments: documentCheckStudio.addDroppedDocuments,
     onDocumentCheckProgress: documentCheckStudio.onProgress,
