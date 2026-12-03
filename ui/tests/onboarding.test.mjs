@@ -65,7 +65,7 @@ test("setup errors become plain advice and keep the raw text for the details dra
   assert.match(friendlySetupError("???").message, /Something went wrong/);
 });
 
-test("the installed model starts by itself, but only when that is safe and unambiguous", () => {
+test("a message starts the installed model, but only when that is safe and unambiguous", () => {
   const base = { runtime: { state: "stopped" }, config: { selected_model_id: "b" }, models: [{ id: "a", installed: true }, { id: "b", installed: true }] };
   assert.equal(modelToWake(base), "b");
   assert.equal(modelToWake({ ...base, config: { selected_model_id: "missing" } }), "a");

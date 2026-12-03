@@ -1,5 +1,5 @@
 // Pure helpers for first-run: download progress, plain-language errors, and
-// the "wake the assistant on launch" decision. No DOM access, so they run in `node --test`.
+// which installed model a message should start. No DOM access, so they run in `node --test`.
 import { formatBytes } from "./state.js";
 
 const SAMPLE_WINDOW_MS = 6000;
@@ -166,7 +166,7 @@ export function modelCheckIntro() {
   return "Three short questions: a saved preference, a number in a note, and a question the note does not answer.";
 }
 
-/** Which installed model to start automatically when the app opens, or null. */
+/** Which installed model a message should start, or null when one is already live. */
 export function modelToWake(bootstrap) {
   if (!bootstrap || bootstrap.config?.external_base_url) return null;
   if (!["stopped", "error"].includes(bootstrap.runtime?.state)) return null;

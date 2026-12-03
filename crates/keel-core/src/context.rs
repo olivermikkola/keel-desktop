@@ -2,6 +2,7 @@ use crate::compaction::ChatTurnMessage;
 use crate::documents::{excerpt, Document};
 use crate::projects::Project;
 use crate::sessions::{ChatSession, DesktopConfig};
+use crate::tools::{StagedEdit, StagedEditKind, StagedEditStatus};
 
 pub fn instructions(config: &DesktopConfig, project: Option<&Project>) -> String {
     let mut parts = vec![config.custom_instructions.clone()];
@@ -122,8 +123,44 @@ pub fn history_with_vision(
                 .take(MAX_VISION_IMAGES)
                 .collect();
         }
+        let note = pending_edit_note(&session.staged_edits);
+        if !note.is_empty() {
+            last_user.content.push_str(&note);
+        }
     }
     result
+}
+
+fn pending_edit_note(edits: &[StagedEdit]) -> String {
+    let pending: Vec<&StagedEdit> = edits
+        .iter()
+        .filter(|edit| edit.status == StagedEditStatus::Pending)
+        .take(6)
+        .collect();
+    if pending.is_empty() {
+        return String::new();
+    }
+    let mut note = String::from(
+        "\n\nProposed edits are already staged. Keep them unless asked to change them, and finish the interrupted work from the partial answer.",
+    );
+    for edit in pending {
+        let kind = match edit.kind {
+            StagedEditKind::Create => "create",
+            StagedEditKind::Delete => "delete",
+            StagedEditKind::Rename => "rename",
+            StagedEditKind::Edit => "edit",
+        };
+        note.push_str(&format!("\n\n- {kind} {} — {}", edit.path, edit.summary));
+        if !edit.diff.trim().is_empty() {
+            let diff: String = edit.diff.chars().take(1200).collect();
+            note.push('\n');
+            note.push_str(&diff);
+            if edit.diff.chars().count() > 1200 {
+                note.push_str("\n…");
+            }
+        }
+    }
+    note
 }
 
 pub fn export_markdown(session: &ChatSession) -> String {
