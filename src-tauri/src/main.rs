@@ -407,6 +407,7 @@ fn main() {
             commands::run_audio_tts,
             commands::get_mobile_host_status,
             commands::set_mobile_host_enabled,
+            commands::install_keel_cli,
             commands::rotate_mobile_host_token,
             commands::list_host_schedules,
             commands::create_host_schedule,

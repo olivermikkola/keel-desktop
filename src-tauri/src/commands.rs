@@ -3395,6 +3395,42 @@ pub async fn trigger_host_schedule(
         .map_err(|e| e.to_string())
 }
 
+/// Copy a user-picked Keel Code binary into Desktop's private CLI directory.
+///
+/// Verifies the file actually runs and identifies itself as Keel before copying;
+/// the copy is what `detect_harnesses()` finds even when a `keel` shim for a
+/// different tool sits earlier on PATH.
+#[tauri::command]
+pub async fn install_keel_cli(app: AppHandle) -> Result<Vec<HarnessOption>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose the keel executable")
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let Some(file) = picked else {
+        return Ok(detect_harnesses());
+    };
+    let src = file.into_path().map_err(|error| error.to_string())?;
+    let output = std::process::Command::new(&src)
+        .arg("--version")
+        .output()
+        .map_err(|_| "That file could not run. Choose the keel executable itself.".to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !text.to_ascii_lowercase().contains("keel") {
+        return Err("That program did not identify itself as Keel Code.".into());
+    }
+    keel_core::harnesses::install_desktop_cli(&src).map_err(|error| error.to_string())?;
+    Ok(detect_harnesses())
+}
+
 #[cfg(test)]
 mod audio_prepare_pack_vram_wiring {
     use super::*;

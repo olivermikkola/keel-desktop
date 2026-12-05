@@ -3773,7 +3773,10 @@ function openCustomizeModal() {
             <option value="131072" ${b.config.context_window === 131072 ? "selected" : ""}>131,072 tokens (128K · 64 GB+ RAM)</option>
           </select>
           <label><strong>Engine for Code mode</strong></label>
-          <select id="cust-harness" class="select-field">${harnessOptions}</select>
+          <div class="row" style="gap:6px;align-items:center">
+            <select id="cust-harness" class="select-field grow">${harnessOptions}</select>
+            <button type="button" id="cust-find-keel" class="btn btn-sm btn-ghost" title="Pick the keel executable and keep a private copy">Find Keel Code…</button>
+          </div>
           ${harnessHint}
           <label><strong>Custom local engine path</strong></label>
           <input id="cust-llama" class="input mono" value="${escapeHtml(b.config.llama_server_path || "")}" placeholder="Leave blank to use Keel's built-in engine" />
@@ -3991,6 +3994,25 @@ function openCustomizeModal() {
       }
       closeModal();
       welcome.show();
+    };
+    card.querySelector("#cust-find-keel").onclick = async (ev) => {
+      ev.target.disabled = true;
+      try {
+        const list = await invoke("install_keel_cli");
+        const installed = (list || []).find((h) => h.id === "keel-cli");
+        if (!installed || !installed.available) return; // dialog cancelled
+        const select = card.querySelector("#cust-harness");
+        const option = [...select.options].find((o) => o.value === "keel-cli");
+        if (option) {
+          option.textContent = installed.name;
+          select.value = "keel-cli";
+        }
+        showToast("Keel Code installed. Save to use it for Code.");
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        ev.target.disabled = false;
+      }
     };
     card.querySelector("#cust-save").onclick = async () => {
       const prevCtx = b.config.context_window || 0;
