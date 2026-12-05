@@ -2432,6 +2432,8 @@ button:focus:not(:focus-visible) {
 .mic-btn.needs-setup { opacity: 0.6; border-style: dashed; }
 /* A check that passed but would make every reply feel slow. */
 .check-slow { color: #e0a458; }
+/* Cost line under a connected provider, and its test result. */
+.switcher-note { padding: 0 12px 8px; font-size: 12px; color: var(--muted, #9aa0a6); }
 .card.highlight { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 2px; }
 @keyframes mic-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, 0.35); }

@@ -1415,6 +1415,13 @@ function renderModelSwitcher() {
         </span>
         <span class="switcher-check">✓</span>
       </div>
+      <div class="switcher-note">Billed by that provider on your own key. Keel does not see or track your spending.</div>
+      <button type="button" class="switcher-item" id="switcher-test-provider">
+        <span class="switcher-item-main">
+          <strong>Test connection</strong>
+          <span class="switcher-item-sub" id="switcher-provider-status">Not checked yet</span>
+        </span>
+      </button>
       <button type="button" class="switcher-item" id="switcher-use-builtin" ${busy ? "disabled" : ""}>
         <span class="switcher-item-main">
           <strong>Switch back to built-in AI</strong>
@@ -1475,6 +1482,27 @@ function renderModelSwitcher() {
       appState.selectedModelInspectorId = btn.dataset.inspectDamaged;
       setActiveView("models");
     };
+  });
+  menu.querySelector("#switcher-test-provider")?.addEventListener("click", async () => {
+    const paint = (text) => {
+      const slot = document.getElementById("switcher-provider-status");
+      if (slot) slot.textContent = text;
+    };
+    paint("Checking…");
+    try {
+      const health = await invoke("check_external_provider");
+      if (!health.reachable) {
+        paint(`Not reachable: ${friendlyRuntimeError(health.error || "no answer")}`);
+        return;
+      }
+      const count = health.models?.length || 0;
+      const first = health.models?.[0];
+      paint(
+        `Reachable in ${health.latency_ms} ms${count ? ` · ${count} model${count === 1 ? "" : "s"}${first ? ` · ${first}` : ""}` : ""}`,
+      );
+    } catch (err) {
+      paint(friendlyRuntimeError(err));
+    }
   });
   menu.querySelector("#switcher-use-builtin")?.addEventListener("click", async () => {
     closeModelSwitcher();

@@ -442,6 +442,7 @@ fn main() {
             commands::remove_capability_pack,
             commands::get_runtime_status,
             commands::set_external_endpoint,
+            commands::check_external_provider,
             commands::clear_external_endpoint,
             commands::download_catalog_model,
             commands::delete_model,

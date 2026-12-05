@@ -41,7 +41,7 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 2. **Model packs:** adapters, manifests, resumable downloads, removal, VRAM scheduling, and per-tier memory guidance exist. An interrupted download is remembered and picks up where it stopped on the next launch; a queue that runs several model downloads in the background does not exist yet.
 3. **Voice in the product:** the Settings try-run and the composer mic/read-aloud share the same local STT/TTS runners. Whisper base is still an unpinned placeholder; a voice pack has to be installed in Settings before either button works.
 4. **Video:** short-video rendering runs locally through FFmpeg when it is installed. The studio checks for the tool when it opens, shows the platform install command, and keeps rendering disabled until FFmpeg is detected; it does not install the runtime itself.
-5. **Explicit remote providers:** opt-in endpoint/auth configuration with a stored key and clear location labels exist; cost labels and a per-provider health check remain open.
+5. **Explicit remote providers:** opt-in endpoint/auth configuration with a stored key, clear location labels, an explicit cost line (billed by the provider on your own key — Keel does not see or track spending), and a timed **Test connection** that reports what the server offers are in place.
 
 Images generation still needs a separately installed image server. System RAM and GPU/VRAM detection inform model sizing and pack scheduling; keep-alive holds the chosen model between messages, using the graphics-or-processor choice from Settings. Media runtimes (image server, FFmpeg, Whisper/Piper) stay user-managed.
 
