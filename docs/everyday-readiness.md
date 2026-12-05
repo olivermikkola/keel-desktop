@@ -1,6 +1,6 @@
-# Everyday assistant — 0.6.0
+# Everyday assistant — 0.7.x
 
-The target is an assistant a person can use for recurring writing, document, data, and coding work without managing model-server commands. 0.4.0 made those workflows concrete; 0.5.0 adds approved web search, Chat vision, keep-alive, and a model check; 0.6.0 adds Keel CLI Code mode, VRAM/pack scheduling, held-out eval scaffolding, local STT/TTS packs, and explicit opt-in remote providers. It does not establish parity with Claude Pro, or justify a blanket recommendation to cancel a subscription.
+The target is an assistant a person can use for recurring writing, document, data, and coding work without managing model-server commands. 0.4.0 made those workflows concrete; 0.5.0 added approved web search, Chat vision, keep-alive, and a model check; 0.6.0 added Keel CLI Code mode, VRAM/pack scheduling, held-out eval scaffolding, local STT/TTS packs, and explicit opt-in remote providers. 0.7.x adds easy GGUF discovery, signed in-app updates, a phone-pairing host with a 24/7 scheduler, a video studio, and the Home surface for runs that need attention. It does not establish parity with Claude Pro, or justify a blanket recommendation to cancel a subscription.
 
 ## Ready for testing
 
@@ -14,6 +14,8 @@ The target is an assistant a person can use for recurring writing, document, dat
 - Library: approved workspace files and generated PNGs, linked back into Work. Files remain in their original folders.
 - Recovery: a durable assistant draft records partial output and staged edits. Cancellation, server errors, and app restarts retain that state. File review waits until generation ends, preventing concurrent snapshot writes from losing an approval. Shell/MCP approvals are installed before the UI is notified and grants apply to the current thread/folder.
 - Streaming: UTF-8 survives arbitrary byte boundaries; split reasoning and tool tags do not leak into the visible reply. Oversized tool output is explicitly shortened to fit context. Older conversation turns can be compacted; oversized current requests fail with a useful explanation instead of silently truncating the user's request.
+- Home: shows the turn that is running, what it needs (review, stop, retry), and recent conversations with pending files or a stopped reply. Opening Home during a turn does not switch the underlying conversation.
+- Phone and schedules: a local HTTPS host with pinned TLS pairs Keel Mobile by QR code; a phone message or a due schedule wakes the same local model a desktop message would. Schedules run while Keel Desktop is open, or through `keel-desktop-cli host` on a headless machine. Interrupted runs are marked on the next start rather than replayed.
 
 ## Verification available in the repository
 
