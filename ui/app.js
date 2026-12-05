@@ -12,6 +12,7 @@ import {
 import {
   MAX_VOICE_SECONDS,
   formatRecordingTime,
+  speechReady,
   startVoiceCapture,
   voiceSetupHint,
   wavToBase64,
@@ -1658,6 +1659,40 @@ let readAloudAudio = null;
 let readAloudMessageId = null;
 let readAloudButton = null;
 
+// null means "not known yet"; only a confirmed missing pack changes the click.
+let voiceSttReady = null;
+let voiceTtsReady = null;
+
+async function refreshSpeechAvailability() {
+  try {
+    const packs = await invoke("list_audio_packs");
+    voiceSttReady = speechReady(packs, "stt");
+    voiceTtsReady = speechReady(packs, "tts");
+  } catch {
+    voiceSttReady = null;
+    voiceTtsReady = null;
+  }
+  paintMicAvailability();
+}
+
+function paintMicAvailability() {
+  if (!els.micBtn) return;
+  els.micBtn.classList.toggle("needs-setup", voiceSttReady === false);
+  setMicState(voiceTranscribing ? "busy" : voiceRecorder ? "recording" : "idle");
+}
+
+/** Open Settings at the speech card instead of failing after a recording. */
+function openSpeechSetup() {
+  openCustomizeModal();
+  requestAnimationFrame(() => {
+    const card = document.getElementById("audio-settings-card");
+    if (!card) return;
+    card.classList.add("highlight");
+    card.scrollIntoView({ block: "center", behavior: "smooth" });
+    setTimeout(() => card.classList.remove("highlight"), 2400);
+  });
+}
+
 function setMicState(state) {
   if (!els.micBtn) return;
   els.micBtn.classList.toggle("recording", state === "recording");
@@ -1668,7 +1703,9 @@ function setMicState(state) {
       ? "Stop and transcribe"
       : state === "busy"
         ? "Transcribing…"
-        : "Record and transcribe locally (needs a speech pack in Settings → Audio)";
+        : voiceSttReady === false
+          ? "Set up speech to record a message"
+          : "Record and transcribe locally";
 }
 
 function insertTranscript(text) {
@@ -1681,6 +1718,10 @@ function insertTranscript(text) {
 
 async function toggleVoiceRecording() {
   if (voiceTranscribing) return;
+  if (!voiceRecorder && voiceSttReady === false) {
+    openSpeechSetup();
+    return;
+  }
   if (voiceRecorder) {
     const recorder = voiceRecorder;
     voiceRecorder = null;
@@ -1743,6 +1784,10 @@ function stopReadAloud(restoreLabel = true) {
 
 async function toggleReadAloud(message, button) {
   if (!message) return;
+  if (voiceTtsReady === false) {
+    openSpeechSetup();
+    return;
+  }
   if (readAloudMessageId === message.id) {
     stopReadAloud();
     return;
@@ -3451,6 +3496,7 @@ function openCustomizeModal() {
 
     const audioCard = document.createElement("div");
     audioCard.className = "card";
+    audioCard.id = "audio-settings-card";
     audioCard.innerHTML = `
       <strong>Speech packs</strong>
       <p class="muted">Download Whisper or Piper model files, then register the matching local runner. You can also register a runner for a model you already have.</p>
@@ -3628,6 +3674,7 @@ function openCustomizeModal() {
           })
           .join("");
 
+        refreshSpeechAvailability();
         slot.querySelectorAll("[data-audio-download]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             btn.disabled = true;
@@ -4325,6 +4372,7 @@ function wireUi() {
   };
   if (els.micBtn) {
     els.micBtn.onclick = () => { toggleVoiceRecording(); };
+    refreshSpeechAvailability();
   }
   const chatCol = document.querySelector(".chat-column");
   if (chatCol) {
