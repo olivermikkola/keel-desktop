@@ -247,8 +247,8 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     }
     // A copy installed for Desktop, so a Hermes profile named `keel` on PATH
     // does not hide the real Keel Code CLI.
-    if let Some(dir) = dirs::data_local_dir() {
-        if let Some(found) = find_named_in_dir(&dir.join("keel-desktop").join("cli"), &names, bin) {
+    if let Some(dir) = desktop_cli_dir() {
+        if let Some(found) = find_named_in_dir(&dir, &names, bin) {
             return Some(found);
         }
     }
@@ -262,6 +262,45 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Directory Desktop owns for a Keel Code CLI copy (`<data>/keel-desktop/cli`).
+pub fn desktop_cli_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("keel-desktop").join("cli"))
+}
+
+/// Copy a user-picked `keel` binary into Desktop's private CLI directory.
+///
+/// A Hermes/other profile shim named `keel` on PATH can shadow the real binary;
+/// placing the real one here gives Desktop a stable, non-shadowed engine.
+pub fn install_cli_binary_into(dir: &Path, src: &Path) -> Result<PathBuf> {
+    if !src.is_file() {
+        bail!("Choose the keel executable file, not a folder.");
+    }
+    let meta = std::fs::metadata(src).context("read the chosen keel binary")?;
+    if meta.len() == 0 {
+        bail!("That file is empty.");
+    }
+    std::fs::create_dir_all(dir).context("create the Desktop CLI directory")?;
+    let name = if cfg!(windows) { "keel.exe" } else { "keel" };
+    let dest = dir.join(name);
+    if src.canonicalize().ok().as_deref() != dest.canonicalize().ok().as_deref() {
+        std::fs::copy(src, &dest).context("copy the keel binary")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dest)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dest, perms)?;
+    }
+    Ok(dest)
+}
+
+/// Copy a picked binary into [`desktop_cli_dir`].
+pub fn install_desktop_cli(src: &Path) -> Result<PathBuf> {
+    let dir = desktop_cli_dir().context("no Desktop data directory on this system")?;
+    install_cli_binary_into(&dir, src)
 }
 
 /// Default Keel CLI journal folder (`~/.keel/sessions`) when it exists.
@@ -1958,6 +1997,35 @@ mod tests {
         assert!(edit.diff.contains("println!"), "diff={}", edit.diff);
         assert_eq!(edit.status, StagedEditStatus::Pending);
         assert!(edit.added_lines >= 1 && edit.removed_lines >= 1);
+    }
+
+    #[test]
+    fn install_cli_binary_copies_and_marks_executable() {
+        let root = std::env::temp_dir().join(format!("keel_install_cli_{}", uuid::Uuid::new_v4()));
+        let src = root.join("picked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&src, b"#!/bin/sh\necho keel 0.1\n").unwrap();
+        let dir = root.join("cli");
+        let dest = install_cli_binary_into(&dir, &src).unwrap();
+        assert!(dest.starts_with(&dir));
+        assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&src).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "installed binary must be executable");
+        }
+        assert!(
+            install_cli_binary_into(&dir, &root).is_err(),
+            "a folder is refused"
+        );
+        let empty = root.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(
+            install_cli_binary_into(&dir, &empty).is_err(),
+            "an empty file is refused"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
