@@ -1,0 +1,109 @@
+name: Measure Apple Metal held-out targets
+
+# Manual only: this downloads a model and runs the held-out pack on an Apple
+# Silicon runner. Results are uploaded as an artifact; nothing is published to
+# docs/everyday-readiness.md automatically.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Repeats per held-out case (publish needs >= 5)"
+        required: true
+        default: "5"
+      hardware:
+        description: "metal (Apple GPU) or cpu"
+        required: true
+        default: "metal"
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: macos-14
+    timeout-minutes: 60
+    env:
+      MODEL_REPO: LiquidAI/LFM3-1.7B-GGUF
+      MODEL_REVISION: cd0c74c575b5c416f3011b5b4c298077f26ca8c2
+      MODEL_FILE: LFM3-1.7B-Q4_K_M.gguf
+      MODEL_SHA256: 3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4
+      MODEL_ALIAS: lfm3-1.7b
+      EVAL_PORT: "19181"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install llama.cpp
+        run: brew install llama.cpp
+
+      - name: Cache the eval model
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: eval-${{ env.MODEL_FILE }}-${{ env.MODEL_REVISION }}
+
+      - name: Download and verify the model
+        run: |
+          mkdir -p models
+          if [ ! -f "models/${MODEL_FILE}" ]; then
+            curl -fL --retry 3 \
+              "https://huggingface.co/${MODEL_REPO}/resolve/${MODEL_REVISION}/${MODEL_FILE}" \
+              -o "models/${MODEL_FILE}"
+          fi
+          echo "${MODEL_SHA256}  models/${MODEL_FILE}" | shasum -a 256 -c -
+
+      - name: Start llama-server
+        run: |
+          NGL=99
+          if [ "${{ inputs.hardware }}" = "cpu" ]; then NGL=0; fi
+          nohup llama-server -m "models/${MODEL_FILE}" -c 8192 \
+            --host 127.0.0.1 --port "${EVAL_PORT}" -ngl "$NGL" \
+            --alias "${MODEL_ALIAS}" > llama-server.log 2>&1 &
+          for i in $(seq 1 180); do
+            if curl -fsS "http://127.0.0.1:${EVAL_PORT}/health" > /dev/null; then
+              echo "llama-server healthy after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "llama-server did not become healthy"
+          tail -50 llama-server.log
+          exit 1
+
+      - name: Run the held-out pack
+        run: |
+          PEAK=$(ps -o rss= -p "$(pgrep -f 'llama-server' | head -1)" | awk '{printf "%.0f", $1/1024}')
+          mkdir -p docs/eval-results
+          OUT="docs/eval-results/$(date -u +%Y-%m-%d)-lfm3-1.7b-${{ inputs.hardware }}.json"
+          KEEL_EVAL_URL="http://127.0.0.1:${EVAL_PORT}/v1" \
+          KEEL_EVAL_MODEL="${MODEL_ALIAS}" \
+          KEEL_EVAL_PACK=held_out \
+          KEEL_EVAL_RUNS="${{ inputs.runs }}" \
+          KEEL_EVAL_HARDWARE="${{ inputs.hardware }}" \
+          KEEL_EVAL_PEAK_RSS_MB="$PEAK" \
+          KEEL_EVAL_OUT="$OUT" \
+          cargo run -p keel-core --example evaluate_local | tee eval-stdout.json
+          echo "REPORT_PATH=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "### Held-out result"
+            echo ""
+            echo '```json'
+            cat "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop llama-server
+        if: always()
+        run: pkill -f llama-server || true
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: held-out-${{ inputs.hardware }}-${{ github.run_id }}
+          path: |
+            docs/eval-results/*.json
+            eval-stdout.json
+            llama-server.log
+          if-no-files-found: warn

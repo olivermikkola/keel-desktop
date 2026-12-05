@@ -58,6 +58,13 @@ Re-run against a deliberately started local OpenAI-compatible server. **Measure 
 
 CI keeps the publish path honest without inventing cells: the main `CI` workflow runs `scripts/test_publish_eval_targets.py`, and the dispatchable **Eval targets evidence** workflow (`.github/workflows/eval-targets-evidence.yml`) re-runs that suite plus `--scaffold`. Optionally pass a human-supplied `docs/eval-results/*.json` for `--dry-run` validation and artifact upload — never auto-fills the Published targets table.
 
+### Metal and 27B measurements
+
+Two gaps need a specific machine, so they are one-command runs rather than CI gates:
+
+- **Apple Metal:** run the **Measure Apple Metal held-out targets** workflow from the Actions tab (`workflow_dispatch`). It downloads the pinned LFM3 1.7B GGUF, verifies its SHA-256, runs `held_out` × the requested repeats on a macOS ARM runner, and uploads the report JSON. It never edits the table below; apply a reviewed row with `publish_eval_targets.py`.
+- **Local GGUF (the 27B rows):** `scripts/measure_held_out.sh <model.gguf> <alias> cpu 5 docs/eval-results/<date>-<alias>-cpu.json` starts the installed `llama-server`, waits for health, runs the pack, and stops it. The 27B Q2_0 model is already in the desktop data directory.
+
 ### Scaffold (no invented metrics)
 
 ```bash
