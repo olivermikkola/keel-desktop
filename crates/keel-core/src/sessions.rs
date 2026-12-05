@@ -196,6 +196,38 @@ pub struct SessionSummary {
     pub workspace_path: Option<String>,
     pub message_count: usize,
     pub updated_at: u64,
+    #[serde(default)]
+    pub latest_reply_status: Option<String>,
+    #[serde(default)]
+    pub pending_edits: usize,
+}
+
+impl From<ChatSession> for SessionSummary {
+    fn from(session: ChatSession) -> Self {
+        let latest_reply_status = session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .map(|message| message.status.clone());
+        let pending_edits = session
+            .staged_edits
+            .iter()
+            .filter(|edit| edit.status == crate::tools::StagedEditStatus::Pending)
+            .count();
+        Self {
+            id: session.id,
+            title: session.title,
+            project_id: session.project_id,
+            pinned: session.pinned,
+            app_preset: session.app_preset,
+            workspace_path: session.workspace_path,
+            message_count: session.messages.len(),
+            updated_at: session.updated_at,
+            latest_reply_status,
+            pending_edits,
+        }
+    }
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -269,16 +301,7 @@ pub fn list_sessions(data_dir: &Path) -> Vec<SessionSummary> {
         }
         if let Ok(raw) = std::fs::read_to_string(&p) {
             if let Ok(s) = serde_json::from_str::<ChatSession>(&raw) {
-                out.push(SessionSummary {
-                    id: s.id,
-                    title: s.title,
-                    project_id: s.project_id,
-                    pinned: s.pinned,
-                    app_preset: s.app_preset,
-                    workspace_path: s.workspace_path,
-                    message_count: s.messages.len(),
-                    updated_at: s.updated_at,
-                });
+                out.push(SessionSummary::from(s));
             }
         }
     }

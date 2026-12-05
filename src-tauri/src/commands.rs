@@ -1719,7 +1719,12 @@ pub async fn send_message(
                 let mut restored =
                     load_session(&state.data_dir, &input.session_id).map_err(|e| e.to_string())?;
                 if let Some(message) = restored.messages.last_mut() {
-                    message.status = "failed".into();
+                    message.status = if error.is_cancelled() {
+                        "stopped"
+                    } else {
+                        "failed"
+                    }
+                    .into();
                     message.content.push_str(if error.is_cancelled() {
                         "\n\nReply stopped. Your partial answer and proposed edits have been kept."
                     } else {

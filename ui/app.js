@@ -1,3 +1,4 @@
+import { renderHome } from "./home.js";
 import { createEveryday } from "./everyday.js";
 import { createArenaCompare } from "./arena.js";
 import { createImageWorkspace } from "./images.js";
@@ -112,6 +113,7 @@ const els = {
   viewTools: document.getElementById("view-tools"),
   viewArena: document.getElementById("view-arena"),
   viewLibrary: document.getElementById("view-library"),
+  viewHome: document.getElementById("view-home"),
   viewConnectors: document.getElementById("view-connectors"),
   chatScroll: document.getElementById("chat-scroll"),
   noticeSlot: document.getElementById("notice-slot"),
@@ -479,7 +481,8 @@ function renderToolOrEditHtml(tool) {
 }
 
 async function setActiveView(view) {
-  if (appState.streaming || appState.choosingWorkspace) return;
+  const backToActiveRun = appState.activeView === "home" && modeForPreset(appState.session?.app_preset) === view;
+  if (appState.choosingWorkspace || (appState.streaming && view !== "home" && !backToActiveRun)) return;
   if (MODES[view]) {
     const currentPreset = appState.session?.app_preset;
     const returningFromWorkSubApp = view === "work" && appState.activeView === "work" && currentPreset && currentPreset !== "general";
@@ -494,6 +497,7 @@ async function setActiveView(view) {
     }
   }
   appState.activeView = view;
+  if (view === "home" && !appState.streaming) await refreshBootstrap();
   if (view === "models") {
     await refreshBootstrap();
   }
@@ -879,12 +883,33 @@ async function exportKeelSessionLog() {
   }
 }
 
+function renderHomeView() {
+  const request = appState.streaming && [...(appState.session?.messages || [])].reverse()
+    .find((message) => message.role === "user");
+  renderHome(els.viewHome, {
+    sessions: appState.bootstrap?.sessions || [],
+    activeRun: appState.streaming && appState.session ? {
+      id: appState.session.id,
+      title: request?.content.replace(/\s+/g, " ").trim().slice(0, 100) || appState.session.title,
+      needsApproval: !!els.approvalSlot.childElementCount,
+    } : null,
+    open: (id) => appState.streaming && id === appState.session.id
+      ? setActiveView(modeForPreset(appState.session.app_preset))
+      : loadSession(id),
+    stop: stopGeneration,
+    apps: () => setActiveView("tools"),
+    library: () => setActiveView("library"),
+  });
+}
+
 function renderAll() {
   renderSidebar();
   renderHeader();
   renderViewVisibility();
   if (appState.activeView === "models") {
     renderModelsWorkspace();
+  } else if (appState.activeView === "home") {
+    renderHomeView();
   } else if (appState.activeView === "library") {
     everyday.renderLibrary(els.viewLibrary).catch((error) => showToast(String(error)));
   } else if (appState.activeView === "tools") {
@@ -909,6 +934,7 @@ function renderViewVisibility() {
   els.viewTools.classList.toggle("hidden", appState.activeView !== "tools");
   els.viewArena.classList.toggle("hidden", appState.activeView !== "arena");
   els.viewLibrary.classList.toggle("hidden", appState.activeView !== "library");
+  els.viewHome.classList.toggle("hidden", appState.activeView !== "home");
   els.viewConnectors.classList.toggle("hidden", appState.activeView !== "connectors");
 }
 
@@ -1617,7 +1643,8 @@ function renderMessageHtml(msg) {
   const lastUser = [...appState.session.messages].reverse().find((m) => m.role === "user");
   const isLastMsg = msg === appState.session.messages[appState.session.messages.length - 1];
   const canRetry = !msg.unsent && isLastMsg && !(msg.tool_calls?.length) && lastUser && !lastUser.unsent;
-  const canContinue = !msg.unsent && isLastMsg && msg.status === "failed";
+  const interrupted = msg.status === "failed" || msg.status === "stopped";
+  const canContinue = !msg.unsent && isLastMsg && interrupted;
   const retrySendBtn = msg.unsent
     ? `<button class="text-action" data-retry-unsent ${disabled}>Retry send</button>`
     : "";
@@ -1625,7 +1652,7 @@ function renderMessageHtml(msg) {
     ? `<button class="text-action" data-continue-message ${disabled}>Continue</button>`
     : "";
   return `<div class="msg assistant" data-message-id="${escapeHtml(msg.id)}">${thinkingHtml}${toolsHtml}<div class="bubble markdown-body">${renderMarkdown(msg.content)}</div>
-    ${msg.status === "failed" ? '<span class="reply-status">Reply interrupted · partial answer kept</span>' : ""}
+    ${interrupted ? `<span class="reply-status">Reply ${msg.status === "stopped" ? "stopped" : "interrupted"} · partial answer kept</span>` : ""}
     <div class="message-actions"><button class="text-action" data-copy-message="${escapeHtml(msg.id)}">Copy</button>${continueBtn}${retrySendBtn}${canRetry ? `<button class="text-action" data-retry-message="${escapeHtml(lastUser.id)}" ${disabled}>Try again</button>` : ""}</div></div>`;
 }
 
@@ -1669,6 +1696,7 @@ function handleAgentEvent(ev) {
   } else if (ev.type === "approval_required") {
     els.telemetryLeft.textContent = "Waiting for approval";
     renderApprovalCard(ev);
+    if (appState.activeView === "home") renderHomeView();
   } else if (ev.type === "turn_finished") {
     const fromServer = Number(ev.elapsed_secs);
     const fromClock = streamingStartedAt ? (Date.now() - streamingStartedAt) / 1000 : 0;
@@ -1709,6 +1737,7 @@ function renderApprovalCard(req) {
   const decide = async (decision) => {
     els.approvalSlot.innerHTML = "";
     await invoke("respond_approval", { id: req.id, decision });
+    if (appState.activeView === "home") renderHomeView();
   };
   document.getElementById("appr-once").onclick = () => decide("allow_once");
   document.getElementById("appr-always")?.addEventListener("click", () => decide("allow_always"));
@@ -4059,6 +4088,12 @@ async function importBrowserFiles(fileList) {
   renderAttachmentChips();
 }
 
+async function stopGeneration() {
+  if (!appState.streaming) return;
+  els.telemetryLeft.textContent = "Stopping…";
+  await invoke("stop_generation");
+}
+
 function wireUi() {
   try {
     const savedThink = localStorage.getItem(THINKING_STORAGE_KEY);
@@ -4359,11 +4394,7 @@ function wireUi() {
   };
 
   els.sendBtn.onclick = sendCurrentPrompt;
-  els.stopBtn.onclick = async () => {
-    els.telemetryLeft.textContent = "Stopping…";
-    await invoke("stop_generation");
-    els.telemetryLeft.textContent = "Stopped";
-  };
+  els.stopBtn.onclick = stopGeneration;
   els.promptInput.addEventListener("input", () => { autoSizePromptInput(); saveDraft(); });
   els.promptInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {

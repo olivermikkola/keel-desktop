@@ -23,7 +23,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  window.__test.calls.push({cmd,args});
  let result;
  switch(cmd) {
- case 'get_bootstrap_state': result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'}].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),sessions:sessions.map(s=>({...s})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:false}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
+ case 'get_bootstrap_state': result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'}].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:false}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
  case 'refresh_mcp_servers': result=[];break;
  case 'toggle_mcp_server': result=[];break;
  case 'set_workspace_mcp_trust': result=[];break;
@@ -170,6 +170,16 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'send_message': {
  const s=sessions.find(s=>s.id===args.input.session_id);
  s.messages.push({id:'u'+Date.now(),role:'user',content:args.input.prompt,attachments:args.input.attachments || []});
+ if (window.__test.holdDesktopTurn) {
+  s.title=args.input.prompt;
+  return new Promise(resolve=>{
+   window.__test.finishDesktopTurn=()=>{
+    s.messages.push({id:'stopped',role:'assistant',content:'Part of your answer.',tool_calls:[],status:'stopped'});
+    resolve(s);
+   };
+   emit('keel://agent-event',{type:'approval_required',id:'review-current-run',summary:'Check the weather',tool:'web_search',arguments:{query:'weather forecast'}});
+  });
+ }
  let tool_calls=[];
  if(s.app_preset!=='chat') {
  const edit={id:crypto.randomUUID(),path:'brief.md',summary:'Create brief.md',diff:'--- brief.md\n+++ brief.md\n+# Brief',new_content:'# Brief',added_lines:1,removed_lines:0,status:'pending'};
@@ -184,6 +194,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  }
  s.messages.push({id:'a'+Date.now(),role:'assistant',content:'Ready to help.',tool_calls});s.title=args.input.prompt;
  result=s;break;}
+ case 'stop_generation':window.__test.finishDesktopTurn?.();result=null;break;
  case 'apply_staged_edit_cmd': {const s=sessions.find(s=>s.id===args.sessionId);const edit=s.staged_edits.find(e=>e.id===args.editId);edit.status='applied';files.push(edit.path);fileContent[edit.path]=edit.new_content;result=s;break;}
  case 'create_code_worktree': {const s=sessions.find(s=>s.id===args.sessionId);s.code_checkout={original:s.workspace_path,isolated:'/test/worktrees/'+s.id,base:'deadbeef12345678'};s.applied_code_patch=null;s.last_code_test=null;result=s;break;}
  case 'review_code_worktree': {result={paths:['calc.py','test_calc.py'],diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-return a - b\n+return a + b\n'};break;}
@@ -424,6 +435,26 @@ async def second_launch(browser, port):
     await page.evaluate("window.__test.releaseStart()")
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='send_message'&&c.args.input.prompt==='Hello early Keel')")
     await page.get_by_text('Ready to help.', exact=True).wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
+async def home_activity(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('#prompt-input').fill('Review my weekend idea')
+    await page.evaluate("window.__test.holdDesktopTurn = true")
+    await page.locator('#send-btn').click()
+    await page.locator('#appr-deny').wait_for()
+    await page.locator('[data-view=home]').click()
+    await page.get_by_text('Waiting for your approval', exact=True).wait_for()
+    await page.get_by_role('button', name='Review request').click()
+    await page.locator('#appr-deny').wait_for()
+    await page.locator('[data-view=home]').click()
+    await page.screenshot(path=str(OUTPUT / 'home-approval.png'))
+    await page.get_by_role('button', name='Stop', exact=True).click()
+    await page.locator('#view-home').get_by_text('Stopped', exact=True).wait_for()
+    assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='stop_generation').length===1")
+    await page.get_by_role('button', name='Open conversation', exact=True).click()
+    await page.get_by_text('Part of your answer.', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -784,6 +815,7 @@ async def main(port):
         assert not errors,errors
         await first_run(browser, port)
         await second_launch(browser, port)
+        await home_activity(browser, port)
         await open_apps_at_minimum_size(browser, port)
         sample = await new_page(browser, port)
         await sample.locator('[data-view=work]').click()

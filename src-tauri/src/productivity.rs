@@ -542,16 +542,7 @@ pub async fn list_trashed_threads(
         }
         if let Ok(raw) = std::fs::read_to_string(&p) {
             if let Ok(s) = serde_json::from_str::<ChatSession>(&raw) {
-                out.push(SessionSummary {
-                    id: s.id,
-                    title: s.title,
-                    project_id: s.project_id,
-                    pinned: s.pinned,
-                    app_preset: s.app_preset,
-                    workspace_path: s.workspace_path,
-                    message_count: s.messages.len(),
-                    updated_at: s.updated_at,
-                });
+                out.push(SessionSummary::from(s));
             }
         }
     }
