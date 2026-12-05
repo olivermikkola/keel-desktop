@@ -1133,6 +1133,56 @@ pub async fn set_external_endpoint(
     Ok(status)
 }
 
+/// Result of asking a connected provider whether it is reachable right now.
+/// A failure is reported in `error` with `reachable: false` so the UI can show
+/// the reason instead of an exception.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExternalProviderHealth {
+    pub base_url: String,
+    pub reachable: bool,
+    pub latency_ms: u64,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Check the saved external endpoint with its stored key: one `/models` call,
+/// timed. Nothing is written; the endpoint stays connected either way.
+#[tauri::command]
+pub async fn check_external_provider(
+    state: State<'_, AppState>,
+) -> Result<ExternalProviderHealth, String> {
+    external_provider_health(&state).await
+}
+
+async fn external_provider_health(state: &AppState) -> Result<ExternalProviderHealth, String> {
+    let cfg = state.config.lock().await.clone();
+    let base_url = cfg
+        .external_base_url
+        .clone()
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| "No external server is connected.".to_string())?;
+    let key = keel_core::remote::load_external_api_key(&state.data_dir, &base_url);
+    let started = std::time::Instant::now();
+    let probe = keel_core::runtime::probe_openai_models_with_auth(&base_url, key.as_deref()).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(match probe {
+        Ok(models) => ExternalProviderHealth {
+            base_url,
+            reachable: true,
+            latency_ms,
+            models,
+            error: None,
+        },
+        Err(error) => ExternalProviderHealth {
+            base_url,
+            reachable: false,
+            latency_ms,
+            models: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    })
+}
+
 #[tauri::command]
 pub async fn clear_external_endpoint(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
     stop_runtime(state).await
@@ -3754,5 +3804,34 @@ mod audio_prepare_pack_vram_wiring {
             tts.contains("run_audio_tts_prepared"),
             "run_audio_tts must call run_audio_tts_prepared"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_health_needs_a_connected_endpoint() {
+        let root = temp_root("provider-health-none");
+        let state = test_app_state(&root);
+        let err = external_provider_health(&state)
+            .await
+            .expect_err("no endpoint must be an error");
+        assert!(err.contains("No external server"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn provider_health_reports_an_unreachable_server_without_failing() {
+        let root = temp_root("provider-health-refused");
+        let state = test_app_state(&root);
+        {
+            let mut cfg = state.config.lock().await;
+            cfg.external_base_url = Some("http://127.0.0.1:9/v1".into());
+            cfg.external_model_name = Some("remote".into());
+        }
+        let health = external_provider_health(&state)
+            .await
+            .expect("an unreachable provider is a report, not an error");
+        assert!(!health.reachable);
+        assert!(health.models.is_empty());
+        assert!(health.error.is_some(), "the reason must reach the UI");
+        assert_eq!(health.base_url, "http://127.0.0.1:9/v1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
