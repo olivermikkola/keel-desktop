@@ -62,8 +62,8 @@ class PublishEvalTargetsTests(unittest.TestCase):
                 out = proc.stdout
                 self.assertIn("| Model | Hardware |", out)
                 # Unmeasured rows remain TBD (never invented).
-                self.assertIn("| Bonsai 2 · 27B | CPU | TBD | TBD | TBD | TBD |", out)
-                self.assertIn("| Bonsai 2 · 27B | GPU | TBD | TBD | TBD | TBD |", out)
+                self.assertIn("| Bonsai 2.5 · 27B | CPU | TBD | TBD | TBD | TBD |", out)
+                self.assertIn("| Bonsai 2.5 · 27B | GPU | TBD | TBD | TBD | TBD |", out)
 
     def test_scaffold_rejects_unbacked_non_tbd_cell(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

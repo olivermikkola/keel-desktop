@@ -247,12 +247,29 @@ pub fn default_config_dir() -> PathBuf {
         .join("keel-desktop")
 }
 
+/// Model ids that left the catalog, with the entry an existing config should
+/// follow instead. The files are the same kind of model; the id only named a
+/// duplicate listing.
+const RETIRED_MODEL_IDS: &[(&str, &str)] = &[("bonsai-27b", "bonsai-2.5-27b")];
+
+/// Point a config that still selects a retired model id at its replacement.
+fn migrate_selected_model(cfg: &mut DesktopConfig) {
+    if let Some((_, replacement)) = RETIRED_MODEL_IDS
+        .iter()
+        .find(|(old, _)| *old == cfg.selected_model_id)
+    {
+        cfg.selected_model_id = (*replacement).to_string();
+    }
+}
+
 pub fn load_config(config_dir: &Path) -> DesktopConfig {
     let path = config_dir.join("config.json");
-    std::fs::read_to_string(path)
+    let mut cfg = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    migrate_selected_model(&mut cfg);
+    cfg
 }
 
 pub fn save_config(config_dir: &Path, cfg: &DesktopConfig) -> Result<()> {
@@ -809,6 +826,19 @@ mod tests {
             loaded.llama_server_path.as_deref(),
             Some("/kept/llama-server")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_pointing_at_the_retired_27b_follows_the_remaining_one() {
+        let dir = std::env::temp_dir().join(format!("keel_cfg_retired_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = DesktopConfig {
+            selected_model_id: "bonsai-27b".into(),
+            ..DesktopConfig::default()
+        };
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_config(&dir).selected_model_id, "bonsai-2.5-27b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

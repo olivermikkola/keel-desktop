@@ -119,24 +119,6 @@ pub fn default_catalog() -> Vec<CatalogModel> {
             damage_reason: None,
         },
         CatalogModel {
-            id: "bonsai-27b".to_string(),
-            name: "Bonsai 2 · 27B".to_string(),
-            repository: "prism-ml/Ternary-Bonsai-2-27B-gguf".to_string(),
-            file_name: "Ternary-Bonsai-2-27B-Q2_0.gguf".to_string(),
-            revision: "main".to_string(),
-            bytes: 7_630_000_000,
-            sha256: None,
-            quantization: "Q2_0".to_string(),
-            context_size: 32_768,
-            tier: "desktop".to_string(),
-            detail: "Largest and smartest. Needs a powerful computer with 16 GB of memory or more."
-                .to_string(),
-            local_path: None,
-            installed: false,
-            damaged: false,
-            damage_reason: None,
-        },
-        CatalogModel {
             id: "bonsai-2.5-27b".to_string(),
             name: "Bonsai 2.5 · 27B".to_string(),
             repository: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF".to_string(),
@@ -147,7 +129,7 @@ pub fn default_catalog() -> Vec<CatalogModel> {
             quantization: "Q2_0".to_string(),
             context_size: 32_768,
             tier: "desktop".to_string(),
-            detail: "Newer agentic 27B ternary model for multi-step coding and tools. Needs 16 GB+ memory."
+            detail: "Newer agentic 27B ternary model for multi-step coding and tools. Needs 32 GB of memory or more: on this project's 15 GB laptop it loads, but the first token took about 93 seconds."
                 .to_string(),
             local_path: None,
             installed: false,
@@ -1227,6 +1209,17 @@ mod tests {
         assert_eq!(inkling.repository, "unsloth/Inkling-2-Mini-GGUF");
         assert_eq!(inkling.file_name, "Inkling-2-Mini-UD-Q4_K_M.gguf");
         assert!(inkling.sha256.is_some());
+    }
+
+    #[test]
+    fn catalog_ids_are_unique_and_the_retired_27b_is_gone() {
+        let models = default_catalog();
+        let mut ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate catalog ids");
+        assert!(!models.iter().any(|m| m.id == "bonsai-27b"));
     }
 
     #[test]

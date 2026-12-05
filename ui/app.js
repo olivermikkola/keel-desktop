@@ -1375,7 +1375,8 @@ function checkResultHtml(report) {
   const items = (report.items || [])
     .map((item) => `<li>${escapeHtml(item.detail || item.name || "")}</li>`)
     .join("");
-  return `<p>${escapeHtml(report.summary || "")}</p>${items ? `<ul class="check-list">${items}</ul>` : ""}`;
+  const tone = report.slow ? ` class="check-slow"` : "";
+  return `<p${tone}>${escapeHtml(report.summary || "")}</p>${items ? `<ul class="check-list">${items}</ul>` : ""}`;
 }
 
 function renderModelSwitcher() {
