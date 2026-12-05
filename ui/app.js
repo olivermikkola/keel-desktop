@@ -2741,6 +2741,7 @@ function renderModelsWorkspace() {
             : ""
         }
       </div>
+
     </aside>
   `;
 
@@ -2861,6 +2862,7 @@ function renderModelsWorkspace() {
       showToast(friendlyRuntimeError(err));
     }
   });
+
 
   document.getElementById("ws-hf-dl").onclick = async () => {
     const url = document.getElementById("ws-hf-url").value.trim();
@@ -4155,6 +4157,52 @@ function openCustomizeModal() {
       }
     };
     renderMobileHostCard();
+
+    const consoleHostCard = document.createElement("div");
+    consoleHostCard.className = "card";
+    body.appendChild(consoleHostCard);
+    const renderConsoleHostCard = async () => {
+      try {
+        const st = await invoke("get_lan_host_status");
+        consoleHostCard.innerHTML = `
+          <div class="row" style="gap:8px;align-items:center">
+            <strong class="grow">Connect Keel Console (Xbox)</strong>
+            <button id="toggle-console-host-btn" type="button" class="btn ${st.running ? "" : "btn-primary"} btn-sm">${st.running ? "Turn off" : "Turn on"}</button>
+          </div>
+          ${
+            st.running
+              ? `<p style="margin:8px 0 4px">On your Xbox, open <strong>Keel Console → Models → Scan home LAN</strong>. It finds <strong>${escapeHtml(st.hostName || "this computer")}</strong> by itself; enter this PIN when asked:</p>
+                 <div class="mono" style="font-size:22px;letter-spacing:4px;margin:6px 0">${escapeHtml(st.pairingPin || "")}</div>
+                 <p class="muted" style="margin:0">Address: <code>${escapeHtml(st.lanUrl)}</code> · Model: ${escapeHtml(st.activeModel || "start a model in Keel first")}</p>
+                 <div class="row" style="gap:8px;margin-top:8px"><button id="new-console-pin-btn" type="button" class="btn btn-ghost btn-sm">New PIN</button></div>`
+              : `<p class="muted">Let Keel Console on your Xbox use the model running on this computer, over your home Wi-Fi. Bigger models than the console can hold. Protected by a PIN; nothing leaves your home network.</p>`
+          }
+        `;
+        consoleHostCard.querySelector("#toggle-console-host-btn").onclick = async (ev) => {
+          ev.target.disabled = true;
+          try {
+            await invoke("set_lan_host_enabled", { enabled: !st.running, requirePin: true });
+            await renderConsoleHostCard();
+            showToast(st.running ? "Keel Console sharing turned off." : "Your Xbox can now find this computer.");
+          } catch (err) {
+            showToast(friendlyRuntimeError(err));
+            ev.target.disabled = false;
+          }
+        };
+        const pinBtn = consoleHostCard.querySelector("#new-console-pin-btn");
+        if (pinBtn) {
+          pinBtn.onclick = async () => {
+            pinBtn.disabled = true;
+            await invoke("regenerate_lan_pairing_pin");
+            await renderConsoleHostCard();
+            showToast("New PIN made. Enter it on the Xbox again.");
+          };
+        }
+      } catch (err) {
+        consoleHostCard.innerHTML = `<strong>Connect Keel Console (Xbox)</strong><p class="muted">${escapeHtml(String(err))}</p>`;
+      }
+    };
+    renderConsoleHostCard();
 
     const backgroundCard = document.createElement("div");
     backgroundCard.className = "card";

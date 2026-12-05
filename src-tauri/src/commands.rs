@@ -7,6 +7,7 @@ use keel_core::harnesses::{
     code_execution_boundary, detect_harnesses, run_external_harness, run_keel_cli_turn,
     CodeExecutionBoundary, HarnessOption, KeelCliTurn,
 };
+use keel_core::lan_host::{generate_pairing_pin, LanHostManager, LanHostStatus};
 use keel_core::mcp::{
     inspect_mcp_servers_with_trust, load_global_mcp_config, load_mcp_configs_with_trust,
     load_workspace_mcp_config, save_global_mcp_config, save_workspace_mcp_config, McpScope,
@@ -56,6 +57,7 @@ pub struct AppState {
     pub config: Arc<Mutex<DesktopConfig>>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
     pub mobile_host: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>>,
+    pub lan_host: Arc<Mutex<LanHostManager>>,
     pub approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub always_allowed: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
@@ -3639,6 +3641,58 @@ pub async fn notify_turn_finished(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub async fn get_lan_host_status(state: State<'_, AppState>) -> Result<LanHostStatus, String> {
+    Ok(state.lan_host.lock().await.status().await)
+}
+
+#[tauri::command]
+pub async fn set_lan_host_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+    require_pin: Option<bool>,
+) -> Result<LanHostStatus, String> {
+    let mut cfg = state.config.lock().await;
+    if let Some(rp) = require_pin {
+        cfg.lan_require_pin = rp;
+    }
+    if cfg.lan_require_pin && cfg.lan_pairing_pin.is_none() {
+        cfg.lan_pairing_pin = Some(generate_pairing_pin());
+    }
+    cfg.lan_host_enabled = enabled;
+    let pin = if cfg.lan_require_pin {
+        cfg.lan_pairing_pin.clone()
+    } else {
+        None
+    };
+    save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+    drop(cfg);
+
+    let mut lan = state.lan_host.lock().await;
+    if enabled {
+        lan.start(pin).await.map_err(|e| e.to_string())
+    } else {
+        lan.stop().await;
+        Ok(lan.status().await)
+    }
+}
+
+#[tauri::command]
+pub async fn regenerate_lan_pairing_pin(
+    state: State<'_, AppState>,
+) -> Result<LanHostStatus, String> {
+    let new_pin = generate_pairing_pin();
+    let mut cfg = state.config.lock().await;
+    cfg.lan_require_pin = true;
+    cfg.lan_pairing_pin = Some(new_pin.clone());
+    save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+    drop(cfg);
+
+    let lan = state.lan_host.lock().await;
+    lan.set_pairing_pin(Some(new_pin)).await;
+    Ok(lan.status().await)
+}
+
 #[cfg(test)]
 mod audio_prepare_pack_vram_wiring {
     use super::*;
@@ -3675,6 +3729,7 @@ mod audio_prepare_pack_vram_wiring {
             config: Arc::new(Mutex::new(DesktopConfig::default())),
             runtime: Arc::new(Mutex::new(RuntimeManager::new(19191))),
             mobile_host: Arc::new(Mutex::new(None)),
+            lan_host: Arc::new(Mutex::new(LanHostManager::default())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             always_allowed: Arc::new(Mutex::new(HashMap::new())),
             active_abort: Arc::new(Mutex::new(None)),

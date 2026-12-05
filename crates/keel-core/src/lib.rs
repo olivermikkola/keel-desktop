@@ -34,6 +34,7 @@ pub mod setup;
 pub mod recording;
 pub mod streaming;
 
+pub mod lan_host;
 pub mod publish;
 pub mod updates;
 pub mod video;

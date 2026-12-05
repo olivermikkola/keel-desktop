@@ -3,6 +3,9 @@ use keel_core::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams}
 use keel_core::apps::AppPreset;
 use keel_core::compaction::ChatTurnMessage;
 use keel_core::harnesses::detect_harnesses;
+use keel_core::lan_host::{
+    generate_pairing_pin, LanHostManager, DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_HTTP_PORT,
+};
 use keel_core::mcp::McpConfigFile;
 use keel_core::mobile_host::{
     render_qr_terminal, start_mobile_host, EndpointOverride, DEFAULT_MOBILE_HOST_PORT,
@@ -22,7 +25,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "keel-desktop-cli {}\n\nUsage:\n  keel-desktop-cli --info\n  keel-desktop-cli host [--bind 0.0.0.0:11488] [--base-url <url>] [--model <name>] [--data-dir <dir>] [--print-qr-once]\n  keel-desktop-cli --base-url <url> --model <name> [--workspace <dir>] [--auto-apply] [--auto-approve] <prompt>",
+            "keel-desktop-cli {}\n\nUsage:\n  keel-desktop-cli --info\n  keel-desktop-cli host [--bind 0.0.0.0:11488] [--base-url <url>] [--model <name>] [--data-dir <dir>] [--print-qr-once]\n  keel-desktop-cli --lan-host --base-url <url> --model <name> [--lan-port 18181] [--discovery-port 18182] [--pin <code|none>]\n  keel-desktop-cli --base-url <url> --model <name> [--workspace <dir>] [--auto-apply] [--auto-approve] <prompt>",
             keel_core::version()
         );
         return Ok(());
@@ -127,6 +130,11 @@ async fn main() -> Result<()> {
     let mut enable_thinking = true;
     let mut auto_apply = false;
     let mut auto_approve = false;
+    let mut lan_host = false;
+    let mut lan_port: u16 = DEFAULT_LAN_HTTP_PORT;
+    let mut discovery_port: u16 = DEFAULT_LAN_DISCOVERY_PORT;
+    let mut lan_pin: Option<String> = None;
+    let mut no_pin = false;
     let mut prompt_parts = Vec::new();
 
     let mut i = 0;
@@ -157,11 +165,54 @@ async fn main() -> Result<()> {
                 }
             }
             "--no-thinking" => enable_thinking = false,
+            "--lan-host" => lan_host = true,
+            "--lan-port" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    lan_port = v;
+                }
+            }
+            "--discovery-port" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    discovery_port = v;
+                }
+            }
+            "--pin" => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_default();
+                if v == "none" || v.is_empty() {
+                    no_pin = true;
+                    lan_pin = None;
+                } else {
+                    lan_pin = Some(v);
+                }
+            }
             "--auto-apply" => auto_apply = true,
             "--auto-approve" => auto_approve = true,
             other => prompt_parts.push(other.to_string()),
         }
         i += 1;
+    }
+
+    if lan_host {
+        let pin = if no_pin {
+            None
+        } else {
+            Some(lan_pin.unwrap_or_else(generate_pairing_pin))
+        };
+        let mut mgr = LanHostManager::new(lan_port, discovery_port);
+        mgr.set_upstream(base_url, "running".to_string(), Some(model))
+            .await;
+        let status = mgr.start(pin).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_default()
+        );
+        let _ = std::io::stdout().flush();
+        tokio::signal::ctrl_c().await?;
+        mgr.stop().await;
+        return Ok(());
     }
 
     let prompt = prompt_parts.join(" ");
