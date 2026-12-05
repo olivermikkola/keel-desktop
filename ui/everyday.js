@@ -199,6 +199,75 @@ export function createEveryday(api) {
     });
   }
 
+  function chooseConversationContext(attach) {
+    const { activeProjectId, session } = state();
+    modal("Use a past conversation", (body) => {
+      body.innerHTML = `
+        <label for="context-search">Search conversations</label>
+        <input id="context-search" class="input" type="search" placeholder="Search titles and messages">
+        ${activeProjectId ? '<label class="row"><input type="checkbox" id="context-all-projects"> Search all projects</label>' : ""}
+        <div id="context-results"></div>
+        <div id="context-preview"></div>`;
+      const input = body.querySelector("#context-search");
+      const allProjects = body.querySelector("#context-all-projects");
+      const results = body.querySelector("#context-results");
+      const preview = body.querySelector("#context-preview");
+      let generation = 0;
+      let selection = 0;
+      let debounce;
+
+      async function searchContext() {
+        const version = ++generation;
+        ++selection;
+        preview.replaceChildren();
+        results.textContent = "Searching…";
+        try {
+          const threads = await invoke("search_threads", {
+            query: input.value,
+            projectId: allProjects?.checked ? null : activeProjectId,
+          });
+          if (version !== generation) return;
+          const matches = threads.filter((thread) => thread.id !== session.id && thread.message_count).slice(0, 20);
+          results.innerHTML = matches.map((thread, index) => `
+            <button type="button" class="btn btn-ghost" data-context-thread="${index}">${safe(thread.title)}</button>`
+          ).join("") || '<p class="muted">No matching conversations.</p>';
+          results.querySelectorAll("[data-context-thread]").forEach((button) => {
+            button.onclick = async () => {
+              const selected = ++selection;
+              preview.textContent = "Loading excerpt…";
+              try {
+                const { id } = matches[Number(button.dataset.contextThread)];
+                const source = await invoke("read_conversation_context", { id });
+                if (selected !== selection) return;
+                preview.innerHTML = `
+                  <h3>${safe(source.name)}</h3>
+                  ${source.truncated ? '<p class="muted">This excerpt contains the most recent messages.</p>' : ""}
+                  <pre class="source-preview">${safe(source.text)}</pre>
+                  <button type="button" class="btn btn-primary" id="attach-context">Attach excerpt</button>`;
+                preview.querySelector("#attach-context").onclick = () => { if (attach(source)) closeModal(); };
+              } catch (error) {
+                if (selected === selection) preview.textContent = String(error);
+              }
+            };
+          });
+        } catch (error) {
+          if (version === generation) results.textContent = String(error);
+        }
+      }
+
+      input.oninput = () => {
+        ++generation;
+        ++selection;
+        results.replaceChildren();
+        preview.replaceChildren();
+        clearTimeout(debounce);
+        debounce = setTimeout(searchContext, 180);
+      };
+      if (allProjects) allProjects.onchange = searchContext;
+      searchContext();
+    });
+  }
+
   async function renderLibrary(container) {
     library = await invoke("list_library");
     let activeCategory = "all";
@@ -268,5 +337,5 @@ export function createEveryday(api) {
     draw();
   }
 
-  return { editProject, preferences, threadSettings, search, previewSource, renderLibrary };
+  return { editProject, preferences, threadSettings, search, previewSource, chooseConversationContext, renderLibrary };
 }
