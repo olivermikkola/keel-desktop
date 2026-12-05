@@ -14,6 +14,37 @@ use std::sync::Arc;
 use tauri::{Listener, Manager, RunEvent};
 use tokio::sync::Mutex;
 
+/// Tray entry point. Kept out of the builder chain so a headless smoke run can
+/// skip it: Xvfb has no status-notifier host and tray creation would fail loudly.
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+
+    let open = MenuItem::with_id(app, "open", "Open Keel", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Keel", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("keel-tray")
+        .tooltip("Keel Desktop")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 const NATIVE_SMOKE_SCRIPT: &str = r#"
 (async () => {
     const ready = window.__KEEL_READY__;
@@ -234,10 +265,16 @@ fn main() {
                 .unwrap()
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
+            let window_config = Arc::clone(&config_for_setup);
             if auto_start_mobile_host {
                 let port = if auto_start_mobile_port == 0 {
                     keel_core::mobile_host::DEFAULT_MOBILE_HOST_PORT
@@ -266,6 +303,25 @@ fn main() {
                         }
                     }
                 });
+            }
+            if !ui_smoke {
+                if let Err(error) = build_tray(app) {
+                    eprintln!("Could not create the tray icon: {error}");
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    let config = window_config;
+                    let win = window.clone();
+                    window.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            let background =
+                                config.try_lock().map(|c| c.run_in_background).unwrap_or(false);
+                            if background {
+                                api.prevent_close();
+                                let _ = win.hide();
+                            }
+                        }
+                    });
+                }
             }
             if ui_smoke {
                 let exit_handle = app.handle().clone();
@@ -408,6 +464,8 @@ fn main() {
             commands::get_mobile_host_status,
             commands::set_mobile_host_enabled,
             commands::install_keel_cli,
+            commands::set_run_in_background,
+            commands::notify_turn_finished,
             commands::rotate_mobile_host_token,
             commands::list_host_schedules,
             commands::create_host_schedule,

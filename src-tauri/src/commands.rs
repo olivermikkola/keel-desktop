@@ -3431,6 +3431,51 @@ pub async fn install_keel_cli(app: AppHandle) -> Result<Vec<HarnessOption>, Stri
     Ok(detect_harnesses())
 }
 
+/// Keep Keel running in the tray after the window closes, and start it at login.
+///
+/// Both effects belong to one user-facing choice: a background app that does
+/// not come back after a reboot would silently stop schedules and phone access.
+#[tauri::command]
+pub async fn set_run_in_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<keel_core::sessions::DesktopConfig, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let mut cfg = state.config.lock().await.clone();
+    cfg.run_in_background = enabled;
+    keel_core::sessions::save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+    *state.config.lock().await = cfg.clone();
+    let launch = app.autolaunch();
+    if enabled {
+        launch
+            .enable()
+            .map_err(|error| format!("Could not add Keel to login items: {error}"))?;
+    } else {
+        let _ = launch.disable();
+    }
+    Ok(cfg)
+}
+
+/// Desktop notification for a reply that finished while the window was hidden.
+///
+/// Only called by the frontend when `document.visibilityState === "hidden"`, so
+/// an open window never duplicates its own result in a system toast.
+#[tauri::command]
+pub async fn notify_turn_finished(
+    app: AppHandle,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod audio_prepare_pack_vram_wiring {
     use super::*;
