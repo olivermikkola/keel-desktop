@@ -37,7 +37,7 @@ Formal targets for recommended model × hardware combinations. Fill a cell only 
 | Success rate | Pack-level fraction of passed case samples (`pack_success_rate`) |
 | Peak RSS | Peak resident set size of the model server (pass `KEEL_EVAL_PEAK_RSS_MB` when known; else measure with OS tools) |
 
-Measured rows below come from 5-run `held_out` evaluations on Linux x86_64 CPU and Vulkan integrated GPU (`docs/eval-results/2026-11-24-*.json`, applied via `scripts/publish_eval_targets.py`). Unmeasured rows (`Bonsai 2 · 27B`) stay `TBD`. **Apple Metal is unmeasured** — do not infer Metal numbers from Linux runs.
+Measured rows below come from 5-run `held_out` evaluations on Linux x86_64 CPU and Vulkan integrated GPU (`docs/eval-results/2026-11-24-*.json`, applied via `scripts/publish_eval_targets.py`). Unmeasured rows (`Bonsai 2.5 · 27B`) stay `TBD`. **Apple Metal is unmeasured** — do not infer Metal numbers from Linux runs.
 
 | Model | Hardware | TTFT | p50 latency | Success rate | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
@@ -49,8 +49,8 @@ Measured rows below come from 5-run `held_out` evaluations on Linux x86_64 CPU a
 | Bonsai 2 · 4B | GPU | 0.99s | 1.45s | 80% | 1.6 GiB |
 | Bonsai 2 · 9B | CPU | 2.68s | 4.11s | 98% | 2.3 GiB |
 | Bonsai 2 · 9B | GPU | 1.68s | 2.29s | 96% | 1.9 GiB |
-| Bonsai 2 · 27B | CPU | TBD | TBD | TBD | TBD |
-| Bonsai 2 · 27B | GPU | TBD | TBD | TBD | TBD |
+| Bonsai 2.5 · 27B | CPU | TBD | TBD | TBD | TBD |
+| Bonsai 2.5 · 27B | GPU | TBD | TBD | TBD | TBD |
 
 ## Continuous evidence
 
@@ -64,7 +64,7 @@ Two gaps need a specific machine, so they are one-command runs rather than CI ga
 
 - **Apple Metal:** run the **Measure Apple Metal held-out targets** workflow from the Actions tab (`workflow_dispatch`). It downloads the pinned LFM3 1.7B GGUF, verifies its SHA-256, runs `held_out` × the requested repeats on a macOS ARM runner, and uploads the report JSON. It never edits the table below; apply a reviewed row with `publish_eval_targets.py`.
   - A run on the shared `macos-latest` runner (1 repeat, 2026-12-05) completed with 90.9% success and p50 18.5 s, but the server log shows `n_threads = 3` and Flash Attention disabled — about 4.4 generated tokens/s. That is a 3-vCPU VM, not a representative Mac; treat the workflow as a repeatable smoke path and measure Metal on real hardware before publishing a row.
-- **Local GGUF (the 27B rows):** `scripts/measure_held_out.sh <model.gguf> <alias> cpu 5 docs/eval-results/<date>-<alias>-cpu.json` starts the installed `llama-server`, waits for health, runs the pack, and stops it. The 27B Q2_0 model is already in the desktop data directory.
+- **Local GGUF (the 27B rows):** `scripts/measure_held_out.sh <model.gguf> <alias> cpu 5 docs/eval-results/<date>-<alias>-cpu.json` starts the installed `llama-server`, waits for health, runs the pack, and stops it. Download the 27B Q2_0 model first (7.2 GB) — it is not kept on disk by default.
   - Measured on this laptop (15 GB RAM, CPU only, 2026-12-05): the 7.2 GB model loads, but time-to-first-token was 92.7 s and the two-sentence email case hit the 240 s per-case timeout. A full 5-run pack would take many hours and still not describe a usable experience, so the 27B CPU row stays `TBD`: this tier is loadable, not recommended.
 
 ### Scaffold (no invented metrics)

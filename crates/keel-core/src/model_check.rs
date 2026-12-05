@@ -27,9 +27,17 @@ pub struct ModelCheckReport {
     pub model_id: String,
     pub passed: bool,
     pub seconds: u64,
+    /// True when the model answered correctly but far too slowly to use
+    /// conversationally on this computer.
+    #[serde(default)]
+    pub slow: bool,
     pub summary: String,
     pub items: Vec<ModelCheckItem>,
 }
+
+/// Three short answers taking longer than this means each reply needed about
+/// half a minute of thinking before any text appears.
+const SLOW_CHECK_SECONDS: u64 = 90;
 
 #[derive(Clone, Copy)]
 struct CheckCase {
@@ -227,18 +235,23 @@ fn finish_report(
 ) -> ModelCheckReport {
     let passed = items.iter().all(|item| item.passed);
     let seconds = elapsed.as_secs();
-    let summary = if passed {
-        if seconds <= 1 {
-            "This model passed the check.".to_string()
-        } else {
-            format!("This model passed the check in {seconds} seconds.")
-        }
-    } else {
+    let slow = passed && seconds >= SLOW_CHECK_SECONDS;
+    let summary = if !passed {
         "This model didn't pass the check. Keel will offer a lighter one when it can.".to_string()
+    } else if slow {
+        format!(
+            "This model passed, but three short answers took {seconds} seconds — about {} seconds of waiting per reply. A smaller model will feel much quicker.",
+            seconds / 3
+        )
+    } else if seconds <= 1 {
+        "This model passed the check.".to_string()
+    } else {
+        format!("This model passed the check in {seconds} seconds.")
     };
     ModelCheckReport {
         model_id: model_id.to_string(),
         passed,
+        slow,
         seconds,
         summary,
         items,
@@ -423,6 +436,7 @@ mod tests {
             model_id: "bonsai-4b".into(),
             passed: false,
             seconds: 12,
+            slow: false,
             summary: "no".into(),
             items: vec![ModelCheckItem {
                 name: "Saved preference".into(),
@@ -434,5 +448,48 @@ mod tests {
         assert_eq!(load_checks(&dir).get("bonsai-4b"), Some(&report));
         assert_eq!(failed_model_ids(&dir), vec!["bonsai-4b".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn passing_items() -> Vec<ModelCheckItem> {
+        vec![ModelCheckItem {
+            name: "Saved preference".into(),
+            passed: true,
+            detail: "It followed a saved preference.".into(),
+        }]
+    }
+
+    #[test]
+    fn a_correct_but_very_slow_model_is_reported_as_slow() {
+        let report = finish_report("bonsai-2.5-27b", passing_items(), Duration::from_secs(300));
+        assert!(report.passed);
+        assert!(report.slow);
+        assert!(
+            report
+                .summary
+                .contains("about 100 seconds of waiting per reply"),
+            "{}",
+            report.summary
+        );
+    }
+
+    #[test]
+    fn a_normal_speed_pass_is_not_called_slow() {
+        let report = finish_report("bonsai-4b", passing_items(), Duration::from_secs(20));
+        assert!(report.passed);
+        assert!(!report.slow);
+        assert_eq!(report.summary, "This model passed the check in 20 seconds.");
+    }
+
+    #[test]
+    fn a_failure_is_never_only_a_speed_problem() {
+        let items = vec![ModelCheckItem {
+            name: "Saved preference".into(),
+            passed: false,
+            detail: "It ignored a saved preference.".into(),
+        }];
+        let report = finish_report("broken", items, Duration::from_secs(300));
+        assert!(!report.passed);
+        assert!(!report.slow);
+        assert!(report.summary.contains("didn't pass"));
     }
 }
