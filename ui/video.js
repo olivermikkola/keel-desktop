@@ -123,6 +123,16 @@ export function moveScene(cards, index, offset) {
   return copy;
 }
 
+/**
+ * Whether "Make short video" may run. FFmpeg is a hard requirement: the render
+ * path fails after the user has done all the setup work, so the button stays
+ * disabled until the tool is detected.
+ * @param {{ workspace?: string|null, running?: boolean, busy?: boolean, scenes?: string, ffmpeg?: string|null }} input
+ */
+export function canRenderVideo({ workspace, running = false, busy = false, scenes = "", ffmpeg = null } = {}) {
+  return Boolean(workspace) && !running && !busy && Boolean(String(scenes || "").trim()) && Boolean(ffmpeg);
+}
+
 export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, selectFolder, openSettings, refresh, notice }) {
   const state = {
     jobs: [],
@@ -163,6 +173,12 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         <section class="image-controls card">
           <div class="row"><h2>Short Videos</h2><span class="capability-badge">${state.ffmpeg ? "Ready" : "Needs video tool"}</span></div>
           <p class="muted">Turn photos or short clips into a narrated video with gentle movement, bold on-screen captions, and optional background music. Everything runs privately on your computer.</p>
+          ${state.ffmpeg ? "" : `<div class="card" role="status" style="border-color:rgba(255,184,77,.5)">
+            <strong>FFmpeg is required to make a video.</strong>
+            <p class="muted" style="margin:6px 0">Keel composes the scenes with your system's FFmpeg and never downloads a media runtime on its own.</p>
+            <p class="mono" style="margin:0 0 6px">Fedora: sudo dnf install ffmpeg · Ubuntu: sudo apt install ffmpeg · macOS: brew install ffmpeg · Windows: winget install Gyan.FFmpeg</p>
+            <button type="button" id="video-recheck" class="btn btn-sm">Check again</button>
+          </div>`}
 
           <label for="video-about">1. What is this video about? (optional — for AI line writing)</label>
           <textarea id="video-about" class="input" rows="2" placeholder="e.g. A funny 20-second video about our dog Ruben, or a quick tour of our new cafe">${escapeHtml(state.about)}</textarea>
@@ -234,7 +250,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             ${openSettings ? '<button id="video-audio-settings" class="btn btn-sm btn-ghost">Voice settings…</button>' : ""}
           </div>
           <p class="muted mono">${escapeHtml(workspace || "No folder selected yet")}</p>
-          <button id="video-render" class="btn btn-primary" ${!workspace || running || state.busy || !state.scenes.trim() ? "disabled" : ""}>${running ? "Making video…" : "Make short video"}</button>
+          <button id="video-render" class="btn btn-primary" ${canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg }) ? "" : "disabled"}>${running ? "Making video…" : "Make short video"}</button>
         </section>
         <section class="image-results" aria-live="polite">
           <h2>Videos you made</h2>
@@ -333,7 +349,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         const rawEl = host.querySelector("#video-scenes");
         if (rawEl) rawEl.value = state.scenes;
         const renderBtn = host.querySelector("#video-render");
-        if (renderBtn) renderBtn.disabled = !workspace || running || state.busy || !state.scenes.trim();
+        if (renderBtn) renderBtn.disabled = !canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg });
         const aiBtn = host.querySelector("#video-write-ai");
         if (aiBtn) aiBtn.disabled = state.writingScript || state.busy || !state.about.trim() || state.cards.filter((c) => c.image_path.trim()).length === 0;
       };
@@ -370,7 +386,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         if (key === "scenes") {
           syncCardsFromText();
           const btn = host.querySelector("#video-render");
-          if (btn) btn.disabled = !workspace || running || state.busy || !state.scenes.trim();
+          if (btn) btn.disabled = !canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg });
         }
       };
     }
@@ -379,6 +395,8 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
       ttsBox.onchange = (event) => { state.useTts = Boolean(event.target.checked); };
     }
     host.querySelector("#video-folder").onclick = selectFolder;
+    const recheck = host.querySelector("#video-recheck");
+    if (recheck) recheck.onclick = async () => { recheck.disabled = true; await reload(host); };
     const audioBtn = host.querySelector("#video-audio-settings");
     if (audioBtn && openSettings) audioBtn.onclick = openSettings;
 

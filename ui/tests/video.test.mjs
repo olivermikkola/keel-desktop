@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canRenderVideo,
   clipFractions,
   clipIndexAt,
   moveScene,
@@ -55,4 +56,15 @@ test("scene card helpers round-trip storyboard blocks and reorder safely", () =>
   const back = scenesToStoryboardText(reordered);
   assert.match(back, /^image: assets\/b\.png/);
   assert.match(back, /overlay: HI/);
+});
+
+test("render needs a folder, a storyboard, and FFmpeg", () => {
+  const base = { workspace: "/tmp/movie", scenes: "image: a.png\nsay: Hi", ffmpeg: "/usr/bin/ffmpeg" };
+  assert.equal(canRenderVideo(base), true);
+  assert.equal(canRenderVideo({ ...base, ffmpeg: null }), false);
+  assert.equal(canRenderVideo({ ...base, workspace: "" }), false);
+  assert.equal(canRenderVideo({ ...base, scenes: "   " }), false);
+  assert.equal(canRenderVideo({ ...base, running: true }), false);
+  assert.equal(canRenderVideo({ ...base, busy: true }), false);
+  assert.equal(canRenderVideo(), false);
 });
