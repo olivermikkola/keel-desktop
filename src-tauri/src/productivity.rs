@@ -123,29 +123,9 @@ pub async fn search_threads(
     query: String,
     project_id: Option<String>,
 ) -> Result<Vec<SessionSummary>, String> {
-    let query = query.trim().to_lowercase();
-    Ok(sessions::list_sessions(&state.data_dir)
-        .into_iter()
-        .filter(|s| {
-            if project_id
-                .as_ref()
-                .is_some_and(|id| s.project_id.as_ref() != Some(id))
-            {
-                return false;
-            }
-            query.is_empty()
-                || s.title.to_lowercase().contains(&query)
-                || sessions::load_session(&state.data_dir, &s.id).is_ok_and(|session| {
-                    session.messages.iter().any(|m| {
-                        m.content.to_lowercase().contains(&query)
-                            || m.attachments
-                                .iter()
-                                .any(|a| a.name.to_lowercase().contains(&query))
-                    })
-                })
-        })
-        .take(100)
-        .collect())
+    let query =
+        keel_core::sessions::search_sessions(&state.data_dir, &query, project_id.as_deref());
+    Ok(query)
 }
 
 #[tauri::command]

@@ -288,25 +288,222 @@ pub fn delete_session(data_dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn list_sessions(data_dir: &Path) -> Vec<SessionSummary> {
+/// Cache format for the session list. Bump when entry fields change.
+const SESSION_INDEX_VERSION: u32 = 1;
+
+/// One cached session summary plus the text used for search.
+///
+/// The index exists because listing re-read and re-parsed every session file,
+/// including attachment payloads; a cached summary only has to be rebuilt when
+/// a file's size or mtime changes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SessionIndexEntry {
+    id: String,
+    title: String,
+    project_id: Option<String>,
+    pinned: bool,
+    app_preset: AppPreset,
+    workspace_path: Option<String>,
+    message_count: usize,
+    updated_at: u64,
+    #[serde(default)]
+    latest_reply_status: Option<String>,
+    #[serde(default)]
+    pending_edits: usize,
+    mtime_nanos: u64,
+    size: u64,
+    /// Lowercased message text and attachment names (never image pixels).
+    search_text: String,
+}
+
+impl SessionIndexEntry {
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            project_id: self.project_id.clone(),
+            pinned: self.pinned,
+            app_preset: self.app_preset,
+            workspace_path: self.workspace_path.clone(),
+            message_count: self.message_count,
+            updated_at: self.updated_at,
+            latest_reply_status: self.latest_reply_status.clone(),
+            pending_edits: self.pending_edits,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionIndexFile {
+    version: u32,
+    entries: Vec<SessionIndexEntry>,
+}
+
+fn session_index_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("session-index.json")
+}
+
+fn load_session_index(data_dir: &Path) -> HashMap<String, SessionIndexEntry> {
+    let Ok(raw) = std::fs::read_to_string(session_index_path(data_dir)) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_str::<SessionIndexFile>(&raw) else {
+        return HashMap::new();
+    };
+    if file.version != SESSION_INDEX_VERSION {
+        return HashMap::new();
+    }
+    file.entries
+        .into_iter()
+        .map(|entry| (entry.id.clone(), entry))
+        .collect()
+}
+
+fn save_session_index(data_dir: &Path, entries: &[SessionIndexEntry]) {
+    let file = SessionIndexFile {
+        version: SESSION_INDEX_VERSION,
+        entries: entries.to_vec(),
+    };
+    // Best-effort: a read-only data dir must not break listing.
+    let _ = crate::projects::write_json(&session_index_path(data_dir), &file);
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((nanos, meta.len()))
+}
+
+/// Build the searchable text once per changed session file.
+fn session_search_text(session: &ChatSession) -> String {
+    const MAX_SEARCH_CHARS: usize = 512 * 1024;
+    let mut out = String::new();
+    for message in &session.messages {
+        if !message.content.is_empty() {
+            out.push_str(&message.content);
+            out.push('\n');
+        }
+        for attachment in &message.attachments {
+            out.push_str(&attachment.name);
+            out.push('\n');
+        }
+        if out.len() >= MAX_SEARCH_CHARS {
+            break;
+        }
+    }
+    if out.len() > MAX_SEARCH_CHARS {
+        let mut end = MAX_SEARCH_CHARS;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out.to_lowercase()
+}
+
+fn index_entry(session: ChatSession, mtime_nanos: u64, size: u64) -> SessionIndexEntry {
+    let search_text = session_search_text(&session);
+    let summary = SessionSummary::from(session);
+    SessionIndexEntry {
+        id: summary.id,
+        title: summary.title,
+        project_id: summary.project_id,
+        pinned: summary.pinned,
+        app_preset: summary.app_preset,
+        workspace_path: summary.workspace_path,
+        message_count: summary.message_count,
+        updated_at: summary.updated_at,
+        latest_reply_status: summary.latest_reply_status,
+        pending_edits: summary.pending_edits,
+        mtime_nanos,
+        size,
+        search_text,
+    }
+}
+
+/// Read every session summary through the on-disk index, re-parsing only files
+/// whose size or mtime changed and pruning deleted ones.
+fn scan_sessions(data_dir: &Path) -> Vec<SessionIndexEntry> {
     let dir = sessions_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut cached = load_session_index(data_dir);
+    let mut fresh: Vec<SessionIndexEntry> = Vec::new();
+    let mut changed = false;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(s) = serde_json::from_str::<ChatSession>(&raw) {
-                out.push(SessionSummary::from(s));
+        let Some((mtime_nanos, size)) = file_stamp(&path) else {
+            continue;
+        };
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(hit) = cached.remove(id) {
+            if hit.mtime_nanos == mtime_nanos && hit.size == size {
+                fresh.push(hit);
+                continue;
+            }
+            changed = true;
+        } else {
+            changed = true;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(session) = serde_json::from_str::<ChatSession>(&raw) {
+                fresh.push(index_entry(session, mtime_nanos, size));
             }
         }
     }
-    out.sort_by_key(|b| (std::cmp::Reverse(b.pinned), std::cmp::Reverse(b.updated_at)));
-    out
+    // Anything left in the cache no longer has a file.
+    if !cached.is_empty() {
+        changed = true;
+    }
+    fresh.sort_by_key(|b| (std::cmp::Reverse(b.pinned), std::cmp::Reverse(b.updated_at)));
+    if changed {
+        save_session_index(data_dir, &fresh);
+    }
+    fresh
+}
+
+pub fn list_sessions(data_dir: &Path) -> Vec<SessionSummary> {
+    scan_sessions(data_dir)
+        .iter()
+        .map(SessionIndexEntry::summary)
+        .collect()
+}
+
+/// Title and message-text search over the cached index.
+///
+/// Same matching rules the sidebar used before, without re-reading every
+/// session file (or its attachment payloads) per keystroke.
+pub fn search_sessions(
+    data_dir: &Path,
+    query: &str,
+    project_id: Option<&str>,
+) -> Vec<SessionSummary> {
+    let query = query.trim().to_lowercase();
+    scan_sessions(data_dir)
+        .into_iter()
+        .filter(|entry| {
+            if let Some(project) = project_id {
+                if entry.project_id.as_deref() != Some(project) {
+                    return false;
+                }
+            }
+            query.is_empty()
+                || entry.title.to_lowercase().contains(&query)
+                || entry.search_text.contains(&query)
+        })
+        .take(100)
+        .map(|entry| entry.summary())
+        .collect()
 }
 
 pub fn tidy_chat_title(raw: &str, limit: usize) -> String {
@@ -468,6 +665,118 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "Test");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_index_rebuilds_on_change_and_prunes_deleted() {
+        let dir = std::env::temp_dir().join(format!("keel_idx_{}", uuid::Uuid::new_v4()));
+        let mut session = ChatSession {
+            id: "idx1".to_string(),
+            title: "First title".to_string(),
+            project_id: None,
+            pinned: false,
+            app_preset: AppPreset::Chat,
+            workspace_path: None,
+            keel_session_log: None,
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            messages: vec![UiMessage {
+                id: "m1".to_string(),
+                role: "user".to_string(),
+                content: "The buried word is LANTERN".to_string(),
+                thinking: None,
+                tool_calls: vec![],
+                attachments: vec![],
+                status: "complete".to_string(),
+            }],
+            staged_edits: vec![],
+            updated_at: 1,
+        };
+        save_session(&dir, &session).unwrap();
+        let first = list_sessions(&dir);
+        assert_eq!(first.len(), 1);
+        assert!(dir.join("session-index.json").is_file(), "index written");
+
+        // Same file, same stamp: the cache is used and still correct.
+        assert_eq!(list_sessions(&dir)[0].title, "First title");
+
+        // A real edit invalidates the cached entry.
+        session.title = "Second title".to_string();
+        session.updated_at = 2;
+        save_session(&dir, &session).unwrap();
+        let second = list_sessions(&dir);
+        assert_eq!(second[0].title, "Second title");
+        assert_eq!(second[0].message_count, 1);
+
+        // Removing the file prunes it from the index.
+        std::fs::remove_file(sessions_dir(&dir).join("idx1.json")).unwrap();
+        assert!(list_sessions(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_uses_message_text_attachment_names_and_project_scope() {
+        let dir = std::env::temp_dir().join(format!("keel_idx_search_{}", uuid::Uuid::new_v4()));
+        let make =
+            |id: &str, title: &str, project: Option<&str>, content: &str, attachment: &str| {
+                ChatSession {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    project_id: project.map(str::to_string),
+                    pinned: false,
+                    app_preset: AppPreset::Chat,
+                    workspace_path: None,
+                    keel_session_log: None,
+                    code_checkout: None,
+                    applied_code_patch: None,
+                    last_code_test: None,
+                    messages: vec![UiMessage {
+                        id: "m".to_string(),
+                        role: "user".to_string(),
+                        content: content.to_string(),
+                        thinking: None,
+                        tool_calls: vec![],
+                        attachments: vec![crate::documents::Document {
+                            id: "d".to_string(),
+                            name: attachment.to_string(),
+                            kind: "text".to_string(),
+                            text: String::new(),
+                            truncated: false,
+                            image_data_url: Some("data:image/png;base64,ZZZ".to_string()),
+                            image_only: false,
+                        }],
+                        status: "complete".to_string(),
+                    }],
+                    staged_edits: vec![],
+                    updated_at: 1,
+                }
+            };
+        save_session(
+            &dir,
+            &make("a", "Budget", None, "quarterly figures", "invoice.csv"),
+        )
+        .unwrap();
+        save_session(
+            &dir,
+            &make("b", "Notes", Some("p1"), "the lantern story", "photo.png"),
+        )
+        .unwrap();
+
+        let by_text = search_sessions(&dir, "LANTERN", None);
+        assert_eq!(by_text.len(), 1);
+        assert_eq!(by_text[0].id, "b");
+        let by_attachment = search_sessions(&dir, "invoice.csv", None);
+        assert_eq!(by_attachment.len(), 1);
+        assert_eq!(by_attachment[0].id, "a");
+        let by_title = search_sessions(&dir, "budget", None);
+        assert_eq!(by_title[0].id, "a");
+        assert!(search_sessions(&dir, "", Some("p1"))[0].id == "b");
+        assert!(search_sessions(&dir, "", Some("nope")).is_empty());
+        // Search text never contains the image payload.
+        let index = std::fs::read_to_string(dir.join("session-index.json")).unwrap();
+        assert!(!index.contains("ZZZ"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
