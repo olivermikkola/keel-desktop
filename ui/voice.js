@@ -114,6 +114,22 @@ export function voiceSetupHint(error) {
 }
 
 /**
+ * A speech pack can serve a capability only when its model files are installed
+ * and a local runner command is registered — the same pair Settings manages.
+ * @param {Array<{capability?: string, installed?: boolean, runner_path?: string}>} packs
+ * @param {"stt"|"tts"} capability
+ */
+export function speechReady(packs, capability = "stt") {
+  return (Array.isArray(packs) ? packs : []).some(
+    (pack) =>
+      pack &&
+      pack.capability === capability &&
+      Boolean(pack.installed) &&
+      Boolean(pack.runner_path),
+  );
+}
+
+/**
  * Start microphone capture. The returned controller stops into a WAV ArrayBuffer.
  *
  * @param {{ maxSeconds?: number, onTick?: (seconds: number) => void, onLimit?: () => void }} [options]

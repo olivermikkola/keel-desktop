@@ -6,6 +6,7 @@ import {
   encodePcm16Wav,
   formatRecordingTime,
   resamplePcm,
+  speechReady,
   voiceSetupHint,
   wavToBase64,
 } from "../voice.js";
@@ -78,4 +79,15 @@ test("hostile widths and empty input stay safe", () => {
   assert.equal(out.byteLength, 44);
   assert.equal(resamplePcm(null, 48_000).length, 0);
   assert.equal(formatRecordingTime(Number.POSITIVE_INFINITY), "0:00");
+});
+
+test("a pack only serves speech when it is installed and has a runner", () => {
+  const stt = { capability: "stt", installed: true, runner_path: "/usr/bin/whisper-cli" };
+  assert.equal(speechReady([stt], "stt"), true);
+  assert.equal(speechReady([stt], "tts"), false);
+  assert.equal(speechReady([{ ...stt, installed: false }], "stt"), false);
+  assert.equal(speechReady([{ ...stt, runner_path: null }], "stt"), false);
+  assert.equal(speechReady([{ ...stt, capability: "tts" }], "stt"), false);
+  assert.equal(speechReady(null, "stt"), false);
+  assert.equal(speechReady([], "tts"), false);
 });
