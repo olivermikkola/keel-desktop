@@ -61,6 +61,21 @@ jobs:
       - name: Install Tauri CLI
         run: npm install -g @tauri-apps/cli@2.12.6
 
+      - name: Read the release notes
+        id: notes
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          file="docs/releases/${tag}.md"
+          {
+            echo 'body<<KEEL_NOTES_EOF'
+            if [ -f "$file" ]; then
+              cat "$file"
+            else
+              echo "Installers for macOS (Apple Silicon & Intel \`.dmg\`), Linux (\`.deb\` / \`.rpm\` / \`.AppImage\`), and Windows (\`.exe\` / \`.msi\`)."
+            fi
+            echo 'KEEL_NOTES_EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and publish installers
         uses: tauri-apps/tauri-action@v0
         env:
@@ -73,7 +88,7 @@ jobs:
           tauriScript: tauri
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: "Keel Desktop ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          releaseBody: "Installers for macOS (Apple Silicon & Intel `.dmg`), Linux (`.deb` / `.rpm` / `.AppImage`), and Windows (`.exe` / `.msi`)."
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
