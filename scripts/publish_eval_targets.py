@@ -39,7 +39,7 @@ PUBLISHED_MODELS = {
     "MiniCPM5 · 2B": {"minicpm5-2b"},
     "Bonsai 2 · 4B": {"bonsai-4b", "bonsai4b"},
     "Bonsai 2 · 9B": {"bonsai-9b", "bonsai9b"},
-    "Bonsai 2 · 27B": {"bonsai-27b", "bonsai27b"},
+    "Bonsai 2.5 · 27B": {"bonsai-2.5-27b", "bonsai2.5-27b", "bonsai-27b", "bonsai27b"},
 }
 PUBLISHED_HARDWARE = ("CPU", "GPU")
 
