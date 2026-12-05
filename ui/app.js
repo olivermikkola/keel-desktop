@@ -4399,6 +4399,26 @@ function wireUi() {
   document.getElementById("memory-btn").onclick = () => everyday.preferences();
   let searchTimer;
   document.getElementById("thread-search").oninput = (event) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => everyday.search(event.target.value), 200); };
+  document.getElementById("attach-conversation-btn").onclick = () => {
+    if (appState.streaming || !appState.session) return;
+    const target = appState.session.id;
+    everyday.chooseConversationContext((document) => {
+      if (appState.session?.id !== target || appState.streaming) return false;
+      if (appState.pendingDocuments.some((source) => source.id === document.id)) {
+        showToast("That conversation is already attached.");
+        return false;
+      }
+      if (appState.pendingDocuments.length >= 8) {
+        showToast("Attach up to 8 sources per message.");
+        return false;
+      }
+      appState.pendingDocuments.push(document);
+      saveDraft();
+      renderAttachmentChips();
+      requestAnimationFrame(() => els.promptInput.focus());
+      return true;
+    });
+  };
   document.getElementById("attach-docs-btn").onclick = async () => {
     if (appState.streaming) return;
     try {

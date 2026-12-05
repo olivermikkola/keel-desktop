@@ -383,6 +383,7 @@ fn main() {
             productivity::reveal_library_file,
             productivity::delete_project,
             productivity::search_threads,
+            productivity::read_conversation_context,
             productivity::update_thread,
             productivity::fork_thread,
             productivity::list_trashed_threads,

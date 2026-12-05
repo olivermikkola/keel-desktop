@@ -116,7 +116,8 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'save_personal_context':cfg.personal_context=args.text;result=null;break;
  case 'save_project':{const old=projects.findIndex(p=>p.id===args.project.id);if(old>=0)projects[old]=args.project;else projects.push(args.project);result=projects;break;}
  case 'get_project':result=projects.find(p=>p.id===args.id);break;
- case 'search_threads':result=sessions.filter(s=>(!args.projectId||s.project_id===args.projectId)&&(s.title+' '+s.messages.map(m=>m.content).join(' ')).toLowerCase().includes(args.query.toLowerCase()));break;
+ case 'read_conversation_context': {const s=sessions.find(s=>s.id===args.id);result={id:'conversation-'+s.id,name:'Conversation · '+s.title,kind:'conversation',text:s.messages.map(m=>(m.role==='user'?'You: ':'Keel: ')+m.content).join('\n\n'),truncated:false,image_data_url:null,image_only:false};break;}
+ case 'search_threads':result=sessions.filter(s=>(!args.projectId||s.project_id===args.projectId)&&(s.title+' '+s.messages.map(m=>m.content).join(' ')).toLowerCase().includes(args.query.toLowerCase())).map(s=>({...s,message_count:s.messages.length}));break;
  case 'update_thread':{const thread=sessions.find(s=>s.id===args.id);Object.assign(thread,{title:args.title,pinned:args.pinned,project_id:args.projectId});result=thread;break;}
  case 'fork_thread':{const previous=sessions.find(s=>s.id===args.id);const index=previous.messages.findIndex(m=>m.id===args.beforeMessageId);result={...structuredClone(previous),id:crypto.randomUUID(),messages:previous.messages.slice(0,index),staged_edits:[]};sessions.unshift(result);break;}
  case 'delete_session_cmd': {
@@ -561,6 +562,23 @@ async def main(port):
         await page.locator('#thread-search').fill('Harbor')
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='search_threads'&&c.args.query==='Harbor')")
         await page.locator('#thread-search').fill('')
+        # A past conversation can be attached as context in a new chat.
+        await page.locator('#new-chat-btn').click()
+        await page.locator('#attach-conversation-btn').click()
+        # "Harbor planning" is empty, so it is not offered, even across projects.
+        await page.locator('#context-search').fill('Harbor')
+        await page.locator('#context-all-projects').check()
+        await page.get_by_text('No matching conversations.', exact=True).wait_for()
+        await page.locator('#context-search').fill('attached brief')
+        await page.locator('[data-context-thread]').first.click()
+        await page.locator('#context-preview pre').get_by_text('You: Summarize the attached brief', exact=False).wait_for()
+        await page.screenshot(path=str(OUTPUT / 'conversation-context-preview.png'))
+        await page.locator('#attach-context').click()
+        await page.locator('[data-pending-source]').filter(has_text='Conversation ·').wait_for()
+        await page.screenshot(path=str(OUTPUT / 'conversation-context-attached.png'))
+        await page.locator('#prompt-input').fill('What did we decide about the budget?')
+        await page.locator('#send-btn').click()
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='send_message'&&(c.args.input.attachments||[]).some(a=>a.kind==='conversation'&&a.text.includes('Summarize the attached brief')))")
 
         await page.locator('[data-view=work]').click()
         await page.get_by_role('heading',name='Work',exact=True).wait_for()

@@ -129,6 +129,60 @@ pub async fn search_threads(
 }
 
 #[tauri::command]
+pub async fn read_conversation_context(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Document, String> {
+    let source = sessions::load_session(&state.data_dir, &id).map_err(|error| error.to_string())?;
+    conversation_document(source)
+}
+
+fn conversation_document(source: ChatSession) -> Result<Document, String> {
+    const CHARACTER_BUDGET: usize = 12_000;
+    let mut remaining = CHARACTER_BUDGET;
+    let mut truncated = false;
+    let mut blocks = Vec::new();
+    for message in source.messages.iter().rev() {
+        let role = match (message.role.as_str(), message.status.as_str()) {
+            (_, "streaming") => continue,
+            ("user", _) => "You",
+            ("assistant", "stopped" | "failed") => "Keel (partial)",
+            ("assistant", _) => "Keel",
+            _ => continue,
+        };
+        let text = message.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let overhead = role.len() + 4;
+        if remaining <= overhead {
+            truncated = true;
+            break;
+        }
+        let excerpt: String = text.chars().take(remaining - overhead).collect();
+        remaining -= excerpt.chars().count() + overhead;
+        blocks.push(format!("{role}: {excerpt}"));
+        if excerpt.len() < text.len() {
+            truncated = true;
+            break;
+        }
+    }
+    if blocks.is_empty() {
+        return Err("This conversation has no messages to use.".into());
+    }
+    blocks.reverse();
+    Ok(Document {
+        id: format!("conversation-{}", source.id),
+        name: format!("Conversation · {}", source.title),
+        kind: "conversation".into(),
+        text: blocks.join("\n\n"),
+        truncated,
+        image_data_url: None,
+        image_only: false,
+    })
+}
+
+#[tauri::command]
 pub async fn update_thread(
     state: State<'_, AppState>,
     id: String,
@@ -624,6 +678,65 @@ pub async fn open_external_link(app: AppHandle, url: String) -> Result<(), Strin
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod conversation_context_tests {
+    use super::*;
+
+    fn session(messages: &[(&str, &str, &str)]) -> ChatSession {
+        serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "title": "Trip plan",
+            "app_preset": "chat",
+            "workspace_path": null,
+            "staged_edits": [],
+            "updated_at": 0,
+            "messages": messages.iter().enumerate().map(|(i, (role, status, content))| serde_json::json!({
+                "id": format!("m{i}"), "role": role, "status": status, "content": content,
+                "thinking": null, "tool_calls": []
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn labels_turns_and_skips_unfinished_replies() {
+        let doc = conversation_document(session(&[
+            ("user", "complete", "Book a train to Tampere"),
+            ("assistant", "complete", "The 08:04 train works."),
+            ("assistant", "stopped", "Also consider"),
+            ("assistant", "streaming", "still typing"),
+            ("system", "complete", "hidden"),
+        ]))
+        .unwrap();
+        assert_eq!(doc.name, "Conversation · Trip plan");
+        assert_eq!(
+            doc.text,
+            "You: Book a train to Tampere\n\nKeel: The 08:04 train works.\n\nKeel (partial): Also consider"
+        );
+        assert!(!doc.truncated);
+    }
+
+    #[test]
+    fn keeps_the_newest_messages_when_the_conversation_is_long() {
+        let old = "ä".repeat(11_000);
+        let doc = conversation_document(session(&[
+            ("user", "complete", &old),
+            ("user", "complete", "newest question"),
+            ("assistant", "complete", &"b".repeat(5_000)),
+        ]))
+        .unwrap();
+        assert!(doc.truncated);
+        assert!(doc.text.ends_with(&"b".repeat(5_000)));
+        assert!(doc.text.contains("You: newest question"));
+        assert!(doc.text.chars().count() <= 12_000);
+    }
+
+    #[test]
+    fn an_empty_conversation_is_an_error() {
+        assert!(conversation_document(session(&[("assistant", "streaming", "…")])).is_err());
+    }
 }
 
 #[cfg(test)]
