@@ -38,7 +38,7 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 ## Next milestones
 
 1. **Reliable everyday use:** attachments, projects, saved preferences, Library, durable replies, guided setup, web search, vision, Home attention state, and schedules are implemented. Next: broader real-model evaluations (Apple Metal row, 27B row, a mid-turn recovery fixture), packaging the Keel CLI with the app instead of requiring a PATH install, and lower CPU latency.
-2. **Model packs:** adapters, manifests, resumable downloads, removal, and VRAM scheduling exist; what is missing is measured hardware guidance per curated tier and a background downloader that survives a restart.
+2. **Model packs:** adapters, manifests, resumable downloads, removal, VRAM scheduling, and per-tier memory guidance exist. An interrupted download is remembered and picks up where it stopped on the next launch; a queue that runs several model downloads in the background does not exist yet.
 3. **Voice in the product:** the Settings try-run and the composer mic/read-aloud share the same local STT/TTS runners. Whisper base is still an unpinned placeholder; a voice pack has to be installed in Settings before either button works.
 4. **Video:** short-video rendering runs locally through FFmpeg when it is installed. The studio checks for the tool when it opens, shows the platform install command, and keeps rendering disabled until FFmpeg is detected; it does not install the runtime itself.
 5. **Explicit remote providers:** opt-in endpoint/auth configuration with a stored key and clear location labels exist; cost labels and a per-provider health check remain open.

@@ -285,6 +285,18 @@ fn main() {
         .manage(state)
         .setup(move |app| {
             let window_config = Arc::clone(&config_for_setup);
+            if !ui_smoke {
+                // A model download that a quit interrupted picks up where it
+                // stopped instead of starting over from zero bytes.
+                let resume_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let finished =
+                        crate::commands::resume_interrupted_downloads(resume_handle).await;
+                    if !finished.is_empty() {
+                        eprintln!("Resumed {} interrupted model download(s)", finished.len());
+                    }
+                });
+            }
             if auto_start_mobile_host {
                 let port = if auto_start_mobile_port == 0 {
                     keel_core::mobile_host::DEFAULT_MOBILE_HOST_PORT
