@@ -14,9 +14,10 @@ use keel_core::mcp::{
 };
 use keel_core::model_check::{self, ModelCheckReport};
 use keel_core::models::{
-    candidate_models_for_auto_start, catalog_download_url, default_user_models_dir,
-    delete_model_file, discover_huggingface_models, download_gguf, list_models, models_dir,
-    resolve_huggingface_input, scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
+    candidate_models_for_auto_start, catalog_download_url, clear_pending_download,
+    default_user_models_dir, delete_model_file, discover_huggingface_models, download_gguf,
+    list_models, models_dir, pending_downloads, record_pending_download, resolve_huggingface_input,
+    scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
 };
 use keel_core::runtime::{
     check_runner_starts, find_llama_server, runner_build_number, ModelLaunch, RuntimeManager,
@@ -1159,13 +1160,87 @@ pub async fn download_catalog_model(
         let _ = std::fs::remove_file(&dest);
     }
 
-    download_gguf(&url, &dest, model.sha256.as_deref(), &model.id, |prog| {
+    // Remember the attempt before the first byte lands so a quit or a crash
+    // resumes this model on the next launch.
+    record_pending_download(&state.data_dir, &model.id).map_err(|e| e.to_string())?;
+    let result = download_gguf(&url, &dest, model.sha256.as_deref(), &model.id, |prog| {
         let _ = app.emit("keel://download-progress", prog);
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
 
-    Ok(list_models(&state.data_dir, &cfg.custom_model_paths))
+    match result {
+        Ok(_) => {
+            let _ = clear_pending_download(&state.data_dir, &model.id);
+            Ok(list_models(&state.data_dir, &cfg.custom_model_paths))
+        }
+        // Keep the note: the partial file can be resumed, but only if we still
+        // know which model it belongs to.
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Pick up catalog downloads that a quit or a crash interrupted. Runs once at
+/// startup; models that finished are cleared, and an already-installed model
+/// left in the note is dropped without touching the network.
+pub async fn resume_interrupted_downloads(app: AppHandle) -> Vec<String> {
+    let state = app.state::<AppState>();
+    let pending = pending_downloads(&state.data_dir);
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let _download = state.download_lock.lock().await;
+    let cfg = state.config.lock().await.clone();
+    let mut finished = Vec::new();
+    for entry in pending {
+        let models_now = list_models(&state.data_dir, &cfg.custom_model_paths);
+        let Some(model) = models_now.into_iter().find(|m| m.id == entry.model_id) else {
+            let _ = clear_pending_download(&state.data_dir, &entry.model_id);
+            continue;
+        };
+        if model.installed && !model.damaged {
+            let _ = clear_pending_download(&state.data_dir, &entry.model_id);
+            continue;
+        }
+        let _ = app.emit(
+            "keel://downloads-resumed",
+            serde_json::json!({
+                "stage": "start",
+                "model_id": model.id,
+                "name": model.name,
+            }),
+        );
+        let url = catalog_download_url(&model);
+        let dest = models_dir(&state.data_dir).join(&model.file_name);
+        let model_id = model.id.clone();
+        let result = download_gguf(&url, &dest, model.sha256.as_deref(), &model_id, |prog| {
+            let _ = app.emit("keel://download-progress", prog);
+        })
+        .await;
+        match result {
+            Ok(_) => {
+                let _ = clear_pending_download(&state.data_dir, &model_id);
+                let _ = app.emit(
+                    "keel://downloads-resumed",
+                    serde_json::json!({ "stage": "done", "model_id": model_id, "name": model.name }),
+                );
+                finished.push(model_id);
+            }
+            Err(error) => {
+                let _ = app.emit(
+                    "keel://downloads-resumed",
+                    serde_json::json!({
+                        "stage": "failed",
+                        "model_id": model_id,
+                        "name": model.name,
+                        "error": error.to_string(),
+                    }),
+                );
+                // Leave the note in place; the next launch tries again.
+                break;
+            }
+        }
+    }
+    finished
 }
 
 #[tauri::command]

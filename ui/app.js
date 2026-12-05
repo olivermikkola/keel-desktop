@@ -636,6 +636,17 @@ async function init() {
     setTimeout(() => {
       checkAppUpdate({ silent: true });
     }, 2500);
+    await events.listen("keel://downloads-resumed", async (ev) => {
+      const p = ev.payload || {};
+      if (p.stage === "start") {
+        showToast(`Resuming the download of ${p.name || p.model_id}…`);
+      } else if (p.stage === "done") {
+        showToast(`${p.name || "The model"} finished downloading.`);
+        await refreshBootstrap();
+      } else if (p.stage === "failed") {
+        showToast(`Could not resume ${p.name || "the download"}: ${friendlyRuntimeError(p.error || "")}`);
+      }
+    });
     await events.listen("keel://download-progress", (ev) => {
       const p = ev.payload;
       appState.downloadProgress[p.model_id] = p;

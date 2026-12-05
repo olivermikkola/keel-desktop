@@ -163,6 +163,59 @@ pub fn models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models")
 }
 
+/// One catalog download that had started but not finished when the app closed.
+/// The partial file already supports HTTP Range resumes; this is only the note
+/// that says which model to pick up again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDownload {
+    pub model_id: String,
+    pub started_at: u64,
+}
+
+pub fn pending_downloads_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pending-downloads.json")
+}
+
+/// Interrupted downloads, oldest first. A missing or unreadable file means none.
+pub fn pending_downloads(data_dir: &Path) -> Vec<PendingDownload> {
+    let mut list: Vec<PendingDownload> = std::fs::read_to_string(pending_downloads_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    list.sort_by_key(|entry| entry.started_at);
+    list
+}
+
+/// Remember a download before its first byte is written, so a crash or a quit
+/// mid-download still resumes on the next launch.
+pub fn record_pending_download(data_dir: &Path, model_id: &str) -> Result<()> {
+    let mut list = pending_downloads(data_dir);
+    if !list.iter().any(|entry| entry.model_id == model_id) {
+        list.push(PendingDownload {
+            model_id: model_id.to_string(),
+            started_at: now_epoch(),
+        });
+    }
+    crate::projects::write_json(&pending_downloads_path(data_dir), &list)
+}
+
+pub fn clear_pending_download(data_dir: &Path, model_id: &str) -> Result<()> {
+    let mut list = pending_downloads(data_dir);
+    let before = list.len();
+    list.retain(|entry| entry.model_id != model_id);
+    if list.len() == before {
+        return Ok(());
+    }
+    crate::projects::write_json(&pending_downloads_path(data_dir), &list)
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Resolves the Hugging Face direct file URL for a catalog entry.
 pub fn catalog_download_url(model: &CatalogModel) -> String {
     format!(
@@ -1355,6 +1408,40 @@ mod tests {
         assert_eq!(imported.context_size, 1_048_576);
         assert_eq!(imported.quantization, "Q4_K_XL");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_downloads_remember_each_model_once_and_clear_individually() {
+        let dir = std::env::temp_dir().join(format!("keel_pending_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(pending_downloads(&dir).is_empty());
+
+        record_pending_download(&dir, "bonsai-9b").unwrap();
+        record_pending_download(&dir, "bonsai-4b").unwrap();
+        record_pending_download(&dir, "bonsai-9b").unwrap();
+
+        let list = pending_downloads(&dir);
+        assert_eq!(list.len(), 2, "recording twice must not duplicate");
+
+        clear_pending_download(&dir, "bonsai-9b").unwrap();
+        assert_eq!(pending_downloads(&dir).len(), 1);
+        clear_pending_download(&dir, "not-pending").unwrap();
+        assert_eq!(pending_downloads(&dir)[0].model_id, "bonsai-4b");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_pending_file_means_no_pending_downloads() {
+        let dir = std::env::temp_dir().join(format!("keel_pending_bad_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(pending_downloads_path(&dir), "not json at all").unwrap();
+        assert!(pending_downloads(&dir).is_empty());
+
+        // Recording over a damaged file still works.
+        record_pending_download(&dir, "lfm3-1.7b").unwrap();
+        assert_eq!(pending_downloads(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
