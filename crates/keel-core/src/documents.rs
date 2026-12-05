@@ -385,38 +385,78 @@ fn split_boundary_chunks(text: &str, target_chars: usize, overlap_chars: usize) 
 
 /// Include relevant sections under a strict character budget, retaining source order.
 /// This is retrieval of source text, never a fabricated summary of unseen pages.
+///
+/// Scoring is term-frequency × inverse-document-frequency over the chunks, plus
+/// an exact-phrase bonus and a small intro prior. A term that appears in every
+/// chunk (a running header, the document's own topic) stops crowding out the
+/// one distinctive word that answers the question. No model or index is needed:
+/// this runs per request over the extracted text.
 pub fn excerpt(text: &str, query: &str, budget: usize) -> (String, bool) {
     if text.chars().count() <= budget {
         return (text.to_string(), false);
     }
     let chunks = split_boundary_chunks(text, 1000, 120);
-    let words: Vec<_> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| w.chars().count() >= 2 && !is_stopword(w))
+    let lowered: Vec<String> = chunks.iter().map(|c| c.to_lowercase()).collect();
+    let mut terms: Vec<String> = Vec::new();
+    for word in query.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        if word.chars().count() >= 2 && !is_stopword(&word) && !terms.contains(&word) {
+            terms.push(word);
+        }
+    }
+    let total = lowered.len().max(1) as f64;
+    let df: Vec<f64> = terms
+        .iter()
+        .map(|term| lowered.iter().filter(|chunk| chunk.contains(term)).count() as f64)
         .collect();
-    let mut ranked: Vec<_> = chunks
+    let phrase = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let phrase = (phrase.chars().count() >= 8).then_some(phrase);
+
+    let mut ranked: Vec<(usize, f64)> = lowered
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let lower = c.to_lowercase();
-            let score = words
-                .iter()
-                .map(|w| lower.matches(w).count().min(10))
-                .sum::<usize>();
-            (i, score)
+        .map(|(idx, chunk)| {
+            let mut score = 0.0f64;
+            for (term, df) in terms.iter().zip(&df) {
+                let tf = chunk.matches(term.as_str()).count().min(10) as f64;
+                if tf == 0.0 {
+                    continue;
+                }
+                // Rare terms weigh more; ln keeps a repeated term from dominating.
+                let idf = (1.0 + total / (1.0 + *df)).ln();
+                score += (1.0 + tf.ln()) * idf;
+            }
+            if let Some(phrase) = &phrase {
+                if chunk.contains(phrase.as_str()) {
+                    score += 4.0;
+                }
+            }
+            if idx == 0 {
+                score += 0.25;
+            }
+            (idx, score)
         })
         .collect();
-    ranked.sort_by_key(|&(i, score)| (std::cmp::Reverse(score), i));
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+
     let count = (budget / 1050).max(1);
-    let mut selected = vec![0];
-    for (i, _) in ranked {
-        if selected.len() >= count {
-            break;
-        }
-        if !selected.contains(&i) {
-            selected.push(i);
-        }
+    let mut selected: Vec<usize> = ranked
+        .iter()
+        .filter(|(_, score)| *score > 0.0)
+        .take(count)
+        .map(|(idx, _)| *idx)
+        .collect();
+    if selected.is_empty() {
+        // No usable query match: keep a contiguous opening window instead.
+        selected = (0..count.min(chunks.len())).collect();
     }
     selected.sort_unstable();
     let result = selected
@@ -425,4 +465,76 @@ pub fn excerpt(text: &str, query: &str, budget: usize) -> (String, bool) {
         .collect::<Vec<_>>()
         .join("\n\n");
     (result.chars().take(budget).collect(), true)
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    use super::excerpt;
+
+    fn long_document() -> String {
+        let filler = "The quarterly planning meeting covered staffing, travel budgets, and the move to the new office. ".repeat(12);
+        let answer =
+            "The overload breaker trips at 480 volts and must be reset by a licensed electrician. ";
+        filler.repeat(3) + answer + &filler.repeat(3)
+    }
+
+    #[test]
+    fn picks_the_distinctive_chunk_over_a_repeated_topic() {
+        let text = long_document();
+        let (out, partial) = excerpt(
+            &text,
+            "At what voltage does the overload breaker trip?",
+            1100,
+        );
+        assert!(partial);
+        assert!(out.contains("480 volts"), "answer chunk selected: {out}");
+        assert!(out.chars().count() <= 1100);
+    }
+
+    #[test]
+    fn inverse_frequency_beats_a_word_in_every_chunk() {
+        let mut text = String::new();
+        for _ in 0..6 {
+            text.push_str(&"planning planning planning planning. ".repeat(30));
+        }
+        text.push_str(&"Replace the solenoid valve before winter. ".repeat(10));
+        let (out, _) = excerpt(&text, "planning solenoid valve", 1050);
+        assert!(out.contains("solenoid"), "{out}");
+    }
+
+    #[test]
+    fn phrase_bonus_keeps_an_exact_question_match() {
+        let mut text = String::new();
+        for _ in 0..8 {
+            text.push_str(&"travel budget travel budget travel budget. ".repeat(30));
+        }
+        text.push_str(
+            "Travel budget exception: receipts over 200 euros need a manager signature. ",
+        );
+        let (out, _) = excerpt(&text, "travel budget exception", 1050);
+        assert!(
+            out.contains("manager signature") || out.contains("exception"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn no_usable_query_returns_an_opening_window() {
+        let text = long_document();
+        let (out, partial) = excerpt(&text, "", 1100);
+        assert!(partial);
+        assert!(out.contains("[Excerpt 1]"));
+        assert!(
+            !out.contains("[Excerpt 4]"),
+            "opening window, not a scattered pick: {out}"
+        );
+        assert!(out.chars().count() <= 1100);
+    }
+
+    #[test]
+    fn short_documents_are_returned_whole() {
+        let (out, partial) = excerpt("Short note about 12 volts.", "volts", 5000);
+        assert_eq!(out, "Short note about 12 volts.");
+        assert!(!partial);
+    }
 }
