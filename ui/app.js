@@ -1628,6 +1628,22 @@ function scheduleStreamingUpdate() {
   }
 }
 
+/**
+ * A reply that lands while the window is hidden should reach the user without
+ * opening the app. Best-effort: notification support differs per desktop.
+ */
+function notifyHiddenReply() {
+  try {
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") return;
+    const reply = String(appState.streamingText || "").replace(/\s+/g, " ").trim();
+    const title = appState.session?.title?.trim() || "Keel finished";
+    const body = reply ? (reply.length > 180 ? `${reply.slice(0, 177)}…` : reply) : "Your reply is ready.";
+    invoke("notify_turn_finished", { title, body }).catch(() => {});
+  } catch {
+    /* notifications are best-effort */
+  }
+}
+
 function renderMessageHtml(msg) {
   const documents = (msg.attachments || []).map((doc) => `<button class="attachment-chip" data-message-source="${escapeHtml(doc.id)}">${attachmentThumbHtml(doc) || "▤ "}${escapeHtml(doc.name)}</button>`).join("");
   const disabled = appState.streaming ? "disabled" : "";
@@ -1712,6 +1728,7 @@ function handleAgentEvent(ev) {
     const toks = appState.lastCompletionTokens > 0 ? ` · ${appState.lastCompletionTokens} tokens` : "";
     const took = answerTimePhrase(appState.lastAnswerSeconds);
     els.telemetryLeft.textContent = `${modelLocation(appState.bootstrap.runtime)}${took ? ` · ${took}` : ""}${tps}${toks || " · Finished"}`;
+    notifyHiddenReply();
   }
   updateStreamingNode();
   if (["staged_edit_added", "turn_finished"].includes(ev.type)) {
@@ -3922,6 +3939,34 @@ function openCustomizeModal() {
       }
     };
     renderMobileHostCard();
+
+    const backgroundCard = document.createElement("div");
+    backgroundCard.className = "card";
+    const renderBackgroundCard = () => {
+      const enabled = Boolean(appState.bootstrap?.config?.run_in_background);
+      backgroundCard.innerHTML = `
+        <div class="row" style="gap:8px;align-items:center">
+          <div class="grow">
+            <strong>Keep Keel running</strong>
+            <p class="muted" style="margin:4px 0 0">Start Keel when you log in and keep schedules and phone access alive after you close the window. Reopen it from the tray icon; Quit from the tray stops it.</p>
+          </div>
+          <button id="toggle-background-btn" type="button" class="btn btn-sm ${enabled ? "" : "btn-primary"}">${enabled ? "Turn off" : "Turn on"}</button>
+        </div>`;
+      backgroundCard.querySelector("#toggle-background-btn").onclick = async (ev) => {
+        ev.target.disabled = true;
+        try {
+          const cfg = await invoke("set_run_in_background", { enabled: !enabled });
+          if (appState.bootstrap) appState.bootstrap.config = cfg;
+          renderBackgroundCard();
+          showToast(enabled ? "Keel will quit when its window closes." : "Keel stays in the tray and starts at login.");
+        } catch (err) {
+          showToast(friendlyRuntimeError(err));
+          ev.target.disabled = false;
+        }
+      };
+    };
+    renderBackgroundCard();
+    body.appendChild(backgroundCard);
 
     const trashCard = document.createElement("div");
     trashCard.className = "card hidden";

@@ -38,6 +38,7 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 - **Library:** Find approved documents, websites, code, and generated PNGs across your workspaces.
 - **Readable replies & themes:** Smooth incremental streaming with live thinking timer, tables, numbered steps, quotes, task lists, web links, and code blocks with copy controls. Direct answers are the default; reasoning is optional and persisted. Choose **Ink**, **Slate**, or warm **Paper** light theme in Settings.
 - **Three modes, one model:** Chat answers without workspace tools. Work handles files, documents, and data with staged edits. Code adds repository tools, approved shell commands, and diff review. Existing threads keep their history and map into the appropriate mode.
+- **Keep Keel running:** Settings → **Keep Keel running** starts Keel at login and keeps schedules, the paired phone host, and a running reply alive after the window closes. Reopen from the tray icon; **Quit Keel** in the tray stops the process and frees the GPU. A reply that finishes while the window is hidden raises a desktop notification.
 
 ### Built-in apps & live viewers
 

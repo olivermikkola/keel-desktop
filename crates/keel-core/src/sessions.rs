@@ -44,6 +44,10 @@ pub struct DesktopConfig {
     /// Optional local HTTPS host for pairing Keel Mobile via QR code.
     #[serde(default)]
     pub mobile_host_enabled: bool,
+    /// Keep the process (and its schedules) alive in the tray when the window closes,
+    /// and start Keel at login. Off by default.
+    #[serde(default)]
+    pub run_in_background: bool,
     /// Port for the Keel Mobile local HTTPS host (default 11488).
     #[serde(default = "default_mobile_host_port")]
     pub mobile_host_port: u16,
@@ -79,6 +83,7 @@ impl Default for DesktopConfig {
             run_where: default_auto_choice(),
             graphics_share: default_auto_choice(),
             mobile_host_enabled: false,
+            run_in_background: false,
             mobile_host_port: default_mobile_host_port(),
         }
     }
@@ -791,6 +796,7 @@ mod tests {
         .unwrap();
         let mut loaded = load_config(&dir);
         assert!(!loaded.harness_pinned);
+        assert!(!loaded.run_in_background);
         assert!(loaded.adopt_keel_cli_if_unpinned(true));
         assert_eq!(loaded.harness_mode, "keel-cli");
         assert!(!loaded.adopt_keel_cli_if_unpinned(true));
