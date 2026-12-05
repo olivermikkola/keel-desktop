@@ -264,6 +264,16 @@ fn main() {
                 .body(&include_bytes!("../../ui/preview-frame.html")[..])
                 .unwrap()
         })
+        .on_permission_request(|_webview, kind| {
+            // The composer records speech locally; nothing leaves the machine.
+            // Camera, geolocation and notifications stay on the default path.
+            match kind {
+                tauri::webview::PermissionKind::Microphone => {
+                    tauri::webview::PermissionResponse::Allow
+                }
+                _ => tauri::webview::PermissionResponse::Default,
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
@@ -461,6 +471,8 @@ fn main() {
             commands::prepare_audio_pack_vram,
             commands::run_audio_stt,
             commands::run_audio_tts,
+            commands::transcribe_voice,
+            commands::speak_reply,
             commands::get_mobile_host_status,
             commands::set_mobile_host_enabled,
             commands::install_keel_cli,
