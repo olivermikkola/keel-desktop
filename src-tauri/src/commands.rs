@@ -3222,6 +3222,44 @@ pub async fn run_audio_tts(
     run_audio_tts_prepared(&state, text, output_path).await
 }
 
+/// Transcribe a microphone clip recorded in the composer.
+///
+/// The frontend encodes 16 kHz mono PCM WAV; `keel_core::voice` re-validates it
+/// before the clip is written under `{data_dir}/voice-clips/` and handed to the
+/// same local STT path Settings → Try STT uses. The scratch clip is removed
+/// after transcription, whether the runner succeeded or not.
+#[tauri::command]
+pub async fn transcribe_voice(
+    state: State<'_, AppState>,
+    audio_base64: String,
+) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let bytes = STANDARD
+        .decode(audio_base64.trim())
+        .map_err(|_| "Voice clip could not be decoded.".to_string())?;
+    let path = keel_core::voice::save_voice_clip(&state.data_dir, &bytes)
+        .map_err(|error| error.to_string())?;
+    let transcript = run_audio_stt_prepared(&state, path.to_string_lossy().into_owned()).await;
+    let _ = std::fs::remove_file(&path);
+    transcript
+}
+
+/// Speak one reply with the local TTS runner and return a bounded data URL the
+/// webview can play. The WAV stays under `{data_dir}/audio-try/` like every
+/// other speech artifact.
+#[tauri::command]
+pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<String, String> {
+    let speech = keel_core::voice::speech_text(&text).map_err(|error| error.to_string())?;
+    let output = state
+        .data_dir
+        .join("audio-try")
+        .join(format!("read-aloud-{}.wav", uuid::Uuid::new_v4()));
+    let path =
+        run_audio_tts_prepared(&state, speech, Some(output.to_string_lossy().into_owned())).await?;
+    keel_core::voice::wav_data_url(std::path::Path::new(&path)).map_err(|error| error.to_string())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateHostScheduleInput {
     pub name: String,

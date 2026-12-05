@@ -9,6 +9,13 @@ import {
   formatAudioTrySttSuccess,
   formatAudioTryTtsSuccess,
 } from "./audio.js";
+import {
+  MAX_VOICE_SECONDS,
+  formatRecordingTime,
+  startVoiceCapture,
+  voiceSetupHint,
+  wavToBase64,
+} from "./voice.js";
 import { assistantStatus, connectedExternalLocation, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
 import { MODES, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
@@ -119,6 +126,7 @@ const els = {
   noticeSlot: document.getElementById("notice-slot"),
   approvalSlot: document.getElementById("approval-slot"),
   promptInput: document.getElementById("prompt-input"),
+  micBtn: document.getElementById("mic-btn"),
   composerWsChip: document.getElementById("composer-ws-chip"),
   thinkingToggle: document.getElementById("thinking-toggle"),
   sendBtn: document.getElementById("send-btn"),
@@ -1644,6 +1652,124 @@ function notifyHiddenReply() {
   }
 }
 
+let voiceRecorder = null;
+let voiceTranscribing = false;
+let readAloudAudio = null;
+let readAloudMessageId = null;
+let readAloudButton = null;
+
+function setMicState(state) {
+  if (!els.micBtn) return;
+  els.micBtn.classList.toggle("recording", state === "recording");
+  els.micBtn.classList.toggle("busy", state === "busy");
+  els.micBtn.setAttribute("aria-pressed", state === "recording" ? "true" : "false");
+  els.micBtn.title =
+    state === "recording"
+      ? "Stop and transcribe"
+      : state === "busy"
+        ? "Transcribing…"
+        : "Record and transcribe locally (needs a speech pack in Settings → Audio)";
+}
+
+function insertTranscript(text) {
+  const existing = els.promptInput.value;
+  const joined = existing && !/\s$/.test(existing) ? `${existing} ${text}` : `${existing}${text}`;
+  els.promptInput.value = joined;
+  autoSizePromptInput();
+  els.promptInput.focus();
+}
+
+async function toggleVoiceRecording() {
+  if (voiceTranscribing) return;
+  if (voiceRecorder) {
+    const recorder = voiceRecorder;
+    voiceRecorder = null;
+    setMicState("busy");
+    voiceTranscribing = true;
+    try {
+      const wav = await recorder.stop();
+      if (!wav || wav.byteLength <= 44) {
+        showToast("That recording was empty.");
+        return;
+      }
+      const transcript = await invoke("transcribe_voice", { audioBase64: wavToBase64(wav) });
+      const text = String(transcript || "").trim();
+      if (!text) {
+        showToast("Heard nothing to transcribe. Try again a little closer to the mic.");
+        return;
+      }
+      insertTranscript(text);
+    } catch (error) {
+      showToast(voiceSetupHint(error) || friendlyRuntimeError(error) || "Could not transcribe that clip.");
+    } finally {
+      voiceTranscribing = false;
+      setMicState("idle");
+      renderHeader();
+    }
+    return;
+  }
+  try {
+    voiceRecorder = await startVoiceCapture({
+      maxSeconds: MAX_VOICE_SECONDS,
+      onTick: (seconds) => {
+        if (!els.micBtn) return;
+        els.micBtn.dataset.elapsed = formatRecordingTime(seconds);
+      },
+      onLimit: () => showToast(`Recording stopped at ${formatRecordingTime(MAX_VOICE_SECONDS)}.`),
+    });
+    setMicState("recording");
+    showToast("Recording. Click the mic again to transcribe.");
+  } catch (error) {
+    voiceRecorder = null;
+    setMicState("idle");
+    showToast(voiceSetupHint(error) || "Could not start recording.");
+  }
+}
+
+function stopReadAloud(restoreLabel = true) {
+  if (readAloudAudio) {
+    readAloudAudio.pause();
+    readAloudAudio.removeAttribute("src");
+    readAloudAudio.load?.();
+    readAloudAudio = null;
+  }
+  if (readAloudButton && restoreLabel) {
+    readAloudButton.textContent = "Read aloud";
+    readAloudButton.disabled = false;
+  }
+  readAloudMessageId = null;
+  readAloudButton = null;
+}
+
+async function toggleReadAloud(message, button) {
+  if (!message) return;
+  if (readAloudMessageId === message.id) {
+    stopReadAloud();
+    return;
+  }
+  stopReadAloud();
+  readAloudMessageId = message.id;
+  readAloudButton = button;
+  button.textContent = "Speaking…";
+  button.disabled = true;
+  try {
+    const src = await invoke("speak_reply", { text: message.content });
+    if (readAloudMessageId !== message.id) return;
+    const audio = new Audio(src);
+    readAloudAudio = audio;
+    audio.onended = () => stopReadAloud();
+    audio.onerror = () => { stopReadAloud(); showToast("Could not play that speech file."); };
+    button.textContent = "Stop";
+    button.disabled = false;
+    await audio.play();
+  } catch (error) {
+    stopReadAloud();
+    showToast(
+      voiceSetupHint(error) || "Could not read this aloud. Set up a voice pack in Settings → Audio.",
+    );
+  }
+}
+
 function renderMessageHtml(msg) {
   const documents = (msg.attachments || []).map((doc) => `<button class="attachment-chip" data-message-source="${escapeHtml(doc.id)}">${attachmentThumbHtml(doc) || "▤ "}${escapeHtml(doc.name)}</button>`).join("");
   const disabled = appState.streaming ? "disabled" : "";
@@ -1667,9 +1793,12 @@ function renderMessageHtml(msg) {
   const continueBtn = canContinue
     ? `<button class="text-action" data-continue-message ${disabled}>Continue</button>`
     : "";
+  const speakBtn = String(msg.content || "").trim()
+    ? `<button class="text-action" data-speak-message="${escapeHtml(msg.id)}">Read aloud</button>`
+    : "";
   return `<div class="msg assistant" data-message-id="${escapeHtml(msg.id)}">${thinkingHtml}${toolsHtml}<div class="bubble markdown-body">${renderMarkdown(msg.content)}</div>
     ${interrupted ? `<span class="reply-status">Reply ${msg.status === "stopped" ? "stopped" : "interrupted"} · partial answer kept</span>` : ""}
-    <div class="message-actions"><button class="text-action" data-copy-message="${escapeHtml(msg.id)}">Copy</button>${continueBtn}${retrySendBtn}${canRetry ? `<button class="text-action" data-retry-message="${escapeHtml(lastUser.id)}" ${disabled}>Try again</button>` : ""}</div></div>`;
+    <div class="message-actions"><button class="text-action" data-copy-message="${escapeHtml(msg.id)}">Copy</button>${speakBtn}${continueBtn}${retrySendBtn}${canRetry ? `<button class="text-action" data-retry-message="${escapeHtml(lastUser.id)}" ${disabled}>Try again</button>` : ""}</div></div>`;
 }
 
 function handleAgentEvent(ev) {
@@ -4194,6 +4323,9 @@ function wireUi() {
       showToast(friendlyRuntimeError(err));
     }
   };
+  if (els.micBtn) {
+    els.micBtn.onclick = () => { toggleVoiceRecording(); };
+  }
   const chatCol = document.querySelector(".chat-column");
   if (chatCol) {
     let dragDepth = 0;
@@ -4345,6 +4477,12 @@ function wireUi() {
       } catch {
         showToast("Could not access clipboard.");
       }
+      return;
+    }
+    const speakMessage = e.target.closest("[data-speak-message]");
+    if (speakMessage) {
+      const msg = appState.session.messages.find((m) => m.id === speakMessage.dataset.speakMessage);
+      await toggleReadAloud(msg, speakMessage);
       return;
     }
     const continueBtn = e.target.closest("[data-continue-message]");
