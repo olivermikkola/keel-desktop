@@ -118,6 +118,55 @@ pub fn plan(data: &Path, explicit: Option<&str>) -> SetupPlan {
     }
 }
 
+/// The plan guided setup offers: the hardware pick, or a lighter model when
+/// that pick already failed this computer's model check.
+pub fn offered_plan(data: &Path, explicit: Option<&str>) -> SetupPlan {
+    let mut plan = plan(data, explicit);
+    let failed = crate::model_check::failed_model_ids(data);
+    let offered = crate::model_check::offered_model_id(&plan.recommended_model.id, &failed);
+    let find = |id: &str| {
+        crate::models::default_catalog()
+            .into_iter()
+            .find(|m| m.id == id)
+    };
+    if offered != plan.recommended_model.id {
+        if let Some(model) = find(&offered) {
+            plan.fast_model = crate::hardware::lighter_model_id(&offered).and_then(find);
+            plan.recommended_model = model;
+        }
+    }
+    plan
+}
+
+/// What one-click setup would install, for a first-login screen outside the app.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SetupOffer {
+    pub model_id: String,
+    pub model_name: String,
+    /// Bytes still to download: the runner when missing, plus the model when missing.
+    pub download_bytes: u64,
+    /// Guided setup can download a runner for this platform or already has one.
+    pub automatic: bool,
+    /// The runner and the offered model are both already on this computer.
+    pub ready: bool,
+}
+
+pub fn offer(plan: &SetupPlan, installed_model_ids: &[String]) -> SetupOffer {
+    let model = &plan.recommended_model;
+    let model_installed = installed_model_ids.iter().any(|id| id == &model.id);
+    let runner_bytes = match (&plan.runtime_path, &plan.runtime_asset) {
+        (None, Some(asset)) => asset.bytes,
+        _ => 0,
+    };
+    SetupOffer {
+        model_id: model.id.clone(),
+        model_name: model.name.clone(),
+        download_bytes: runner_bytes + if model_installed { 0 } else { model.bytes },
+        automatic: plan.runtime_path.is_some() || plan.runtime_asset.is_some(),
+        ready: plan.runtime_path.is_some() && model_installed,
+    }
+}
+
 /// Picks the model guided setup downloads: the recommendation, or the smaller
 /// option when the person asked for it. Anything else is rejected so the
 /// first-run screen can only install curated, checksum-verified models.
@@ -376,6 +425,34 @@ mod tests {
             partial_model_ids: Vec::new(),
             context_size: 8192,
         }
+    }
+
+    #[test]
+    fn setup_offer_counts_only_what_is_still_missing() {
+        let mut plan = plan_for("bonsai-9b");
+        let model_bytes = plan.recommended_model.bytes;
+        plan.runtime_asset = Some(RuntimeAsset {
+            name: "runner.zip".into(),
+            url: "https://example.invalid/runner.zip".into(),
+            sha256: String::new(),
+            bytes: 30_000_000,
+        });
+        let fresh = offer(&plan, &[]);
+        assert_eq!(fresh.model_id, "bonsai-9b");
+        assert_eq!(fresh.download_bytes, 30_000_000 + model_bytes);
+        assert!(fresh.automatic && !fresh.ready);
+
+        plan.runtime_path = Some("/opt/runner/llama-server".into());
+        let model_only = offer(&plan, &[]);
+        assert_eq!(model_only.download_bytes, model_bytes);
+
+        let ready = offer(&plan, &["bonsai-9b".into()]);
+        assert_eq!(ready.download_bytes, 0);
+        assert!(ready.ready);
+
+        plan.runtime_path = None;
+        plan.runtime_asset = None;
+        assert!(!offer(&plan, &[]).automatic);
     }
 
     #[test]

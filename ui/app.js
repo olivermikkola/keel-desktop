@@ -693,7 +693,13 @@ async function init() {
   await images.reload();
   renderAll();
   window.__KEEL_READY__ = { preset: appState.session.app_preset };
-  if (isFirstRun(welcomeFlag(), appState.bootstrap)) {
+  let setupRequest = null;
+  try { setupRequest = await invoke("take_setup_request"); } catch { /* Older shells have no request. */ }
+  const assistantUp = ["running", "external"].includes(appState.bootstrap?.runtime?.state);
+  if (typeof setupRequest === "string" && !assistantUp) {
+    if (!initialWs) firstRunSessionId = appState.session.id;
+    welcome.begin(setupRequest || null);
+  } else if (isFirstRun(welcomeFlag(), appState.bootstrap)) {
     if (!initialWs) firstRunSessionId = appState.session.id;
     welcome.show();
   } else markWelcomeDone();

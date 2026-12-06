@@ -144,6 +144,20 @@ fn extract_workspace_arg(args: &[String]) -> Option<String> {
     None
 }
 
+/// `--setup-local-ai` starts guided setup with the offered model as soon as the
+/// window is ready; `--setup-local-ai=<id>` names the offered or lighter model.
+/// The person already chose to install in the screen that launched Keel.
+fn setup_request_arg(args: &[String]) -> Option<String> {
+    args.iter().skip(1).find_map(|arg| {
+        if arg == "--setup-local-ai" {
+            Some(String::new())
+        } else {
+            arg.strip_prefix("--setup-local-ai=")
+                .map(|id| id.trim().to_string())
+        }
+    })
+}
+
 fn resolve_startup_workspace(args: &[String]) -> Option<String> {
     let raw = extract_workspace_arg(args)?;
     let path = std::path::PathBuf::from(&raw);
@@ -168,7 +182,27 @@ fn main() {
         return;
     }
 
+    // A first-login screen outside the app shows what one-click setup would
+    // download, then hands off with `--setup-local-ai=<model id>`.
+    if cli_args.iter().any(|a| a == "--setup-plan") {
+        let cfg = load_config(&default_config_dir());
+        let data = default_data_dir();
+        let plan = keel_core::setup::offered_plan(&data, cfg.llama_server_path.as_deref());
+        let installed: Vec<String> = keel_core::models::list_models(&data, &cfg.custom_model_paths)
+            .into_iter()
+            .filter(|model| model.installed && !model.damaged)
+            .map(|model| model.id)
+            .collect();
+        let offer = keel_core::setup::offer(&plan, &installed);
+        println!(
+            "{}",
+            serde_json::to_string(&offer).expect("setup offer serializes")
+        );
+        return;
+    }
+
     let ui_smoke = cli_args.iter().any(|a| a == "--ui-smoke-test");
+    let setup_request = (!ui_smoke).then(|| setup_request_arg(&cli_args)).flatten();
     let initial_workspace = if ui_smoke {
         None
     } else {
@@ -252,6 +286,7 @@ fn main() {
         config_dir,
         data_dir,
         initial_workspace,
+        setup_request: std::sync::Mutex::new(setup_request),
         config: config_arc,
         runtime: runtime_arc,
         mobile_host: mobile_host_arc,
@@ -423,6 +458,7 @@ fn main() {
             productivity::open_external_link,
             productivity::get_setup_plan,
             productivity::setup_local_ai,
+            productivity::take_setup_request,
             productivity::pause_local_setup,
             updater::check_app_update,
             updater::install_app_update,
@@ -566,7 +602,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_workspace_arg, resolve_startup_workspace};
+    use super::{extract_workspace_arg, resolve_startup_workspace, setup_request_arg};
+
+    #[test]
+    fn setup_request_arg_is_separate_from_the_workspace() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(setup_request_arg(&args(&["keel-desktop"])), None);
+        assert_eq!(
+            setup_request_arg(&args(&["keel-desktop", "--setup-local-ai"])),
+            Some(String::new())
+        );
+        let named = args(&["keel-desktop", "--setup-local-ai=bonsai-4b"]);
+        assert_eq!(setup_request_arg(&named), Some("bonsai-4b".into()));
+        assert_eq!(extract_workspace_arg(&named), None);
+    }
 
     #[test]
     fn extract_workspace_arg_handles_flags_and_positional() {

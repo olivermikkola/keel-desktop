@@ -54,6 +54,8 @@ pub struct AppState {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub initial_workspace: Option<String>,
+    /// Model id from `--setup-local-ai`; empty means the offered model. Taken once.
+    pub setup_request: std::sync::Mutex<Option<String>>,
     pub config: Arc<Mutex<DesktopConfig>>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
     pub mobile_host: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>>,
@@ -3792,6 +3794,7 @@ mod audio_prepare_pack_vram_wiring {
             config_dir,
             data_dir,
             initial_workspace: None,
+            setup_request: std::sync::Mutex::new(None),
             config: Arc::new(Mutex::new(DesktopConfig::default())),
             runtime: Arc::new(Mutex::new(RuntimeManager::new(19191))),
             mobile_host: Arc::new(Mutex::new(None)),

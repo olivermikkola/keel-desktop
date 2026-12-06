@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantStatus, connectedExternalLocation, createProgressTracker, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
+import { assistantStatus, connectedExternalLocation, createProgressTracker, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
 
 const MB = 1024 * 1024;
 
@@ -186,4 +186,14 @@ test("answer time and the model check speak in everyday words", () => {
   assert.equal(copy.whereOptions[1][1], "Graphics chip");
   assert.match(modelCheckIntro(), /saved preference/);
   assert.doesNotMatch(modelCheckIntro(), /GPU|token|llama/i);
+});
+
+test("a setup request from KeelOS Welcome installs only a model guided setup offers", () => {
+  const plan = { recommended_model: { id: "bonsai-9b" }, fast_model: { id: "bonsai-4b" } };
+  assert.equal(setupChoiceFor(plan, null), "recommended");
+  assert.equal(setupChoiceFor(plan, "bonsai-9b"), "recommended");
+  assert.equal(setupChoiceFor(plan, "bonsai-4b"), "fast");
+  assert.equal(setupChoiceFor(plan, "some-other-model"), null);
+  assert.equal(setupChoiceFor({ recommended_model: { id: "bonsai-4b" } }, "bonsai-9b"), null);
+  assert.equal(setupChoiceFor(null, null), null);
 });
