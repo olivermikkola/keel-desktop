@@ -63,6 +63,8 @@ jobs:
 
       - name: Read the release notes
         id: notes
+        # Windows runners default to PowerShell; this step is bash.
+        shell: bash
         run: |
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           file="docs/releases/${tag}.md"
