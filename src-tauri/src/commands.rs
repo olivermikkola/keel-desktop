@@ -1997,7 +1997,16 @@ async fn stream_keel_cli(
         recorder.fail(&format!("Could not save part of this reply: {error}"))
     } else {
         match result {
-            Ok(Some(content)) => {
+            Ok(Some(answer)) => {
+                let content = keel_cli_final_content(
+                    answer,
+                    recorder
+                        .session
+                        .messages
+                        .last()
+                        .map(|message| message.content.as_str())
+                        .unwrap_or_default(),
+                );
                 let event = AgentEvent::TurnFinished {
                     content,
                     thinking: recorder
@@ -2022,6 +2031,18 @@ async fn stream_keel_cli(
     }
     .map_err(|error| error.to_string())?;
     Ok(recorder.session)
+}
+
+/// Small models sometimes end a Code run with an empty final message after
+/// their tool steps. Keep what was streamed instead of blanking the reply.
+fn keel_cli_final_content(answer: String, streamed: &str) -> String {
+    if !answer.trim().is_empty() {
+        answer
+    } else if !streamed.trim().is_empty() {
+        streamed.to_string()
+    } else {
+        "Keel Code finished without a written answer. The steps above show what it did.".into()
+    }
 }
 
 #[tauri::command]
@@ -3888,5 +3909,20 @@ mod audio_prepare_pack_vram_wiring {
         assert!(health.error.is_some(), "the reason must reach the UI");
         assert_eq!(health.base_url, "http://127.0.0.1:9/v1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod keel_cli_reply {
+    use super::keel_cli_final_content;
+
+    #[test]
+    fn keel_cli_final_content_never_blanks_a_streamed_reply() {
+        assert_eq!(keel_cli_final_content("Done.".into(), "Reading…"), "Done.");
+        assert_eq!(
+            keel_cli_final_content("  ".into(), "Fixed calc.py."),
+            "Fixed calc.py."
+        );
+        assert!(keel_cli_final_content(String::new(), "").contains("without a written answer"));
     }
 }
