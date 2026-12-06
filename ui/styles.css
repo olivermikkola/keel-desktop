@@ -2138,7 +2138,17 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; margin-top: 24px; }
 .library-card { display: flex; flex-direction: column; gap: 16px; align-items: flex-start; background: var(--surface); color: var(--text); text-align: left; border: 1px solid var(--border); border-radius: 12px; padding: 20px; min-width: 0; }
 .library-card strong, .library-card .mono { max-width: 100%; overflow-wrap: anywhere; }
-.library-card-actions { flex-wrap: wrap; margin-top: auto; }
+.library-card-actions { flex-wrap: wrap; margin-top: auto; gap: 8px; }
+.library-card { gap: 10px; }
+.library-card .library-card-actions { padding-top: 6px; }
+.library-where { font-size: 12px; overflow-wrap: anywhere; }
+.library-missing { font-size: 12px; color: var(--warning, #e0a050); }
+.library-card-missing strong { opacity: 0.7; }
+.library-origin { all: unset; cursor: pointer; font-size: 12px; color: var(--accent); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.library-origin:hover, .library-origin:focus-visible { text-decoration: underline; }
+.library-tabs { gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.library-count { opacity: 0.65; margin-left: 4px; font-variant-numeric: tabular-nums; }
+.library-tab-empty { opacity: 0.55; }
 .library-card .mono { font-size: 10px; }
 .library-open { font-size: 11px; color: var(--accent); }
 .empty-state > .btn { margin: 4px 0 20px; }
