@@ -897,7 +897,7 @@ async function exportKeelSessionLog() {
   if (!id) return;
   try {
     const path = await invoke("export_keel_session_log", { sessionId: id });
-    showToast(`Exported journal to ${path}`);
+    showToast(`The terminal can continue this thread: keel tui, or keel run --resume ${path}`);
   } catch (error) {
     showNotice(String(error));
   }
