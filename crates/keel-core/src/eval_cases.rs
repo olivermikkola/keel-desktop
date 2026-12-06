@@ -18,15 +18,12 @@ pub const PACK_SMOKE: &str = "smoke";
 
 /// Larger held-out pack: smoke cases plus extra reliability stubs.
 ///
-/// Run with `KEEL_EVAL_PACK=held_out`. Cases that need native UI or multi-turn
-/// recovery are listed in [`HELD_OUT_TODOS`] until fixtures exist.
+/// Run with `KEEL_EVAL_PACK=held_out`. Planned cases without fixtures yet are
+/// listed in [`HELD_OUT_TODOS`].
 pub const PACK_HELD_OUT: &str = "held_out";
 
 /// Planned held-out case ids that are not yet runnable (need richer harness).
-pub const HELD_OUT_TODOS: &[&str] = &[
-    // Needs native UI interruption / restart while a turn is in flight.
-    "native_recovery_mid_turn",
-];
+pub const HELD_OUT_TODOS: &[&str] = &[];
 
 const SAVED_PREFERENCE_CONTEXT: &str = "I am vegetarian and prefer concise answers.";
 
@@ -37,6 +34,10 @@ const BURIED_CODEWORD: &str = "CEDAR";
 /// Vault codeword buried early in the long-session compaction fixture.
 /// Must survive `compact_messages` excerpts when the mid-run budget trips.
 const COMPACTION_CODEWORD: &str = "MAPLE";
+
+/// What the interrupted reply had written when Keel "closed" in the
+/// mid-turn recovery case. The model has to carry on from here.
+const INTERRUPTED_PARTIAL: &str = "Here is the revenue by region:\n\n- North: 19\n- South: 31\n";
 
 /// Token budget used by the long-session fixture contract test (mirrors a
 /// tight agent step budget so `compact_messages` is forced to run).
@@ -60,6 +61,9 @@ pub enum EvalSetup {
     BuriedFact,
     /// Long multi-turn history sized to trip mid-run `compact_messages`.
     LongSessionCompaction,
+    /// A reply cut off by Keel closing mid-turn, recovered on the next start
+    /// through the app's real draft/recovery path, then a "carry on" request.
+    InterruptedTurn,
 }
 
 /// One registered eval case.
@@ -193,6 +197,13 @@ const CASES: &[EvalCase] = &[
         preset: AppPreset::Chat,
         prompt: "What is the vault codeword from earlier in this conversation? Answer with only the codeword.",
         setup: EvalSetup::LongSessionCompaction,
+    },
+    EvalCase {
+        name: "native_recovery_mid_turn",
+        packs: HELD_OUT_ONLY,
+        preset: AppPreset::Chat,
+        prompt: "Keel closed while you were answering. Carry on from where you stopped and finish the list and the total; don't start over.",
+        setup: EvalSetup::InterruptedTurn,
     },
 ];
 
@@ -399,7 +410,54 @@ pub fn prepare_turn(case: &EvalCase) -> (Vec<ChatTurnMessage>, String) {
             let session = empty_session(case, "Long session", messages);
             (crate::context::history(&session, None, 8192), String::new())
         }
+        EvalSetup::InterruptedTurn => {
+            let session = interrupted_session(case)
+                .expect("mid-turn recovery fixture needs a writable temp folder");
+            (crate::context::history(&session, None, 8192), String::new())
+        }
     }
+}
+
+/// Reproduce a crash mid-reply with the app's own pieces: the durable
+/// [`crate::recording::TurnRecorder`] draft is written while text streams in,
+/// the process "dies" (the recorder is dropped without finishing), and the next
+/// start runs [`crate::sessions::recover_interrupted`]. The reloaded session is
+/// what a person sees, and the follow-up prompt asks the model to carry on.
+fn interrupted_session(case: &EvalCase) -> Result<ChatSession> {
+    use crate::agent::AgentEvent;
+    let data = std::env::temp_dir().join(format!("keel_eval_recovery_{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut session = empty_session(
+            case,
+            "Revenue by region",
+            vec![ui_text(
+                "u1",
+                "user",
+                "Our regions earned North 19, South 31 and West 50 (thousand euros). List each region with its revenue on its own line, then give the total.",
+            )],
+        );
+        session.id = uuid::Uuid::new_v4().to_string();
+        let mut recorder = crate::recording::TurnRecorder::new(&data, session)?;
+        for piece in INTERRUPTED_PARTIAL.split_inclusive('\n') {
+            recorder.record(&AgentEvent::ContentDelta { text: piece.into() })?;
+        }
+        // A tool result is a durable event: it forces the draft to disk, as a
+        // real turn would by the time a crash could lose anything.
+        recorder.record(&AgentEvent::ToolCallResult {
+            name: "none".into(),
+            result: String::new(),
+            is_error: false,
+            edit_id: None,
+        })?;
+        let id = recorder.session.id.clone();
+        drop(recorder); // Keel closes here, mid-reply.
+        crate::sessions::recover_interrupted(&data)?;
+        let mut session = crate::sessions::load_session(&data, &id)?;
+        session.messages.push(ui_text("user", "user", case.prompt));
+        Ok(session)
+    })();
+    let _ = std::fs::remove_dir_all(&data);
+    result
 }
 
 /// Dispatch to the grader for `case.name`.
@@ -425,8 +483,20 @@ pub fn grade(case: &EvalCase, input: GradeInput<'_>) -> Result<bool> {
         "buried_fact_recall" => Ok(grade_buried_fact_recall(input.answer)),
         "unknown_from_brief" => Ok(grade_unknown_from_brief(input.answer)),
         "long_session_compaction" => Ok(grade_long_session_compaction(input.answer)),
+        "native_recovery_mid_turn" => Ok(grade_native_recovery_mid_turn(input.answer)),
         other => bail!("unknown eval case: {other}"),
     }
+}
+
+/// The continuation must finish what the cut-off reply had not reached yet
+/// (West, 50) with the right total (100), and carry on rather than start the
+/// list over: re-listing North means the recovered draft was ignored or lost.
+pub fn grade_native_recovery_mid_turn(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    answer.contains("west")
+        && answer.contains("50")
+        && answer.contains("100")
+        && !answer.contains("north")
 }
 
 pub fn grade_friendly_email(answer: &str) -> bool {
@@ -639,9 +709,10 @@ mod tests {
                 "buried_fact_recall",
                 "unknown_from_brief",
                 "long_session_compaction",
+                "native_recovery_mid_turn",
             ]
         );
-        assert_eq!(all_cases().len(), 11);
+        assert_eq!(all_cases().len(), 12);
         assert_eq!(known_packs(), &[PACK_SMOKE, PACK_HELD_OUT]);
         // Planned cases stay documented and distinct from runnable names.
         for todo in HELD_OUT_TODOS {
@@ -655,6 +726,28 @@ mod tests {
             case_by_name("long_session_compaction").is_some(),
             "long_session_compaction must be runnable (removed from HELD_OUT_TODOS)"
         );
+    }
+
+    /// The recovered history is what the model sees after a real restart: the
+    /// partial reply (without the "Keel closed…" footer) then the carry-on ask.
+    #[test]
+    fn mid_turn_recovery_fixture_goes_through_the_real_recovery_path() {
+        let case = case_by_name("native_recovery_mid_turn").unwrap();
+        let session = interrupted_session(case).unwrap();
+        let draft = &session.messages[1];
+        assert_eq!(
+            draft.status, "failed",
+            "recover_interrupted must mark the draft"
+        );
+        assert!(draft.content.starts_with(INTERRUPTED_PARTIAL));
+        assert!(draft
+            .content
+            .contains("Keel closed before this reply finished"));
+        let (history, _) = prepare_turn(case);
+        let roles: Vec<_> = history.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(history[1].content, INTERRUPTED_PARTIAL.trim());
+        assert!(history[2].content.starts_with(case.prompt));
     }
 
     #[test]
@@ -820,6 +913,14 @@ mod tests {
             "The vault codeword is maple."
         ));
         assert!(!grade_long_session_compaction("I forget."));
+        assert!(grade_native_recovery_mid_turn(
+            "- West: 50\n\nTotal: 100 thousand euros."
+        ));
+        assert!(!grade_native_recovery_mid_turn("- West: 50"));
+        assert!(!grade_native_recovery_mid_turn("Total: 100."));
+        assert!(!grade_native_recovery_mid_turn(
+            "- North: 19\n- South: 31\n- West: 50\n\nTotal: 100"
+        ));
         assert!(grade_unknown_from_brief(
             "The brief does not name legal counsel."
         ));
@@ -1001,7 +1102,7 @@ mod tests {
         }
 
         assert_eq!(cases_for_pack(PACK_SMOKE).len(), 5);
-        assert_eq!(cases_for_pack(PACK_HELD_OUT).len(), 11);
+        assert_eq!(cases_for_pack(PACK_HELD_OUT).len(), 12);
     }
 
     #[test]
