@@ -24,7 +24,7 @@ The target is an assistant a person can use for recurring writing, document, dat
 - Linux CI also starts a real Tauri window under Xvfb with `--ui-smoke-test`, using a temporary app data directory. The actual frontend must bootstrap through native IPC, create its initial Chat session, and render its composer. This complements the fixture-based flow checks; it does not operate native file dialogs.
 - `python scripts/ui-smoke.py`: real frontend with a test-only Tauri IPC fixture. Exercises guided setup, attachments/source preview, preferences, projects, thread rename/pin/search, Chat/Work/Code, file review, Library, Images, and sandboxed asset previews. Native pickers and GPU inference are not simulated as real interactions by this test.
 - `KEEL_EVAL_MODEL_PATH=/path/model.gguf cargo run -p keel-core --example check_managed_setup`: an opt-in real download/start/stop check. It downloads and verifies the pinned runner, loads a supplied GGUF, checks its model alias, and stops it. Passed locally on Linux with Bonsai 4B and runner b12428.
-- `KEEL_EVAL_URL=http://127.0.0.1:19181/v1 KEEL_EVAL_MODEL=model-name cargo run -p keel-core --example evaluate_local`: opt-in task checks using the actual agent engine and a running model. Case definitions and graders live in `keel_core::eval_cases`. Packs: `smoke` (five everyday cases) and `held_out` (smoke plus preference-conflict, CSV filter, multi-file code, buried-fact recall, unknown-from-brief, and long-session compaction; native mid-turn recovery remains a TODO in the registry). `KEEL_EVAL_CASE` restricts a run to one case; `KEEL_EVAL_PACK` selects a pack (default `smoke`); `KEEL_EVAL_RUNS` repeats each case and reports success rate plus p50 latency (default `1`). It creates disposable CSV/code fixtures; code checks apply staged edits in that fixture and check results with Python. Review answers as well as heuristic pass flags.
+- `KEEL_EVAL_URL=http://127.0.0.1:19181/v1 KEEL_EVAL_MODEL=model-name cargo run -p keel-core --example evaluate_local`: opt-in task checks using the actual agent engine and a running model. Case definitions and graders live in `keel_core::eval_cases`. Packs: `smoke` (five everyday cases) and `held_out` (smoke plus preference-conflict, CSV filter, multi-file code, buried-fact recall, unknown-from-brief, long-session compaction, and native mid-turn recovery). `KEEL_EVAL_CASE` restricts a run to one case; `KEEL_EVAL_PACK` selects a pack (default `smoke`); `KEEL_EVAL_RUNS` repeats each case and reports success rate plus p50 latency (default `1`). It creates disposable CSV/code fixtures; code checks apply staged edits in that fixture and check results with Python. `native_recovery_mid_turn` goes through the app's real recovery path: a reply streams into the durable draft, Keel "closes" mid-reply, the next start runs the same recovery as a real launch, and the model is asked to carry on; it passes only if it finishes the list and the total without starting over. Review answers as well as heuristic pass flags.
 
 ## Published targets
 
@@ -37,7 +37,7 @@ Formal targets for recommended model × hardware combinations. Fill a cell only 
 | Success rate | Pack-level fraction of passed case samples (`pack_success_rate`) |
 | Peak RSS | Peak resident set size of the model server (pass `KEEL_EVAL_PEAK_RSS_MB` when known; else measure with OS tools) |
 
-Measured rows below come from 5-run `held_out` evaluations on Linux x86_64 CPU and Vulkan integrated GPU (`docs/eval-results/2026-11-24-*.json`, applied via `scripts/publish_eval_targets.py`). Unmeasured rows (`Bonsai 2.5 · 27B`) stay `TBD`. **Apple Metal is unmeasured** — do not infer Metal numbers from Linux runs.
+Measured rows below come from 5-run `held_out` evaluations of the 11-case pack, before `native_recovery_mid_turn` was added (2026-12-06), on Linux x86_64 CPU and Vulkan integrated GPU (`docs/eval-results/2026-11-24-*.json`, applied via `scripts/publish_eval_targets.py`). Unmeasured rows (`Bonsai 2.5 · 27B`) stay `TBD`. **Apple Metal is unmeasured** — do not infer Metal numbers from Linux runs.
 
 | Model | Hardware | TTFT | p50 latency | Success rate | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,7 @@ These are separate from the Published targets table above. Single CPU runs durin
 | Read Python source, stage an addition fix, apply and test | Passed | 113 seconds; no tool errors in the corrected run |
 | Respect a saved vegetarian preference | Failed on the tested 4B prompt variants | 13–15 seconds |
 | Same saved-preference check, Bonsai 9B Q2_0 | Passed | 39 seconds |
+| Carry on after Keel closed mid-reply (`native_recovery_mid_turn`), Bonsai 2 9B Q2_0, Vulkan iGPU, 2026-12-06 | 5/5 passed (continued with West and the total); with the recovered draft removed as a control, 0/3 (restarted the list) | about 1 second each |
 
 The saved-preference failure is material: persisting and supplying memory correctly does not make a small model follow it reliably. The larger recommendation passed this sample; it has not been proven reliable across a broad memory suite. CPU latency is also a limitation. GPU/Metal performance has not been measured here.
 
@@ -188,7 +189,7 @@ One additional email experiment showed why the reasoning switch needed a backend
 
 ## Remaining bar for recommending a switch
 
-1. Measure the held-out pack on intended user hardware with the CPU and GPU/Metal command blocks under Continuous evidence (TTFT is recorded automatically), then expand remaining TODOs (native mid-turn recovery) and stronger project-document / multi-file coverage.
+1. Measure the held-out pack on intended user hardware with the CPU and GPU/Metal command blocks under Continuous evidence (TTFT is recorded automatically), then add stronger project-document / multi-file coverage.
 2. Fill Published targets (TTFT, p50 latency, success rate, peak RSS) only via `scripts/publish_eval_targets.py --report …` after `--scaffold` / `--dry-run` review. Do not invent cells; do not infer GPU/Metal from CPU.
 3. Test with people doing the recurring tasks they currently use Claude for, and compare completed work, correction effort, and time—not just UI appearance or a few successful prompts.
 4. Address the failures those evaluations find. Explicit remote providers (confirm non-loopback, secure API key, location/cost labels) and local STT/TTS audio packs ship in 0.6.0; video packs and Diff/`--shadow` parity remain open.
