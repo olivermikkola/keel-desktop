@@ -184,6 +184,15 @@ export function modelToWake(bootstrap) {
 }
 
 /** First-run means: no flag, nothing installed, nothing connected. */
+// A setup request from outside the app (KeelOS Welcome) names the model the
+// person agreed to download. Only the two models guided setup offers qualify.
+export function setupChoiceFor(plan, requestedId) {
+  if (!plan?.recommended_model) return null;
+  if (!requestedId || requestedId === plan.recommended_model.id) return "recommended";
+  if (plan.fast_model && requestedId === plan.fast_model.id) return "fast";
+  return null;
+}
+
 export function isFirstRun(storageValue, bootstrap) {
   if (storageValue === "1") return false;
   if (!bootstrap) return true;

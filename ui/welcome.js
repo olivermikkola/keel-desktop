@@ -2,7 +2,7 @@
 // progress view while the assistant downloads, and never blocks the rest of the app.
 import { escapeHtml } from "./markdown.js";
 import { formatBytes } from "./state.js";
-import { createProgressTracker, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isRemoteModelServer, serverDataNotice, stepStates } from "./onboarding.js";
+import { createProgressTracker, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isRemoteModelServer, serverDataNotice, setupChoiceFor, stepStates } from "./onboarding.js";
 
 export function createWelcome(api) {
   const { invoke, root, toast } = api;
@@ -255,8 +255,20 @@ export function createWelcome(api) {
     open();
   }
 
+  // The person already chose Install in the screen that launched Keel, so start
+  // the download right away. An unknown model leaves the usual choice open.
+  async function begin(requestedId) {
+    await show();
+    if (busy || view === "paused") return;
+    const next = setupChoiceFor(plan, requestedId);
+    if (!next) return;
+    choice = next;
+    await start();
+  }
+
   return {
     show,
+    begin,
     hide,
     isOpen: () => !root.classList.contains("hidden"),
     status: () => ({ busy, paused: view === "paused", fraction: stage === "start" ? 1 : snapshot().fraction, stage, expectedBytes: totalBytes() }),
