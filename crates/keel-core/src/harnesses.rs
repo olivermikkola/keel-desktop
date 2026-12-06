@@ -389,6 +389,14 @@ pub fn safe_journal_export_name(session_id: &str, title: &str) -> String {
 pub fn export_keel_session_log(source: &Path, session_id: &str, title: &str) -> Result<PathBuf> {
     let source = validate_keel_session_log(source)?;
     let dest_dir = ensure_keel_sessions_dir()?;
+    if dest_dir
+        .canonicalize()
+        .is_ok_and(|dir| source.parent() == Some(dir.as_path()))
+    {
+        // Already where the terminal looks: hand out the live file, not a copy
+        // that would drift from this thread.
+        return Ok(source);
+    }
     let dest = dest_dir.join(safe_journal_export_name(session_id, title));
     if source == dest {
         return Ok(dest);
@@ -513,8 +521,10 @@ pub fn require_code_session_journal(session: &crate::sessions::ChatSession) -> R
     validate_keel_session_log(log)
 }
 
-/// Project completed text messages from a user-selected Keel journal for display.
-/// The CLI continues the original journal, including tool observations.
+/// Project a Keel journal for display: one user bubble per prompt and one
+/// assistant bubble per turn, with each tool call and its result attached.
+/// Reads both the current CLI shape (tool calls on the assistant entry, results
+/// as `{id, content}`) and older journals that put the name on the tool entry.
 pub fn read_keel_session(path: &Path) -> Result<Vec<UiMessage>> {
     use std::io::{BufRead, Read};
 
@@ -523,7 +533,7 @@ pub fn read_keel_session(path: &Path) -> Result<Vec<UiMessage>> {
         bail!("Select a regular Keel JSONL file smaller than 64 MB");
     }
     let mut reader = std::io::BufReader::new(file.take(MAX_JOURNAL_BYTES + 1));
-    let mut messages = Vec::new();
+    let mut entries = Vec::new();
     let mut line = Vec::new();
     let mut read = 0u64;
     loop {
@@ -538,54 +548,188 @@ pub fn read_keel_session(path: &Path) -> Result<Vec<UiMessage>> {
         if n as u64 > MAX_EVENT_BYTES || read > MAX_JOURNAL_BYTES {
             bail!("Keel session log exceeded the read limit");
         }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let entry: Value =
             serde_json::from_slice(&line).context("Invalid entry in Keel session log")?;
+        entries.push(entry);
+    }
+    let messages = project_keel_journal(&entries)?;
+    if !messages.iter().any(|message| message.role == "user") {
+        bail!("Keel session log has no conversation to open");
+    }
+    Ok(messages)
+}
+
+fn journal_message(role: &str) -> UiMessage {
+    UiMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: role.into(),
+        content: String::new(),
+        thinking: None,
+        tool_calls: vec![],
+        attachments: vec![],
+        status: "complete".into(),
+    }
+}
+
+fn project_keel_journal(entries: &[Value]) -> Result<Vec<UiMessage>> {
+    let mut messages: Vec<UiMessage> = Vec::new();
+    // Tool call id → (message index, tool index) for results that arrive later.
+    let mut open_calls = HashMap::<String, (usize, usize)>::new();
+    fn current_assistant(messages: &mut Vec<UiMessage>) -> usize {
+        if messages.last().map(|m| m.role.as_str()) != Some("assistant") {
+            messages.push(journal_message("assistant"));
+        }
+        messages.len() - 1
+    }
+    for entry in entries {
         let kind = entry["kind"]
             .as_str()
             .context("File is not a Keel session log")?;
+        let data = &entry["data"];
         match kind {
-            "user" | "assistant" => {
-                let text = entry["data"]["text"]
+            "user" => {
+                let text = data["text"]
                     .as_str()
                     .context("Invalid conversation message in Keel session log")?;
                 if text.trim().is_empty() {
                     continue;
                 }
-                messages.push(UiMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: kind.into(),
-                    content: text.into(),
-                    thinking: None,
-                    tool_calls: vec![],
-                    attachments: vec![],
-                    status: "complete".into(),
-                });
+                let mut message = journal_message("user");
+                message.content = text.into();
+                messages.push(message);
+                open_calls.clear();
+            }
+            "assistant" => {
+                let text = data["text"]
+                    .as_str()
+                    .context("Invalid conversation message in Keel session log")?;
+                let calls = data["tool_calls"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if text.trim().is_empty() && calls.is_empty() {
+                    continue;
+                }
+                let index = current_assistant(&mut messages);
+                let message = &mut messages[index];
+                if !text.trim().is_empty() {
+                    if !message.content.is_empty() {
+                        message.content.push_str("\n\n");
+                    }
+                    message.content.push_str(text.trim());
+                }
+                for call in calls {
+                    let Some(name) = call["name"].as_str().filter(|n| !n.trim().is_empty()) else {
+                        continue;
+                    };
+                    message.tool_calls.push(crate::sessions::UiToolLog {
+                        name: name.into(),
+                        arguments: call
+                            .get("args")
+                            .or_else(|| call.get("arguments"))
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(Default::default())),
+                        result: None,
+                        is_error: false,
+                        edit_id: None,
+                    });
+                    if let Some(id) = call["id"].as_str() {
+                        open_calls.insert(id.into(), (index, message.tool_calls.len() - 1));
+                    }
+                }
             }
             "tool" => {
-                let Some(log) = tool_log_from_journal_data(&entry["data"]) else {
-                    continue;
-                };
-                if let Some(message) = messages.iter_mut().rev().find(|m| m.role == "assistant") {
-                    message.tool_calls.push(log);
-                } else {
-                    messages.push(UiMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: "assistant".into(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls: vec![log],
-                        attachments: vec![],
-                        status: "complete".into(),
-                    });
+                if let Some((message, tool)) =
+                    data["id"].as_str().and_then(|id| open_calls.remove(id))
+                {
+                    let result = journal_tool_result(data);
+                    let log = &mut messages[message].tool_calls[tool];
+                    log.is_error = result.as_deref().is_some_and(is_error_output);
+                    log.result = result;
+                } else if let Some(log) = tool_log_from_journal_data(data) {
+                    let index = current_assistant(&mut messages);
+                    messages[index].tool_calls.push(log);
                 }
             }
             _ => continue,
         }
     }
-    if !messages.iter().any(|message| message.role == "user") {
-        bail!("Keel session log has no conversation to open");
-    }
     Ok(messages)
+}
+
+fn journal_tool_result(data: &Value) -> Option<String> {
+    data.get("content")
+        .or_else(|| data.get("output"))
+        .or_else(|| data.get("result"))
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string())
+        })
+}
+
+fn is_error_output(result: &str) -> bool {
+    result.starts_with("error:") || result.starts_with("[Denied")
+}
+
+/// Pull in turns another program (normally `keel` in a terminal) added to this
+/// thread's journal since Desktop last ran it. Desktop's own last prompt is the
+/// anchor: everything from the next prompt after it in the journal is new.
+/// Returns how many messages were added. Never rewrites existing messages.
+pub fn sync_keel_journal(session: &mut crate::sessions::ChatSession) -> Result<usize> {
+    let Some(log) = session.keel_session_log.clone() else {
+        return Ok(0);
+    };
+    if !log.is_file() {
+        return Ok(0);
+    }
+    let journal = read_keel_session(&log)?;
+    let Some(anchor) = session.messages.iter().rev().find(|m| m.role == "user") else {
+        return Ok(0);
+    };
+    // The same prompt can repeat ("continue"), so match by occurrence count.
+    let occurrence = session
+        .messages
+        .iter()
+        .filter(|m| m.role == "user" && m.content == anchor.content)
+        .count();
+    let Some(anchor_index) = journal
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user" && m.content == anchor.content)
+        .nth(occurrence - 1)
+        .map(|(index, _)| index)
+    else {
+        return Ok(0);
+    };
+    let Some(next_prompt) = journal[anchor_index + 1..]
+        .iter()
+        .position(|m| m.role == "user")
+        .map(|offset| anchor_index + 1 + offset)
+    else {
+        return Ok(0);
+    };
+    let added = journal.len() - next_prompt;
+    session
+        .messages
+        .extend(journal.into_iter().skip(next_prompt));
+    Ok(added)
+}
+
+/// Where a new Desktop Code thread keeps its Keel journal: in the CLI's own
+/// session folder, so `keel tui` lists it and `keel run --resume` continues it.
+/// The `keel-desktop-` prefix tells the CLI not to prune it with its own runs.
+pub fn desktop_thread_journal(session_id: &str) -> Option<PathBuf> {
+    let dir = ensure_keel_sessions_dir().ok()?;
+    let id: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(36)
+        .collect();
+    (!id.is_empty()).then(|| dir.join(format!("keel-desktop-{id}.jsonl")))
 }
 
 fn tool_log_from_journal_data(data: &Value) -> Option<crate::sessions::UiToolLog> {
@@ -602,17 +746,8 @@ fn tool_log_from_journal_data(data: &Value) -> Option<crate::sessions::UiToolLog
         .or_else(|| data.get("args"))
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
-    let result = data
-        .get("output")
-        .or_else(|| data.get("result"))
-        .and_then(|v| {
-            v.as_str()
-                .map(|s| s.to_string())
-                .or_else(|| Some(v.to_string()))
-        });
-    let is_error = result
-        .as_deref()
-        .is_some_and(|r| r.starts_with("error:") || r.starts_with("[Denied"));
+    let result = journal_tool_result(data);
+    let is_error = result.as_deref().is_some_and(is_error_output);
     Some(crate::sessions::UiToolLog {
         name,
         arguments,
@@ -1485,13 +1620,157 @@ mod tests {
         )
         .unwrap();
         let messages = read_keel_session(&path).unwrap();
-        assert_eq!(messages.len(), 3);
+        // One turn, one assistant bubble (matches how Desktop records live turns).
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, "user");
         assert_eq!(messages[1].tool_calls.len(), 1);
         assert_eq!(messages[1].tool_calls[0].name, "list_files");
         assert_eq!(messages[1].tool_calls[0].result.as_deref(), Some("src\n"));
-        assert_eq!(messages[2].content, "There is a src folder.");
+        assert_eq!(
+            messages[1].content,
+            "Looking around.\n\nThere is a src folder."
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lines copied from a real `keel run` journal (keel 0.0.1, Bonsai 9B).
+    const REAL_JOURNAL_TURN: &str = r#"{"data":{"text":"Fix add() in calc.py so it adds."},"kind":"user","ts":1}
+{"data":{"role":"assistant","text":"","tool_calls":[{"args":{"path":"calc.py"},"id":"r1","name":"read_file"}]},"kind":"assistant","ts":2}
+{"data":{"content":"def add(a, b):\n    return a - b\n","id":"r1"},"kind":"tool","ts":3}
+{"data":{"role":"assistant","text":"","tool_calls":[{"args":{"new":"return a + b","old":"return a - b","path":"calc.py"},"id":"e1","name":"edit_file"}]},"kind":"assistant","ts":4}
+{"data":{"content":"edited calc.py","id":"e1"},"kind":"tool","ts":5}
+{"data":{"role":"assistant","text":"Fixed: add() now returns a + b.","tool_calls":[]},"kind":"assistant","ts":6}
+"#;
+
+    fn journal_file(contents: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("keel_sync_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn real_cli_journal_keeps_every_tool_step_in_one_reply() {
+        let (dir, path) = journal_file(REAL_JOURNAL_TURN);
+        let messages = read_keel_session(&path).unwrap();
+        assert_eq!(messages.len(), 2, "{messages:#?}");
+        let reply = &messages[1];
+        assert_eq!(reply.content, "Fixed: add() now returns a + b.");
+        let steps: Vec<_> = reply
+            .tool_calls
+            .iter()
+            .map(|t| (t.name.as_str(), t.result.as_deref()))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("read_file", Some("def add(a, b):\n    return a - b\n")),
+                ("edit_file", Some("edited calc.py")),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn code_session_for(path: &Path) -> crate::sessions::ChatSession {
+        crate::sessions::ChatSession {
+            id: "t".into(),
+            title: "t".into(),
+            project_id: None,
+            pinned: false,
+            app_preset: crate::apps::AppPreset::Code,
+            workspace_path: None,
+            keel_session_log: Some(path.to_path_buf()),
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            messages: read_keel_session(path).unwrap(),
+            staged_edits: vec![],
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn sync_adds_turns_the_terminal_appended_and_nothing_else() {
+        let (dir, path) = journal_file(REAL_JOURNAL_TURN);
+        let mut session = code_session_for(&path);
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 0);
+        // `keel run --resume` in a terminal appends a second turn.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            file,
+            r#"{{"data":{{"text":"Now add a docstring."}},"kind":"user","ts":7}}"#
+        )
+        .unwrap();
+        writeln!(file, r#"{{"data":{{"role":"assistant","text":"Added one.","tool_calls":[]}},"kind":"assistant","ts":8}}"#).unwrap();
+        drop(file);
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 2);
+        let tail: Vec<_> = session.messages[2..]
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                ("user", "Now add a docstring."),
+                ("assistant", "Added one.")
+            ]
+        );
+        // Syncing again finds nothing new.
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_uses_the_right_occurrence_of_a_repeated_prompt() {
+        let turn = |prompt: &str, answer: &str| {
+            format!(
+                "{{\"data\":{{\"text\":\"{prompt}\"}},\"kind\":\"user\"}}\n{{\"data\":{{\"text\":\"{answer}\"}},\"kind\":\"assistant\"}}\n"
+            )
+        };
+        let (dir, path) = journal_file(&(turn("continue", "one") + &turn("continue", "two")));
+        let mut session = code_session_for(&path);
+        session.messages.truncate(2); // Desktop has seen only the first "continue".
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 2);
+        assert_eq!(session.messages.last().unwrap().content, "two");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_adds_nothing_when_desktops_last_prompt_never_reached_the_journal() {
+        let (dir, path) = journal_file(REAL_JOURNAL_TURN);
+        let mut session = code_session_for(&path);
+        // A Desktop turn that failed before the CLI started.
+        let mut failed = journal_message("user");
+        failed.content = "never sent".into();
+        session.messages.push(failed);
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 0);
+        assert_eq!(session.messages.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn desktop_threads_journal_into_the_cli_session_folder() {
+        let _guard = env_lock();
+        let home = std::env::temp_dir().join(format!("keel_home_{}", uuid::Uuid::new_v4()));
+        std::env::set_var("KEEL_HOME", &home);
+        let path = desktop_thread_journal("9f1c-ab/../x").unwrap();
+        std::env::remove_var("KEEL_HOME");
+        assert_eq!(
+            path,
+            home.join(".keel/sessions/keel-desktop-9f1c-abx.jsonl")
+        );
+        // Export of a journal that already lives there returns it, not a copy.
+        std::fs::write(&path, "{\"kind\":\"user\",\"data\":{\"text\":\"hi\"}}\n").unwrap();
+        std::env::set_var("KEEL_HOME", &home);
+        let exported = export_keel_session_log(&path, "9f1c", "Title");
+        std::env::remove_var("KEEL_HOME");
+        assert_eq!(exported.unwrap(), path.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

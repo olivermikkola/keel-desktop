@@ -372,6 +372,25 @@ pub async fn import_keel_session(
         return Ok(None);
     };
     let path = file.into_path().map_err(|error| error.to_string())?;
+    // Opening a journal that already has a thread continues that thread.
+    if let Ok(canonical) = path.canonicalize() {
+        for summary in keel_core::sessions::list_sessions(&state.data_dir) {
+            let Ok(mut existing) = load_session(&state.data_dir, &summary.id) else {
+                continue;
+            };
+            let same = existing
+                .keel_session_log
+                .as_ref()
+                .and_then(|log| log.canonicalize().ok())
+                .is_some_and(|log| log == canonical);
+            if same {
+                if keel_core::harnesses::sync_keel_journal(&mut existing).unwrap_or(0) > 0 {
+                    save_session(&state.data_dir, &existing).map_err(|e| e.to_string())?;
+                }
+                return Ok(Some(existing));
+            }
+        }
+    }
     let session = keel_core::harnesses::chat_session_from_keel_journal(&path, &root)
         .map_err(|error| error.to_string())?;
     save_session(&state.data_dir, &session).map_err(|error| error.to_string())?;
@@ -419,7 +438,15 @@ pub async fn load_session_cmd(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ChatSession, String> {
-    load_session(&state.data_dir, &id).map_err(|e| e.to_string())
+    let mut session = load_session(&state.data_dir, &id).map_err(|e| e.to_string())?;
+    // Show turns a terminal added to this thread's Keel journal. Skip while a
+    // reply is running so the live draft is never overwritten.
+    if let Ok(_guard) = state.turn_lock.try_lock() {
+        if keel_core::harnesses::sync_keel_journal(&mut session).unwrap_or(0) > 0 {
+            save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(session)
 }
 
 #[tauri::command]
@@ -1560,11 +1587,29 @@ pub async fn send_message(
         if !session.messages.is_empty() && session.keel_session_log.is_none() {
             return Err("Start a new Code thread to use Keel Code (CLI). This thread belongs to the previous engine.".into());
         }
+        if let Some(log) = &session.keel_session_log {
+            let answered = session
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.status == "complete");
+            if answered && !log.is_file() {
+                return Err(format!(
+                    "This thread's Keel journal is gone ({}), so Keel Code can't remember it. Start a new Code thread.",
+                    log.display()
+                ));
+            }
+        }
+        // Turns typed in a terminal (`keel run --resume …`) since Desktop last ran.
+        if keel_core::harnesses::sync_keel_journal(&mut session).unwrap_or(0) > 0 {
+            save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
+        }
         let log = session.keel_session_log.get_or_insert_with(|| {
-            state
-                .data_dir
-                .join("cli-sessions")
-                .join(format!("{}.jsonl", session.id))
+            keel_core::harnesses::desktop_thread_journal(&session.id).unwrap_or_else(|| {
+                state
+                    .data_dir
+                    .join("cli-sessions")
+                    .join(format!("{}.jsonl", session.id))
+            })
         });
         Some(log.clone())
     } else {

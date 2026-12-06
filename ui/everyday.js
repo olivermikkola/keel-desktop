@@ -139,7 +139,7 @@ export function createEveryday(api) {
           exportJournal.onclick = async () => {
             try {
               const path = await invoke("export_keel_session_log", { sessionId: thread.id });
-              toast(`Exported journal to ${path}`);
+              toast(`The terminal can continue this thread: keel tui, or keel run --resume ${path}`);
             } catch (error) {
               body.querySelector("#thread-error").textContent = String(error);
             }
@@ -148,7 +148,7 @@ export function createEveryday(api) {
         } else {
           const hint = document.createElement("p");
           hint.className = "muted";
-          hint.textContent = "Code + Keel Code (CLI) creates a JSONL journal you can show or export here.";
+          hint.textContent = "Code threads keep a Keel journal in ~/.keel/sessions, so keel tui in a terminal can continue them.";
           actions.after(hint);
         }
       }
