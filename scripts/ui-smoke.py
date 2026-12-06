@@ -23,7 +23,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  window.__test.calls.push({cmd,args});
  let result;
  switch(cmd) {
- case 'get_bootstrap_state': result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'}].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:false}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
+ case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'}].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
  case 'refresh_mcp_servers': result=[];break;
  case 'toggle_mcp_server': result=[];break;
  case 'set_workspace_mcp_trust': result=[];break;
@@ -181,6 +181,18 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
    emit('keel://agent-event',{type:'approval_required',id:'review-current-run',summary:'Check the weather',tool:'web_search',arguments:{query:'weather forecast'}});
   });
  }
+ if (window.__test.acpCli && s.app_preset==='code') {
+  // Same AgentEvent sequence Desktop emits while driving `keel --acp`:
+  // session/update thought -> tool_call -> session/request_permission ->
+  // diff + tool result -> message chunks, then Stop -> session/cancel.
+  s.title=args.input.prompt;
+  return new Promise(resolve=>{
+   window.__test.acp={resolve,session:s};
+   emit('keel://agent-event',{type:'thinking_delta',text:'Read calc.py before editing.'});
+   emit('keel://agent-event',{type:'tool_call_start',name:'edit_file',arguments:{path:'calc.py',old:'return a - b',new:'return a + b'}});
+   emit('keel://agent-event',{type:'approval_required',id:'perm-1',tool:'edit_file',summary:'edit_file calc.py',arguments:{path:'calc.py'}});
+  });
+ }
  let tool_calls=[];
  if(s.app_preset!=='chat') {
  const edit={id:crypto.randomUUID(),path:'brief.md',summary:'Create brief.md',diff:'--- brief.md\n+++ brief.md\n+# Brief',new_content:'# Brief',added_lines:1,removed_lines:0,status:'pending'};
@@ -195,7 +207,25 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  }
  s.messages.push({id:'a'+Date.now(),role:'assistant',content:'Ready to help.',tool_calls});s.title=args.input.prompt;
  result=s;break;}
- case 'stop_generation':window.__test.finishDesktopTurn?.();result=null;break;
+ case 'stop_generation':
+  window.__test.finishDesktopTurn?.();
+  if (window.__test.acp) { // Desktop sends session/cancel; the CLI answers stopReason "cancelled".
+   const {resolve,session}=window.__test.acp; window.__test.acp=null; window.__test.acpCancelled=true;
+   session.messages.push({id:'acp-stopped',role:'assistant',content:'Fixed add(). Now running',tool_calls:[],status:'failed'});
+   resolve(session);
+  }
+  result=null;break;
+ case 'save_customize_settings': cfg={...cfg,...args.update}; result=cfg; break;
+ case 'respond_approval':
+  if (window.__test.acp && args.id==='perm-1') {
+   window.__test.acpDecision=args.decision;
+   const edit={id:'acp-edit-1',kind:'edit',path:'calc.py',summary:'Keel CLI edit · calc.py',diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n',added_lines:1,removed_lines:1,status:'pending'};
+   window.__test.acp.session.staged_edits.push(edit);
+   emit('keel://agent-event',{type:'staged_edit_added',edit});
+   emit('keel://agent-event',{type:'tool_call_result',name:'edit_file',result:'edited calc.py',is_error:false,edit_id:null});
+   emit('keel://agent-event',{type:'content_delta',text:'Fixed add(). Now running'});
+  }
+  result=null;break;
  case 'apply_staged_edit_cmd': {const s=sessions.find(s=>s.id===args.sessionId);const edit=s.staged_edits.find(e=>e.id===args.editId);edit.status='applied';files.push(edit.path);fileContent[edit.path]=edit.new_content;result=s;break;}
  case 'create_code_worktree': {const s=sessions.find(s=>s.id===args.sessionId);s.code_checkout={original:s.workspace_path,isolated:'/test/worktrees/'+s.id,base:'deadbeef12345678'};s.applied_code_patch=null;s.last_code_test=null;result=s;break;}
  case 'review_code_worktree': {result={paths:['calc.py','test_calc.py'],diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-return a - b\n+return a + b\n'};break;}
@@ -456,6 +486,63 @@ async def home_activity(browser, port):
     assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='stop_generation').length===1")
     await page.get_by_role('button', name='Open to retry', exact=True).click()
     await page.get_by_text('Part of your answer.', exact=True).wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
+async def acp_code_mode(browser, port):
+    """Code mode on Keel Code (CLI) over ACP: Code settings from the engine
+    pill (tool set), then a live turn with a thought, a tool call, a GUI
+    approval card for session/request_permission, the resulting diff, and Stop
+    (session/cancel) keeping the partial answer."""
+    page = await browser.new_page(viewport={'width':1440,'height':1000})
+    page.errors = []
+    page.on('pageerror', lambda e: page.errors.append(str(e)))
+    await page.add_init_script(mock_for())
+    await page.add_init_script("if (window.__test) window.__test.acpCli = true;")
+    page.set_default_timeout(10000)
+    await page.goto(f'http://127.0.0.1:{port}')
+    await page.locator('[data-view=code]').click()
+    await page.locator('#harness-pill-label').get_by_text('Engine: Keel Code (CLI)', exact=True).wait_for()
+    # The engine pill opens Code settings with the tool set in view.
+    await page.locator('#harness-pill-btn').click()
+    profile = page.locator('#cust-profile')
+    await profile.wait_for()
+    box, modal = await profile.bounding_box(), await page.locator('#modal-body').bounding_box()
+    assert box and modal['y'] <= box['y'] and box['y'] + box['height'] <= modal['y'] + modal['height'], \
+        ('Code tools must be on screen when opened from the engine pill', box, modal)
+    assert await profile.evaluate('el => el === document.activeElement')
+    assert await profile.input_value() == 'full'
+    options = await profile.locator('option').evaluate_all('els => els.map(e => e.value)')
+    assert options == ['minimal', 'standard', 'full'], options
+    await profile.select_option('minimal')
+    await page.screenshot(path=str(OUTPUT / 'code-settings-profile.png'))
+    await page.locator('#cust-save').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_customize_settings' && c.args.update.code_profile==='minimal' && c.args.update.harness_mode==='keel-cli')")
+    await page.locator('#modal-backdrop').wait_for(state='hidden')
+    await page.locator('#harness-pill-btn').click()
+    assert await page.locator('#cust-profile').input_value() == 'minimal', 'saved tool set is shown next time'
+    await page.locator('#modal-close-btn').click()
+
+    await page.locator('#prompt-input').fill('Fix add() in calc.py')
+    await page.locator('#send-btn').click()
+    card = page.locator('.approval-card')
+    await card.get_by_text('edit_file calc.py', exact=False).wait_for()
+    await page.get_by_text('Read calc.py before editing.', exact=False).wait_for(state='attached')
+    await page.screenshot(path=str(OUTPUT / 'code-acp-approval.png'))
+    await page.locator('#appr-once').click()
+    await page.wait_for_function("window.__test.acpDecision === 'allow_once'")
+    await page.locator('.approval-card').wait_for(state='detached')
+    assert await page.locator('#telemetry-left').inner_text() != 'Waiting for approval'
+    await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
+    await page.locator('[data-viewer-tab=diff]').wait_for()
+    await page.get_by_text('return a + b', exact=False).first.wait_for(state='attached')
+    await page.screenshot(path=str(OUTPUT / 'code-acp-streaming.png'))
+    # Stop is a real session/cancel: the turn ends and the partial answer stays.
+    await page.locator('#stop-btn').click()
+    await page.wait_for_function("window.__test.acpCancelled === true")
+    assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='stop_generation').length===1")
+    await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
+    await page.locator('#send-btn').wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -834,6 +921,7 @@ async def main(port):
         await first_run(browser, port)
         await second_launch(browser, port)
         await home_activity(browser, port)
+        await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)
         sample = await new_page(browser, port)
         await sample.locator('[data-view=work]').click()

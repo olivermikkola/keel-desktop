@@ -4,8 +4,9 @@ use keel_core::agent::{
 use keel_core::apps::{AppPreset, AppPresetInfo};
 use keel_core::audio::{self, AudioArtifact, AudioPackManifest};
 use keel_core::harnesses::{
-    code_execution_boundary, detect_harnesses, run_external_harness, run_keel_cli_turn,
-    CodeExecutionBoundary, HarnessOption, KeelCliTurn,
+    code_execution_boundary, detect_harnesses, run_external_harness, run_keel_acp_turn,
+    run_keel_cli_turn, CodeExecutionBoundary, HarnessOption, KeelAcpTurn, KeelAcpUnsupported,
+    KeelCliTurn,
 };
 use keel_core::lan_host::{generate_pairing_pin, LanHostManager, LanHostStatus};
 use keel_core::mcp::{
@@ -1638,7 +1639,17 @@ pub async fn send_message(
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
 
     if let Some(log) = cli_log {
-        return stream_keel_cli(&app, &state, session, &input.prompt, &log, &rt_status).await;
+        let profile = cfg.code_profile.clone();
+        return stream_keel_cli(
+            &app,
+            &state,
+            session,
+            &input.prompt,
+            &log,
+            &rt_status,
+            &profile,
+        )
+        .await;
     }
 
     // External harnesses are explicitly a Code capability; Chat never runs them.
@@ -1962,6 +1973,7 @@ async fn stream_keel_cli(
     prompt: &str,
     log: &Path,
     runtime: &RuntimeStatus,
+    profile: &str,
 ) -> Result<ChatSession, String> {
     let root = session
         .active_workspace()
@@ -1984,60 +1996,87 @@ async fn stream_keel_cli(
     let always_allowed = Arc::clone(&state.always_allowed);
     let approvals = Arc::clone(&state.approvals);
     let app_for_approval = app.clone();
-    let result = run_keel_cli_turn(
-        KeelCliTurn {
+    let mut emit = |event: AgentEvent| {
+        if let Err(error) = recorder.record(&event) {
+            recording_error = Some(error);
+        }
+        let _ = app.emit("keel://agent-event", event);
+    };
+    let mut approve = |id: String, tool: String, summary: String, arguments: serde_json::Value| {
+        let always_allowed = Arc::clone(&always_allowed);
+        let approvals = Arc::clone(&approvals);
+        let app_for_approval = app_for_approval.clone();
+        let allowance_key = allowance_key.clone();
+        async move {
+            if always_allowed
+                .lock()
+                .await
+                .get(&allowance_key)
+                .is_some_and(|allowed| allowed.contains(&tool))
+            {
+                return ApprovalDecision::AllowOnce;
+            }
+            let (sender, receiver) = oneshot::channel();
+            approvals.lock().await.insert(id.clone(), sender);
+            let _ = app_for_approval.emit(
+                "keel://agent-event",
+                AgentEvent::ApprovalRequired {
+                    id,
+                    tool: tool.clone(),
+                    summary,
+                    arguments,
+                },
+            );
+            let decision = receiver.await.unwrap_or(ApprovalDecision::Deny);
+            if decision == ApprovalDecision::AllowAlways {
+                always_allowed
+                    .lock()
+                    .await
+                    .entry(allowance_key)
+                    .or_default()
+                    .insert(tool);
+            }
+            decision
+        }
+    };
+    // Code mode speaks ACP to the CLI (`keel --acp`): live updates, permission
+    // requests and a real session/cancel. A CLI from before ACP gets the older
+    // `keel run --json` path for this turn.
+    let result = match run_keel_acp_turn(
+        KeelAcpTurn {
             root: &root,
             log,
             prompt,
             base_url: &runtime.base_url,
             model,
+            profile: Some(profile),
         },
-        receiver,
-        |event| {
-            if let Err(error) = recorder.record(&event) {
-                recording_error = Some(error);
-            }
-            let _ = app.emit("keel://agent-event", event);
-        },
-        move |id, tool, summary, arguments| {
-            let always_allowed = Arc::clone(&always_allowed);
-            let approvals = Arc::clone(&approvals);
-            let app_for_approval = app_for_approval.clone();
-            let allowance_key = allowance_key.clone();
-            async move {
-                if always_allowed
-                    .lock()
-                    .await
-                    .get(&allowance_key)
-                    .is_some_and(|allowed| allowed.contains(&tool))
-                {
-                    return ApprovalDecision::AllowOnce;
-                }
-                let (sender, receiver) = oneshot::channel();
-                approvals.lock().await.insert(id.clone(), sender);
-                let _ = app_for_approval.emit(
-                    "keel://agent-event",
-                    AgentEvent::ApprovalRequired {
-                        id,
-                        tool: tool.clone(),
-                        summary,
-                        arguments,
-                    },
-                );
-                let decision = receiver.await.unwrap_or(ApprovalDecision::Deny);
-                if decision == ApprovalDecision::AllowAlways {
-                    always_allowed
-                        .lock()
-                        .await
-                        .entry(allowance_key)
-                        .or_default()
-                        .insert(tool);
-                }
-                decision
-            }
-        },
+        receiver.clone(),
+        &mut emit,
+        &mut approve,
     )
-    .await;
+    .await
+    {
+        Err(error) if error.downcast_ref::<KeelAcpUnsupported>().is_some() => {
+            emit(AgentEvent::Compacted {
+                note: "This Keel CLI is older than ACP, so Code used `keel run --json` and the Code tool set setting was skipped. Update Keel CLI to get both.".into(),
+            });
+            run_keel_cli_turn(
+                KeelCliTurn {
+                    root: &root,
+                    log,
+                    prompt,
+                    base_url: &runtime.base_url,
+                    model,
+                },
+                receiver,
+                &mut emit,
+                &mut approve,
+            )
+            .await
+        }
+        other => other,
+    };
     *state.active_cli_stop.lock().await = None;
     state.approvals.lock().await.clear();
     if let Some(error) = recording_error {
@@ -2219,6 +2258,9 @@ pub struct CustomizeUpdate {
     pub run_where: Option<String>,
     #[serde(default)]
     pub graphics_share: Option<String>,
+    /// Code tool set for Keel CLI (`--profile`): minimal, standard or full.
+    #[serde(default)]
+    pub code_profile: Option<String>,
 }
 
 #[tauri::command]
@@ -2240,6 +2282,12 @@ pub async fn save_customize_settings(
     }
     if let Some(graphics_share) = update.graphics_share {
         cfg.graphics_share = keel_core::hardware::canonical_graphics_share(&graphics_share);
+    }
+    if let Some(profile) = update.code_profile {
+        if !keel_core::harnesses::KEEL_PROFILES.contains(&profile.as_str()) {
+            return Err(format!("Unknown Code tool set: {profile}"));
+        }
+        cfg.code_profile = profile;
     }
     save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
     Ok(cfg.clone())

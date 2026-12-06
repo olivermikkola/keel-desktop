@@ -57,6 +57,14 @@ pub struct DesktopConfig {
     pub lan_require_pin: bool,
     #[serde(default)]
     pub lan_pairing_pin: Option<String>,
+    /// Keel CLI tool set for Code mode (`keel --profile`): `minimal`,
+    /// `standard` or `full` (the CLI's own default).
+    #[serde(default = "default_code_profile")]
+    pub code_profile: String,
+}
+
+fn default_code_profile() -> String {
+    "full".to_string()
 }
 
 fn default_true() -> bool {
@@ -98,6 +106,7 @@ impl Default for DesktopConfig {
             lan_host_enabled: false,
             lan_require_pin: true,
             lan_pairing_pin: None,
+            code_profile: default_code_profile(),
         }
     }
 }

@@ -1023,6 +1023,481 @@ where
     .await
 }
 
+/// The `keel` on PATH predates `--acp` / `--profile`. The caller can fall back
+/// to `keel run --json` ([`run_keel_cli_turn`]) for this turn.
+#[derive(Debug)]
+pub struct KeelAcpUnsupported(pub String);
+
+impl std::fmt::Display for KeelAcpUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This Keel CLI does not speak ACP yet: {}", self.0)
+    }
+}
+
+impl std::error::Error for KeelAcpUnsupported {}
+
+/// Code tool sets the CLI can load (`keel --profile`).
+pub const KEEL_PROFILES: &[&str] = &["minimal", "standard", "full"];
+
+pub struct KeelAcpTurn<'a> {
+    pub root: &'a Path,
+    pub log: &'a Path,
+    pub prompt: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    /// `minimal`, `standard` or `full`; `None` keeps the CLI's own default.
+    pub profile: Option<&'a str>,
+}
+
+/// The CLI's stdout closed before it answered `initialize` (old CLI, bad flag).
+#[derive(Debug)]
+struct AcpClosedEarly;
+
+impl std::fmt::Display for AcpClosedEarly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keel CLI stopped before it was ready")
+    }
+}
+
+impl std::error::Error for AcpClosedEarly {}
+
+const ACP_SESSION_REQUEST: u64 = 2;
+const ACP_PROMPT_REQUEST: u64 = 3;
+/// After Stop, how long the CLI gets to finish its cancelled turn.
+const ACP_CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// Run one Code turn through `keel --acp` (JSON-RPC 2.0 over stdio): live text,
+/// thoughts, tool calls and diffs as `session/update`, approvals as
+/// `session/request_permission`, Stop as `session/cancel`. The thread's journal
+/// is passed as `--log`, so a terminal can still `keel run --resume` it.
+pub async fn run_keel_acp_turn<E, A, F>(
+    turn: KeelAcpTurn<'_>,
+    stop: watch::Receiver<bool>,
+    emit: E,
+    approve: A,
+) -> Result<Option<String>>
+where
+    E: FnMut(AgentEvent),
+    A: FnMut(String, String, String, Value) -> F,
+    F: std::future::Future<Output = ApprovalDecision>,
+{
+    if let Some(profile) = turn.profile.filter(|p| !KEEL_PROFILES.contains(p)) {
+        bail!("Unknown Code tool set {profile:?}");
+    }
+    let binary = find_on_path("keel")
+        .context("Install the current Keel CLI and put it on PATH to use Code")?;
+    let root = crate::tools::validate_workspace_root(turn.root)?;
+    let resume = match std::fs::metadata(turn.log) {
+        Ok(meta) if !meta.is_file() => bail!("Keel's session log is not a regular file"),
+        Ok(meta) => meta.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("Reading Keel's session log"),
+    };
+    let mut command = Command::new(binary);
+    command
+        .current_dir(&root)
+        .args(["--acp", "--safety-mode", "safe", "--root"])
+        .arg(&root)
+        .arg("--log")
+        .arg(turn.log)
+        .args(["--base-url", turn.base_url, "--model", turn.model]);
+    if let Some(profile) = turn.profile {
+        command.args(["--profile", profile]);
+    }
+    command
+        .env_remove("KEEL_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("KEEL_PROFILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().context("Starting the Keel CLI")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Keel CLI stdin is unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Keel CLI stdout is unavailable")?;
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(read_capped_and_drain(stderr, 8 * 1024));
+    let result = drive_acp_turn(
+        stdout,
+        &mut stdin,
+        AcpTurnPlan {
+            log: turn.log,
+            prompt: turn.prompt,
+            resume,
+            idle_timeout: IDLE_TIMEOUT,
+            os: std::env::consts::OS,
+        },
+        stop,
+        emit,
+        approve,
+    )
+    .await;
+    drop(stdin);
+    if tokio::time::timeout(EXIT_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    let stderr = tokio::time::timeout(EXIT_GRACE, stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_default();
+    match result {
+        Err(error) if error.downcast_ref::<AcpClosedEarly>().is_some() => {
+            if stderr.contains("unknown option") {
+                Err(KeelAcpUnsupported(stderr).into())
+            } else if stderr.is_empty() {
+                Err(error)
+            } else {
+                bail!("Keel CLI stopped before it was ready: {stderr}")
+            }
+        }
+        other => other,
+    }
+}
+
+struct AcpTurnPlan<'a> {
+    log: &'a Path,
+    prompt: &'a str,
+    resume: bool,
+    idle_timeout: Duration,
+    os: &'a str,
+}
+
+async fn send_acp<W: AsyncWrite + Unpin>(stdin: &mut W, message: Value) -> Result<()> {
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+fn acp_response_error(message: &Value) -> Option<String> {
+    message.get("error").map(|error| {
+        error["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string())
+    })
+}
+
+/// Project one ACP `session/update` onto Desktop's agent events.
+fn project_acp_update(
+    update: &Value,
+    tools: &mut HashMap<String, String>,
+    text: &mut String,
+    emit: &mut impl FnMut(AgentEvent),
+) {
+    let chunk = || {
+        update["content"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    match update["sessionUpdate"].as_str().unwrap_or_default() {
+        "agent_message_chunk" => {
+            let chunk = chunk();
+            text.push_str(&chunk);
+            emit(AgentEvent::ContentDelta { text: chunk });
+        }
+        "agent_thought_chunk" => emit(AgentEvent::ThinkingDelta { text: chunk() }),
+        "tool_call" => {
+            let id = update["toolCallId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let name = update["title"].as_str().unwrap_or("tool").to_string();
+            tools.insert(id, name.clone());
+            emit(AgentEvent::ToolCallStart {
+                name,
+                arguments: update.get("rawInput").cloned().unwrap_or(Value::Null),
+            });
+        }
+        "tool_call_update" => {
+            let id = update["toolCallId"].as_str().unwrap_or_default();
+            for item in update["content"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if item["type"] != "diff" {
+                    continue;
+                }
+                let path = item["path"].as_str().unwrap_or_default().trim().to_string();
+                let diff = item["diff"].as_str().unwrap_or_default().to_string();
+                if !path.is_empty() && !diff.trim().is_empty() {
+                    let edit = staged_edit_from_cli_file_edit(
+                        path,
+                        diff,
+                        (!id.is_empty()).then(|| id.to_string()),
+                    );
+                    emit(AgentEvent::StagedEditAdded { edit });
+                }
+            }
+            let output = update.get("rawOutput").map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string())
+            });
+            let (result, is_error) = match (update["status"].as_str(), output) {
+                (Some("failed"), Some(output)) if output == "denied" => {
+                    ("Denied by you. The tool did not run.".to_string(), true)
+                }
+                (Some("failed"), output) => (output.unwrap_or_else(|| "Tool failed".into()), true),
+                // A diff-only update reports the edit; the result comes after.
+                (_, Some(output)) => {
+                    let failed = is_error_output(&output);
+                    (output, failed)
+                }
+                _ => return,
+            };
+            if let Some(name) = tools.remove(id) {
+                emit(AgentEvent::ToolCallResult {
+                    name,
+                    result,
+                    is_error,
+                    edit_id: None,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The JSON-RPC conversation for one turn, over any pipe pair (a real `keel`
+/// process in production, an in-memory fake CLI in tests).
+async fn drive_acp_turn<R, W, E, A, F>(
+    stdout: R,
+    stdin: &mut W,
+    plan: AcpTurnPlan<'_>,
+    mut stop: watch::Receiver<bool>,
+    mut emit: E,
+    mut approve: A,
+) -> Result<Option<String>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+    E: FnMut(AgentEvent),
+    A: FnMut(String, String, String, Value) -> F,
+    F: std::future::Future<Output = ApprovalDecision>,
+{
+    // Lines arrive through a channel so waiting for one can race Stop safely.
+    let (line_tx, mut lines) = tokio::sync::mpsc::channel::<Result<Value>>(64);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(MAX_EVENT_BYTES + 1)
+                .read_until(b'\n', &mut line)
+                .await;
+            let message = match read {
+                Ok(0) => break,
+                Ok(n) if n as u64 > MAX_EVENT_BYTES => {
+                    Err(anyhow::anyhow!("Keel CLI message exceeded the size limit"))
+                }
+                Ok(_) => match serde_json::from_slice::<Value>(&line) {
+                    Ok(value) => Ok(value),
+                    // Not JSON-RPC (e.g. a stray log line): ignore it.
+                    Err(_) => continue,
+                },
+                Err(error) => Err(error.into()),
+            };
+            let failed = message.is_err();
+            if line_tx.send(message).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    send_acp(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await?;
+    let initialized = loop {
+        match tokio::time::timeout(plan.idle_timeout, lines.recv()).await {
+            Err(_) => bail!("Keel CLI did not answer initialize"),
+            Ok(None) => return Err(AcpClosedEarly.into()),
+            Ok(Some(message)) => {
+                let message = message?;
+                if message["id"] == 1 {
+                    break message;
+                }
+            }
+        }
+    };
+    if let Some(error) = acp_response_error(&initialized) {
+        bail!("Keel CLI refused to start: {error}");
+    }
+    let sandbox = initialized["result"]["_meta"]["keel"]["sandbox"].as_str();
+    if plan.os == "macos" && sandbox != Some("seatbelt") {
+        bail!("Update Keel CLI. This Mac build requires Seatbelt command confinement before running Code commands.");
+    }
+
+    let log = plan.log.to_string_lossy();
+    let (method, params) = if plan.resume {
+        (
+            "session/load",
+            serde_json::json!({"sessionId":"keel-desktop","logPath":log,"cwd":"","mcpServers":[]}),
+        )
+    } else {
+        (
+            "session/new",
+            serde_json::json!({"logPath":log,"cwd":"","mcpServers":[]}),
+        )
+    };
+    send_acp(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":ACP_SESSION_REQUEST,"method":method,"params":params}),
+    )
+    .await?;
+    let session_id = loop {
+        match tokio::time::timeout(plan.idle_timeout, lines.recv()).await {
+            Err(_) => bail!("Keel CLI did not open the session"),
+            Ok(None) => bail!("Keel CLI closed before opening the session"),
+            Ok(Some(message)) => {
+                let message = message?;
+                if message["id"] != ACP_SESSION_REQUEST {
+                    continue;
+                }
+                if let Some(error) = acp_response_error(&message) {
+                    bail!("Keel CLI could not open this thread's journal: {error}");
+                }
+                break message["result"]["sessionId"]
+                    .as_str()
+                    .context("Keel CLI opened a session without an id")?
+                    .to_string();
+            }
+        }
+    };
+
+    send_acp(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":ACP_PROMPT_REQUEST,"method":"session/prompt","params":{
+            "sessionId": session_id,
+            "prompt": [{"type":"text","text":plan.prompt}],
+        }}),
+    )
+    .await?;
+
+    let mut tools = HashMap::<String, String>::new();
+    let mut text = String::new();
+    let mut cancelling = false;
+    loop {
+        let wait = if cancelling {
+            ACP_CANCEL_GRACE
+        } else {
+            plan.idle_timeout
+        };
+        let next = tokio::select! {
+            biased;
+            changed = stop.changed(), if !cancelling => {
+                if changed.is_err() || *stop.borrow() {
+                    send_acp(stdin, serde_json::json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+                    cancelling = true;
+                }
+                continue;
+            }
+            next = tokio::time::timeout(wait, lines.recv()) => next,
+        };
+        let message = match next {
+            Err(_) if cancelling => return Ok(None),
+            Err(_) => bail!(
+                "Keel Code went quiet for {} minutes, so the run was stopped. Your partial answer and any approved changes have been kept.",
+                plan.idle_timeout.as_secs() / 60
+            ),
+            Ok(None) if cancelling => return Ok(None),
+            Ok(None) => bail!("Keel CLI closed its connection without finishing the turn"),
+            Ok(Some(message)) => message?,
+        };
+        match message["method"].as_str() {
+            Some("session/update") => {
+                project_acp_update(
+                    &message["params"]["update"],
+                    &mut tools,
+                    &mut text,
+                    &mut emit,
+                );
+            }
+            Some("session/request_permission") => {
+                let request_id = message["id"].clone();
+                let call = &message["params"]["toolCall"];
+                let tool = call["title"].as_str().unwrap_or("tool").to_string();
+                let arguments = call.get("rawInput").cloned().unwrap_or(Value::Null);
+                let detail = arguments
+                    .get("command")
+                    .or_else(|| arguments.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let summary = format!("{tool} {detail}");
+                let id = request_id
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| request_id.to_string());
+                let decision = if cancelling {
+                    ApprovalDecision::Deny
+                } else {
+                    approve(id, tool, summary, arguments).await
+                };
+                // An open permission request blocks the CLI, and session/cancel
+                // alone does not release it: answer it as cancelled first.
+                let stopped = cancelling || *stop.borrow();
+                let outcome = if stopped {
+                    serde_json::json!({"outcome":"cancelled"})
+                } else {
+                    let option = match decision {
+                        ApprovalDecision::Deny => "reject_once",
+                        _ => "allow_once",
+                    };
+                    serde_json::json!({"outcome":"selected","optionId":option})
+                };
+                send_acp(
+                    stdin,
+                    serde_json::json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":outcome}}),
+                )
+                .await?;
+                if stopped && !cancelling {
+                    send_acp(stdin, serde_json::json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+                    cancelling = true;
+                }
+            }
+            Some(_) => {}
+            None if message["id"] == ACP_PROMPT_REQUEST => {
+                if let Some(error) = acp_response_error(&message) {
+                    if cancelling {
+                        return Ok(None);
+                    }
+                    bail!("{error}");
+                }
+                return Ok(
+                    match (cancelling, message["result"]["stopReason"].as_str()) {
+                        (false, Some("end_turn")) | (false, None) => Some(text),
+                        _ => None,
+                    },
+                );
+            }
+            None => {}
+        }
+    }
+}
+
 /// Drive a Keel-CLI-shaped NDJSON event stream through Desktop's projection
 /// (capabilities handshake → text/tool/approval → done). Production wires this
 /// to a spawned `keel` process; tests use a fake CLI over duplex pipes.
@@ -2384,6 +2859,405 @@ mod tests {
         assert!(edit.diff.contains("println!"), "diff={}", edit.diff);
         assert_eq!(edit.status, StagedEditStatus::Pending);
         assert!(edit.added_lines >= 1 && edit.removed_lines >= 1);
+    }
+
+    // ---- ACP (`keel --acp`) Code mode -------------------------------------
+
+    fn acp_plan<'a>(log: &'a Path, resume: bool, os: &'a str) -> AcpTurnPlan<'a> {
+        AcpTurnPlan {
+            log,
+            prompt: "Fix calc.py",
+            resume,
+            idle_timeout: Duration::from_secs(30),
+            os,
+        }
+    }
+
+    /// One line from Desktop, parsed.
+    async fn acp_read(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    }
+
+    async fn acp_send(w: &mut tokio::io::DuplexStream, value: Value) {
+        write_ndjson_line(w, &value.to_string()).await;
+    }
+
+    /// Fake CLI handshake: answer initialize and session/new|load; returns the
+    /// session method Desktop used and the prompt request.
+    async fn acp_handshake(
+        reader: &mut BufReader<tokio::io::DuplexStream>,
+        out: &mut tokio::io::DuplexStream,
+        sandbox: &str,
+    ) -> (Value, Value) {
+        let init = acp_read(reader).await;
+        assert_eq!(init["method"], "initialize");
+        acp_send(out, serde_json::json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentInfo":{"name":"keel"},"_meta":{"keel":{"sandbox":sandbox}}}})).await;
+        let session = acp_read(reader).await;
+        acp_send(
+            out,
+            serde_json::json!({"jsonrpc":"2.0","id":session["id"],"result":{"sessionId":"acp_1"}}),
+        )
+        .await;
+        let prompt = acp_read(reader).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "acp_1");
+        (session, prompt)
+    }
+
+    fn acp_update(update: Value) -> Value {
+        serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_1","update":update}})
+    }
+
+    #[tokio::test]
+    async fn acp_streams_thoughts_tools_diffs_and_answers_an_approval() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        let fake = tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let (session, prompt) =
+                acp_handshake(&mut reader, &mut cli_out, fake_cli_sandbox()).await;
+            assert_eq!(session["method"], "session/new");
+            assert_eq!(prompt["params"]["prompt"][0]["text"], "Fix calc.py");
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Read it first."}}))).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"edit_file","status":"in_progress","rawInput":{"path":"calc.py"}}))).await;
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"acp_1","toolCall":{"toolCallId":"t1","title":"edit_file","kind":"edit","rawInput":{"path":"calc.py"}},"options":[]}})).await;
+            let answer = acp_read(&mut reader).await;
+            assert_eq!(answer["id"], "perm-1");
+            assert_eq!(answer["result"]["outcome"]["outcome"], "selected");
+            assert_eq!(answer["result"]["outcome"]["optionId"], "allow_once");
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"diff","path":"calc.py","diff":"--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-a - b\n+a + b\n"}]}))).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":"edited calc.py"}))).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed "}}))).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"calc.py."}}))).await;
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}})).await;
+        });
+        let (_stop, stop_rx) = watch::channel(false);
+        let mut events = Vec::new();
+        let mut asked = Vec::new();
+        let answer = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "linux"),
+            stop_rx,
+            |event| events.push(event),
+            |id, tool, summary, _| {
+                asked.push((id, tool, summary));
+                async { ApprovalDecision::AllowOnce }
+            },
+        )
+        .await
+        .unwrap();
+        fake.await.unwrap();
+        assert_eq!(answer.as_deref(), Some("Fixed calc.py."));
+        assert_eq!(
+            asked,
+            vec![(
+                "perm-1".into(),
+                "edit_file".into(),
+                "edit_file calc.py".into()
+            )]
+        );
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                AgentEvent::ThinkingDelta { .. } => "thought",
+                AgentEvent::ToolCallStart { .. } => "tool",
+                AgentEvent::StagedEditAdded { .. } => "diff",
+                AgentEvent::ToolCallResult { .. } => "result",
+                AgentEvent::ContentDelta { .. } => "text",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["thought", "tool", "diff", "result", "text", "text"]);
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::StagedEditAdded { edit } if edit.path == "calc.py" && edit.id == "t1" && edit.added_lines == 1)));
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::ToolCallResult { name, result, is_error: false, .. } if name == "edit_file" && result == "edited calc.py")));
+    }
+
+    #[tokio::test]
+    async fn acp_deny_rejects_and_shows_the_tool_did_not_run() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        let fake = tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let (_, prompt) = acp_handshake(&mut reader, &mut cli_out, fake_cli_sandbox()).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"s1","title":"shell","rawInput":{"command":"rm -rf build"}}))).await;
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"toolCall":{"toolCallId":"s1","title":"shell","rawInput":{"command":"rm -rf build"}}}})).await;
+            let answer = acp_read(&mut reader).await;
+            assert_eq!(answer["result"]["outcome"]["optionId"], "reject_once");
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"s1","status":"failed","rawOutput":"denied"}))).await;
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}})).await;
+        });
+        let (_stop, stop_rx) = watch::channel(false);
+        let mut events = Vec::new();
+        drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "linux"),
+            stop_rx,
+            |event| events.push(event),
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        fake.await.unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::ToolCallResult { name, result, is_error: true, .. }
+                if name == "shell" && result == "Denied by you. The tool did not run.")));
+    }
+
+    #[tokio::test]
+    async fn acp_stop_sends_session_cancel_and_ends_the_turn() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        let (stop, stop_rx) = watch::channel(false);
+        let fake = tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let (_, prompt) = acp_handshake(&mut reader, &mut cli_out, fake_cli_sandbox()).await;
+            acp_send(&mut cli_out, acp_update(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working on"}}))).await;
+            stop.send(true).unwrap(); // the person presses Stop
+            let cancel = acp_read(&mut reader).await;
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], "acp_1");
+            assert!(
+                cancel.get("id").is_none(),
+                "session/cancel is a notification"
+            );
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"cancelled"}})).await;
+        });
+        let mut text = String::new();
+        let answer = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "linux"),
+            stop_rx,
+            |event| {
+                if let AgentEvent::ContentDelta { text: t } = event {
+                    text.push_str(&t);
+                }
+            },
+            |_, _, _, _| async { ApprovalDecision::AllowOnce },
+        )
+        .await
+        .unwrap();
+        fake.await.unwrap();
+        assert_eq!(answer, None, "a stopped turn reports no final answer");
+        assert_eq!(text, "Working on", "streamed text before Stop is kept");
+    }
+
+    /// The CLI blocks on an open permission request and session/cancel alone
+    /// does not free it: Stop must answer the request as cancelled first.
+    #[tokio::test]
+    async fn acp_stop_during_an_approval_cancels_the_request_then_the_turn() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        let (stop, stop_rx) = watch::channel(false);
+        let stop = std::sync::Arc::new(stop);
+        let fake = tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let (_, prompt) = acp_handshake(&mut reader, &mut cli_out, fake_cli_sandbox()).await;
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":"perm-7","method":"session/request_permission","params":{"toolCall":{"toolCallId":"s1","title":"shell","rawInput":{"command":"make"}}}})).await;
+            let answer = acp_read(&mut reader).await;
+            assert_eq!(answer["id"], "perm-7");
+            assert_eq!(answer["result"]["outcome"]["outcome"], "cancelled");
+            let cancel = acp_read(&mut reader).await;
+            assert_eq!(cancel["method"], "session/cancel");
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"cancelled"}})).await;
+        });
+        let stop_for_card = std::sync::Arc::clone(&stop);
+        let answer = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "linux"),
+            stop_rx,
+            |_| {},
+            move |_, _, _, _| {
+                // Stop while the card is open: stop_generation flips the stop
+                // flag and resolves every pending approval as Deny.
+                stop_for_card.send(true).unwrap();
+                async { ApprovalDecision::Deny }
+            },
+        )
+        .await
+        .unwrap();
+        fake.await.unwrap();
+        assert_eq!(answer, None);
+    }
+
+    #[tokio::test]
+    async fn acp_resumes_the_threads_journal_with_session_load() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("keel-desktop-thread.jsonl");
+        let expected = log.to_string_lossy().into_owned();
+        let fake = tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let (session, prompt) =
+                acp_handshake(&mut reader, &mut cli_out, fake_cli_sandbox()).await;
+            assert_eq!(session["method"], "session/load");
+            assert_eq!(session["params"]["logPath"], expected);
+            acp_send(&mut cli_out, serde_json::json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}})).await;
+        });
+        let (_stop, stop_rx) = watch::channel(false);
+        let answer = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, true, "linux"),
+            stop_rx,
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        fake.await.unwrap();
+        assert_eq!(answer.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn acp_on_a_mac_requires_seatbelt_confinement() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(cli_in);
+            let init = acp_read(&mut reader).await;
+            // No `_meta.keel.sandbox`: an ACP CLI that cannot say how it confines commands.
+            acp_send(
+                &mut cli_out,
+                serde_json::json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+            )
+            .await;
+        });
+        let (_stop, stop_rx) = watch::channel(false);
+        let error = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "macos"),
+            stop_rx,
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Seatbelt"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn acp_cli_that_exits_before_initialize_is_reported_as_closed_early() {
+        let (cli_out, desktop_in) = tokio::io::duplex(1024);
+        let (mut desktop_out, _cli_in) = tokio::io::duplex(1024);
+        drop(cli_out);
+        let log = std::env::temp_dir().join("never-read.jsonl");
+        let (_stop, stop_rx) = watch::channel(false);
+        let error = drive_acp_turn(
+            desktop_in,
+            &mut desktop_out,
+            acp_plan(&log, false, "linux"),
+            stop_rx,
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<AcpClosedEarly>().is_some(), "{error}");
+    }
+
+    /// A real child process: a `keel` from before ACP rejects `--acp`, and
+    /// Desktop reports that as unsupported (so Code falls back to --json).
+    /// The arguments it was started with include the chosen `--profile`.
+    #[cfg(unix)]
+    #[test]
+    fn acp_old_keel_binary_is_detected_as_unsupported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("keel_old_cli_{}", uuid::Uuid::new_v4()));
+        let root = dir.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let args_file = dir.join("args.txt");
+        let bin = dir.join("keel");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\necho 'error: unknown option --acp' >&2\nexit 2\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_stop, stop_rx) = watch::channel(false);
+        let error = {
+            let _guard = env_lock();
+            let previous = std::env::var_os("PATH");
+            std::env::set_var("PATH", &dir);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let log = dir.join("journal.jsonl");
+            let result = runtime.block_on(run_keel_acp_turn(
+                KeelAcpTurn {
+                    root: &root,
+                    log: &log,
+                    prompt: "hi",
+                    base_url: "http://127.0.0.1:9/v1",
+                    model: "m",
+                    profile: Some("minimal"),
+                },
+                stop_rx,
+                |_| {},
+                |_, _, _, _| async { ApprovalDecision::Deny },
+            ));
+            match previous {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+            result.unwrap_err()
+        };
+        assert!(
+            error.downcast_ref::<KeelAcpUnsupported>().is_some(),
+            "{error:#}"
+        );
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            args.starts_with("--acp --safety-mode safe --root"),
+            "{args}"
+        );
+        assert!(args.contains("--profile minimal"), "{args}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn acp_rejects_an_unknown_profile_before_starting_anything() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let root = std::env::temp_dir();
+        let error = run_keel_acp_turn(
+            KeelAcpTurn {
+                root: &root,
+                log: &root.join("never.jsonl"),
+                prompt: "hi",
+                base_url: "http://127.0.0.1:9/v1",
+                model: "m",
+                profile: Some("everything"),
+            },
+            stop_rx,
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Unknown Code tool set")
+                || error.contains("Install the current Keel CLI"),
+            "{error}"
+        );
     }
 
     #[test]

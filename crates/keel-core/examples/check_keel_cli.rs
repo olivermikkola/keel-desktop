@@ -8,9 +8,13 @@
 //! - `KEEL_CHECK_ROOT` / `KEEL_CHECK_LOG` — workspace and journal (default: a
 //!   fresh temp folder with a broken `calc.py`, journal inside it)
 //! - `KEEL_CHECK_PROMPT` — prompt (default: fix and check `calc.py`)
+//! - `KEEL_CHECK_PROTOCOL` — `acp` (default, `keel --acp`, what Code mode uses)
+//!   or `json` (`keel run --json`, the fallback for CLIs from before ACP)
+//! - `KEEL_CHECK_PROFILE` — `minimal` / `standard` / `full` (ACP only)
+//! - `KEEL_CHECK_STOP_AFTER` — press Stop this many seconds in (shows session/cancel)
 use anyhow::{Context, Result};
 use keel_core::agent::{AgentEvent, ApprovalDecision};
-use keel_core::harnesses::{run_keel_cli_turn, KeelCliTurn};
+use keel_core::harnesses::{run_keel_acp_turn, run_keel_cli_turn, KeelAcpTurn, KeelCliTurn};
 use std::time::{Duration, Instant};
 
 #[tokio::main]
@@ -39,39 +43,83 @@ async fn main() -> Result<()> {
     let prompt = std::env::var("KEEL_CHECK_PROMPT").unwrap_or_else(|_| {
         "Fix add() in calc.py so it adds, then run python3 -c 'import calc; print(calc.add(2,3))' to check.".into()
     });
+    let protocol = std::env::var("KEEL_CHECK_PROTOCOL").unwrap_or_else(|_| "acp".into());
+    let profile = std::env::var("KEEL_CHECK_PROFILE").ok();
+    let stop_after: Option<u64> = std::env::var("KEEL_CHECK_STOP_AFTER")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()
+        .context("KEEL_CHECK_STOP_AFTER must be whole seconds")?;
     let started = Instant::now();
-    let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-    let result = run_keel_cli_turn(
-        KeelCliTurn {
-            root: &root,
-            log: &log,
-            prompt: &prompt,
-            base_url: &url,
-            model: &model,
-        },
-        stop_rx,
-        |event| match event {
-            AgentEvent::ContentDelta { .. } | AgentEvent::ThinkingDelta { .. } => {}
-            other => eprintln!("{:7.1}s {other:?}", started.elapsed().as_secs_f64()),
-        },
-        move |_, tool, summary, _| async move {
-            eprintln!(
-                "{:7.1}s approval asked: {summary} (answering in {approve_after}s)",
-                started.elapsed().as_secs_f64()
-            );
-            tokio::time::sleep(Duration::from_secs(approve_after)).await;
-            eprintln!("{:7.1}s approved {tool}", started.elapsed().as_secs_f64());
-            ApprovalDecision::AllowOnce
-        },
-    )
-    .await;
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    if let Some(after) = stop_after {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(after)).await;
+            eprintln!("{:7.1}s Stop pressed", started.elapsed().as_secs_f64());
+            let _ = stop.send(true);
+            std::mem::forget(stop);
+        });
+    } else {
+        std::mem::forget(stop);
+    }
+    let emit = |event: AgentEvent| match event {
+        AgentEvent::ContentDelta { text } => eprint!("{text}"),
+        AgentEvent::ThinkingDelta { .. } => {}
+        other => eprintln!("\n{:7.1}s {other:?}", started.elapsed().as_secs_f64()),
+    };
+    let approve = move |_, tool: String, summary: String, _| async move {
+        eprintln!(
+            "{:7.1}s approval asked: {summary} (answering in {approve_after}s)",
+            started.elapsed().as_secs_f64()
+        );
+        tokio::time::sleep(Duration::from_secs(approve_after)).await;
+        eprintln!("{:7.1}s approved {tool}", started.elapsed().as_secs_f64());
+        ApprovalDecision::AllowOnce
+    };
+    eprintln!(
+        "protocol: {protocol}, profile: {}",
+        profile.as_deref().unwrap_or("(CLI default)")
+    );
+    let result = if protocol == "json" {
+        run_keel_cli_turn(
+            KeelCliTurn {
+                root: &root,
+                log: &log,
+                prompt: &prompt,
+                base_url: &url,
+                model: &model,
+            },
+            stop_rx,
+            emit,
+            approve,
+        )
+        .await
+    } else {
+        run_keel_acp_turn(
+            KeelAcpTurn {
+                root: &root,
+                log: &log,
+                prompt: &prompt,
+                base_url: &url,
+                model: &model,
+                profile: profile.as_deref(),
+            },
+            stop_rx,
+            emit,
+            approve,
+        )
+        .await
+    };
     let seconds = started.elapsed().as_secs_f64();
     match result {
         Ok(Some(answer)) => println!(
             "PASS after {seconds:.1}s: {answer}\njournal: {}",
             log.display()
         ),
-        Ok(None) => anyhow::bail!("stopped after {seconds:.1}s"),
+        Ok(None) => println!(
+            "STOPPED after {seconds:.1}s (turn cancelled)\njournal: {}",
+            log.display()
+        ),
         Err(error) => anyhow::bail!("FAIL after {seconds:.1}s: {error:#}"),
     }
     Ok(())
