@@ -406,7 +406,10 @@ pub struct KeelCliTurn<'a> {
 }
 
 const MAX_EVENT_BYTES: u64 = 1024 * 1024;
-const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+/// A Code turn may run as long as the CLI keeps reporting progress. Only
+/// silence counts: slow local models (a 27B on CPU takes ~90 s to its first
+/// token) and time spent waiting for the person to approve never end a turn.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Unix stop sends SIGINT (`sigint-shell-v1`) before the grace wait; Windows
@@ -725,24 +728,35 @@ fn staged_edit_from_cli_file_edit(
 }
 
 fn turn_summary_note(summary: &Value) -> String {
-    let files = summary
-        .get("files")
-        .and_then(Value::as_u64)
-        .or_else(|| summary.get("files_touched").and_then(Value::as_u64));
-    let tools = summary.get("tools").and_then(Value::as_u64);
-    let tokens = summary
-        .get("tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| summary.get("total_tokens").and_then(Value::as_u64));
+    // Current CLI fields first (`tool_calls`, `modified_files`,
+    // `estimated_tokens`); older short names stay readable.
+    let count = |keys: &[&str]| {
+        keys.iter().find_map(|key| match summary.get(*key) {
+            Some(Value::Array(items)) => Some(items.len() as u64),
+            Some(value) => value.as_u64(),
+            None => None,
+        })
+    };
+    let tools = count(&["tool_calls", "tools"]);
+    let files = count(&["modified_files", "files", "files_touched"]);
+    let tokens = count(&["estimated_tokens", "tokens", "total_tokens"]);
     let mut parts = Vec::new();
     if let Some(n) = tools {
         parts.push(format!("{n} tool call{}", if n == 1 { "" } else { "s" }));
     }
     if let Some(n) = files {
-        parts.push(format!("{n} file{}", if n == 1 { "" } else { "s" }));
+        parts.push(format!("{n} file{} changed", if n == 1 { "" } else { "s" }));
+    }
+    if let (Some(added), Some(deleted)) = (
+        summary.get("lines_added").and_then(Value::as_u64),
+        summary.get("lines_deleted").and_then(Value::as_u64),
+    ) {
+        if added + deleted > 0 {
+            parts.push(format!("+{added} −{deleted} lines"));
+        }
     }
     if let Some(n) = tokens {
-        parts.push(format!("{n} tokens"));
+        parts.push(format!("about {n} tokens"));
     }
     if parts.is_empty() {
         "Keel CLI turn finished.".into()
@@ -860,12 +874,7 @@ where
     let result = tokio::select! {
         biased;
         _ = stop.wait_for(|stopped| *stopped) => Ok(None),
-        response = tokio::time::timeout(TURN_TIMEOUT, read_keel_turn(stdout, &mut stdin, emit, approve)) => {
-            match response {
-                Ok(result) => result.map(Some),
-                Err(_) => Err(anyhow::anyhow!("The Keel CLI turn timed out")),
-            }
-        }
+        response = read_keel_turn(stdout, &mut stdin, IDLE_TIMEOUT, emit, approve) => response.map(Some),
     };
 
     reap_keel_cli_after_turn(
@@ -885,6 +894,7 @@ where
 async fn read_keel_turn<R, W, E, A, F>(
     stdout: R,
     stdin: &mut W,
+    idle_timeout: Duration,
     mut emit: E,
     mut approve: A,
 ) -> Result<String>
@@ -903,10 +913,21 @@ where
     let mut approved_requests = HashSet::new();
     loop {
         line.clear();
-        let size = (&mut reader)
-            .take(MAX_EVENT_BYTES + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
+        // The clock only runs while Desktop waits for the CLI, never while the
+        // CLI waits for an approval below.
+        let size = tokio::time::timeout(
+            idle_timeout,
+            (&mut reader)
+                .take(MAX_EVENT_BYTES + 1)
+                .read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Keel Code went quiet for {} minutes, so the run was stopped. Your partial answer and any approved changes have been kept.",
+                idle_timeout.as_secs() / 60
+            )
+        })??;
         if size == 0 {
             bail!("Keel CLI closed its event stream without finishing the turn");
         }
@@ -1494,7 +1515,7 @@ mod tests {
             KeelEvent::TurnSummary { summary } => {
                 assert_eq!(
                     turn_summary_note(&summary),
-                    "Keel CLI turn: 2 tool calls, 1 file, 40 tokens."
+                    "Keel CLI turn: 2 tool calls, 1 file changed, about 40 tokens."
                 );
             }
             other => panic!("unexpected {other:?}"),
@@ -1508,6 +1529,87 @@ mod tests {
             KeelEvent::SentinelVeto { tool_name, reason }
                 if tool_name == "shell" && reason == "blocked"
         ));
+    }
+
+    /// The run clock covers CLI silence only: a person taking longer than the
+    /// idle limit to approve must not end the turn.
+    #[tokio::test(start_paused = true)]
+    async fn slow_approval_does_not_count_toward_the_idle_timeout() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, cli_in) = tokio::io::duplex(64 * 1024);
+        let sandbox = fake_cli_sandbox();
+        let fake = tokio::spawn(async move {
+            let mut cli_in = BufReader::new(cli_in);
+            write_ndjson_line(&mut cli_out, &format!(r#"{{"type":"capabilities","approval_protocol":"stdio-line-v1","stop_protocol":"sigint-shell-v1","sandbox":"{sandbox}"}}"#)).await;
+            write_ndjson_line(
+                &mut cli_out,
+                r#"{"type":"tool_call","id":"c1","name":"shell","arguments":{"command":"ls"}}"#,
+            )
+            .await;
+            write_ndjson_line(&mut cli_out, r#"{"type":"approval_request","protocol":"stdio-line-v1","id":"a1","tool_call_id":"c1","tool":"shell","arguments":{"command":"ls"}}"#).await;
+            let mut decision = String::new();
+            cli_in.read_line(&mut decision).await.unwrap();
+            assert_eq!(decision, "allow\n");
+            write_ndjson_line(
+                &mut cli_out,
+                r#"{"type":"tool_result","id":"c1","output":"ok"}"#,
+            )
+            .await;
+            write_ndjson_line(
+                &mut cli_out,
+                r#"{"type":"done","status":"ok","answer":"listed"}"#,
+            )
+            .await;
+        });
+        let answer = read_keel_turn(
+            desktop_in,
+            &mut desktop_out,
+            Duration::from_secs(10),
+            |_| {},
+            |_, _, _, _| async {
+                // Three times the idle limit spent looking at the approval card.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                ApprovalDecision::AllowOnce
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, "listed");
+        fake.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_cli_ends_the_turn_with_a_plain_reason() {
+        let (mut cli_out, desktop_in) = tokio::io::duplex(64 * 1024);
+        let (mut desktop_out, _cli_in) = tokio::io::duplex(64 * 1024);
+        let sandbox = fake_cli_sandbox();
+        write_ndjson_line(&mut cli_out, &format!(r#"{{"type":"capabilities","approval_protocol":"stdio-line-v1","stop_protocol":"sigint-shell-v1","sandbox":"{sandbox}"}}"#)).await;
+        let error = read_keel_turn(
+            desktop_in,
+            &mut desktop_out,
+            Duration::from_secs(120),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("went quiet for 2 minutes"), "{error}");
+        drop(cli_out);
+    }
+
+    #[test]
+    fn turn_summary_reads_the_current_cli_fields() {
+        // Shape emitted by keel 0.0.1 (`keel run --json`), captured from a real run.
+        let summary = serde_json::json!({
+            "duration_ms": 31238, "estimated_tokens": 232, "lines_added": 1,
+            "lines_deleted": 1, "modified_files": ["calc.py"], "tests_passed": null,
+            "tests_regressions": null, "tool_calls": 3
+        });
+        assert_eq!(
+            turn_summary_note(&summary),
+            "Keel CLI turn: 3 tool calls, 1 file changed, +1 −1 lines, about 232 tokens."
+        );
     }
 
     #[test]
@@ -1608,6 +1710,7 @@ mod tests {
         let answer = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |event| events.push(event),
             |_id, tool, summary, args| {
                 assert_eq!(tool, "run_shell");
@@ -1704,6 +1807,7 @@ mod tests {
         let answer = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |event| events.push(event),
             |_id, _tool, _summary, _args| async { ApprovalDecision::Deny },
         )
@@ -1749,6 +1853,7 @@ mod tests {
         let answer = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |_event| {},
             |_id, _tool, _summary, _args| async { ApprovalDecision::Deny },
         )
@@ -1874,6 +1979,7 @@ mod tests {
         let answer = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |event| events.push(event),
             |_id, _tool, _summary, _args| async { ApprovalDecision::AllowAlways },
         )
@@ -1934,6 +2040,7 @@ mod tests {
         let err = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |_event| {},
             |_id, _tool, _summary, _args| async { ApprovalDecision::Deny },
         )
@@ -1978,6 +2085,7 @@ mod tests {
         let answer = read_keel_turn(
             desktop_in,
             &mut desktop_out,
+            IDLE_TIMEOUT,
             |event| events.push(event),
             |_id, _tool, _summary, _args| async { ApprovalDecision::Deny },
         )
