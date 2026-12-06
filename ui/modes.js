@@ -23,3 +23,17 @@ export function promptBlockReason(session, runtime, workspace, harnessMode = "ke
   if (!isRuntimeLive(runtime)) return "Choose a model in Models to get started.";
   return null;
 }
+
+/** Keel CLI tool sets for Code mode (`keel --profile`). */
+export const CODE_PROFILES = [
+  { id: "minimal", label: "Minimal: core file and shell tools only" },
+  { id: "standard", label: "Standard: adds planning, checkpoints, code navigation and MCP" },
+  { id: "full", label: "Full: every Keel Code tool (default)" },
+];
+
+export function codeProfileOptions(selected) {
+  const current = CODE_PROFILES.some((p) => p.id === selected) ? selected : "full";
+  return CODE_PROFILES
+    .map((p) => `<option value="${p.id}"${p.id === current ? " selected" : ""}>${p.label}</option>`)
+    .join("");
+}

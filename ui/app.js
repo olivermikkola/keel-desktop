@@ -18,7 +18,7 @@ import {
   wavToBase64,
 } from "./voice.js";
 import { assistantStatus, connectedExternalLocation, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
-import { MODES, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
+import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   ACCENT_MODES,
@@ -1973,6 +1973,8 @@ function renderApprovalCard(req) {
   `;
   const decide = async (decision) => {
     els.approvalSlot.innerHTML = "";
+    // The run carries on (or skips the tool): stop saying it waits for you.
+    if (appState.streaming) els.telemetryLeft.textContent = decision === "deny" ? "Skipped that step · working" : "Working";
     await invoke("respond_approval", { id: req.id, decision });
     if (appState.activeView === "home") renderHomeView();
   };
@@ -3378,7 +3380,7 @@ function openDiffsModal() {
   });
 }
 
-function openCustomizeModal() {
+function openCustomizeModal({ codeSettings = false } = {}) {
   const b = appState.bootstrap;
   openModal("Settings", (body) => {
     const speedCopy = speedSettingsCopy();
@@ -4019,6 +4021,9 @@ function openCustomizeModal() {
             <button type="button" id="cust-find-keel" class="btn btn-sm btn-ghost" title="Pick the keel executable and keep a private copy">Find Keel Code…</button>
           </div>
           ${harnessHint}
+          <label for="cust-profile"><strong>Code tools</strong></label>
+          <select id="cust-profile" class="select-field">${codeProfileOptions(b.config.code_profile)}</select>
+          <p class="muted">Which Keel Code tools a Code run can use. Smaller sets leave more of a small model's memory for your code. Used when the engine is Keel Code (CLI).</p>
           <label><strong>Custom local engine path</strong></label>
           <input id="cust-llama" class="input mono" value="${escapeHtml(b.config.llama_server_path || "")}" placeholder="Leave blank to use Keel's built-in engine" />
         </div>
@@ -4344,6 +4349,7 @@ function openCustomizeModal() {
             context_window: nextCtx,
             run_where: runWhere,
             graphics_share: graphicsShare,
+            code_profile: card.querySelector("#cust-profile").value,
           },
         });
         await refreshBootstrap();
@@ -4362,6 +4368,14 @@ function openCustomizeModal() {
     };
     body.appendChild(card);
   });
+  if (codeSettings) {
+    // Opened from the Code engine pill: show the Code engine and tools right
+    // away (after the modal is visible, so the first-field focus can't undo it).
+    const profile = els.modalBody.querySelector("#cust-profile");
+    profile.closest("details").open = true;
+    profile.focus();
+    profile.scrollIntoView({ block: "center" });
+  }
 }
 
 let toastTimer;
@@ -4605,7 +4619,7 @@ function wireUi() {
     renderModelSwitcher();
   };
   document.getElementById("open-customize-btn").onclick = openCustomizeModal;
-  els.harnessPillBtn.onclick = openCustomizeModal;
+  els.harnessPillBtn.onclick = () => openCustomizeModal({ codeSettings: true });
   els.diffsPillBtn.onclick = openDiffsModal;
   els.publishPrBtn.onclick = openPublishModal;
   document.getElementById("modal-close-btn").onclick = closeModal;

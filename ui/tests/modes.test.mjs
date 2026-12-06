@@ -33,3 +33,11 @@ test("capability library marks Settings audio packs/try-run and Short Video avai
   assert.equal(video.state, "available");
   assert.match(video.detail, /narrated video/i);
 });
+
+test("Code tool set options mirror keel --profile and default to full", async () => {
+  const { CODE_PROFILES, codeProfileOptions } = await import("../modes.js");
+  assert.deepEqual(CODE_PROFILES.map((p) => p.id), ["minimal", "standard", "full"]);
+  assert.match(codeProfileOptions("minimal"), /<option value="minimal" selected>/);
+  assert.match(codeProfileOptions(undefined), /<option value="full" selected>/);
+  assert.match(codeProfileOptions("everything"), /<option value="full" selected>/);
+});
