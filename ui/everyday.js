@@ -42,6 +42,30 @@ export function filterLibraryItems(items = [], { category = "all", query = "", p
   });
 }
 
+/** File name for the card title; where it lives for the line under it. */
+export function libraryItemParts(item) {
+  const path = String(item?.path || "").replaceAll("\\", "/");
+  const parts = path.split("/").filter(Boolean);
+  const base = parts.pop();
+  // Files arrive with their path as the name; videos and slides carry a real title.
+  const titled = item?.name && item.name !== item.path;
+  const fileName = titled ? item.name : (base || item?.name || "Untitled");
+  const workspace = String(item?.workspace_path || "").replaceAll("\\", "/").split("/").filter(Boolean).pop() || "";
+  const folder = [workspace, ...(item?.kind === "slides" ? [] : parts)].filter(Boolean).join(" › ");
+  return { fileName, folder };
+}
+
+/** How many items each filter tab would show (same project scope as the grid). */
+export function libraryCategoryCounts(items = [], projectId = null) {
+  const counts = Object.fromEntries(LIBRARY_CATEGORIES.map((cat) => [cat.id, 0]));
+  for (const item of filterLibraryItems(items, { projectId })) {
+    counts.all += 1;
+    const category = libraryCategoryFor(item);
+    if (category in counts) counts[category] += 1;
+  }
+  return counts;
+}
+
 export function createEveryday(api) {
   let library = [];
   let searchVersion = 0;
@@ -277,24 +301,32 @@ export function createEveryday(api) {
         query,
         projectId: state().activeProjectId,
       });
+      const counts = libraryCategoryCounts(library, state().activeProjectId);
+      const searching = !!String(query).trim() || activeCategory !== "all";
+      const empty = counts.all === 0
+        ? '<div class="image-empty"><p>Nothing here yet.</p><p class="muted">Create a document in Work, or make pictures, videos, and slides in Apps.</p></div>'
+        : `<div class="image-empty"><p>No matches${String(query).trim() ? ` for “${safe(String(query).trim())}”` : " in this filter"}.</p><button type="button" class="btn btn-sm" id="library-clear">Show everything</button></div>`;
       container.innerHTML = `<div class="hub-heading"><span class="eyebrow">LIBRARY</span><h1>Everything you made, in one place.</h1><p>Documents, spreadsheets, web pages, pictures, and short videos saved in your folders.</p></div>
-      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:12px" role="tablist" aria-label="Filter library">${LIBRARY_CATEGORIES.map((cat) => `<button type="button" class="btn btn-sm ${cat.id === activeCategory ? "btn-primary" : "btn-ghost"}" data-library-cat="${cat.id}">${safe(cat.label)}</button>`).join("")}</div>
+      <div class="row library-tabs" role="tablist" aria-label="Filter library">${LIBRARY_CATEGORIES.map((cat) => `<button type="button" role="tab" aria-selected="${cat.id === activeCategory}" class="btn btn-sm ${cat.id === activeCategory ? "btn-primary" : "btn-ghost"} ${counts[cat.id] ? "" : "library-tab-empty"}" data-library-cat="${cat.id}">${safe(cat.label)} <span class="library-count">${counts[cat.id]}</span></button>`).join("")}</div>
       <input id="library-search" class="input" placeholder="Search your documents, pictures, videos, or files…" aria-label="Search library" value="${safe(query)}"/>
       <div class="library-grid">${filtered.map((item, index) => {
         const isVideo = libraryCategoryFor(item) === "videos";
         const missing = item.available === false;
-        return `<article class="library-card" data-library-index="${index}">
+        const { fileName, folder } = libraryItemParts(item);
+        return `<article class="library-card${missing ? " library-card-missing" : ""}" data-library-index="${index}">
           <span class="capability-badge">${safe(libraryBadgeLabel(item))}</span>
-          <strong>${safe(item.name)}</strong>
-          <span class="muted mono">${safe(item.workspace_path)}</span>
-          ${missing ? '<span class="muted">File moved or missing</span>' : ""}
+          <strong title="${safe(item.path || item.name)}">${safe(fileName)}</strong>
+          <span class="muted library-where" title="${safe(`${item.workspace_path || ""}/${item.path || ""}`)}">${safe(folder)}</span>
+          ${missing ? '<span class="library-missing">File moved or missing</span>' : ""}
+          ${item.conversation_id ? `<button type="button" class="library-origin" data-library-conversation>From “${safe(item.conversation_title || "a conversation")}”</button>` : ""}
           <div class="row library-card-actions">
             ${missing ? "" : `<button class="btn btn-sm" data-library-open>${isVideo ? "Play video" : "Open"}</button>`}
-            ${item.conversation_id ? `<button class="btn btn-sm btn-ghost" data-library-conversation title="${safe(item.conversation_title || "")}">Conversation</button>` : ""}
             <button class="btn btn-sm btn-ghost" data-library-reveal>${missing ? "Open folder" : "Show file"}</button>
           </div>
         </article>`;
-      }).join("") || '<div class="image-empty"><p>Nothing matches yet.</p><p class="muted">Create a document in Work, or make pictures, videos, and slides in Apps.</p></div>'}</div>`;
+      }).join("") || (searching || counts.all === 0 ? empty : "")}</div>`;
+      const clear = container.querySelector("#library-clear");
+      if (clear) clear.onclick = () => { activeCategory = "all"; draw(""); };
       container.querySelectorAll("[data-library-cat]").forEach((btn) => {
         btn.onclick = () => { activeCategory = btn.dataset.libraryCat; draw(query); };
       });

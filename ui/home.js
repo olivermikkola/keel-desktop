@@ -1,4 +1,26 @@
 import { escapeHtml } from "./markdown.js";
+import { modeForPreset } from "./modes.js";
+import { formatRelativeTime } from "./state.js";
+
+const MODE_LABELS = { chat: "Chat", work: "Work", code: "Code" };
+
+/** Same grouping as the sidebar: every app preset other than Chat/Code is Work. */
+export function modeLabel(preset) {
+  return MODE_LABELS[modeForPreset(preset)];
+}
+
+/** "Code · 2 files to review · 5m ago": what it is, what it needs, when. */
+export function homeRowSummary(session, nowSecs = Math.floor(Date.now() / 1000)) {
+  const age = formatRelativeTime(session.updated_at, nowSecs);
+  return [modeLabel(session.app_preset), replyLabel(session), age === "now" ? "just now" : `${age} ago`].join(" · ");
+}
+
+/** The button says what opening the row will let you do. */
+export function homeOpenLabel(session) {
+  if (session.pending_edits) return "Review files";
+  if (["stopped", "failed"].includes(session.latest_reply_status)) return "Open to retry";
+  return "Open";
+}
 
 function replyLabel(session) {
   if (session.pending_edits) return session.pending_edits === 1 ? "1 file to review" : `${session.pending_edits} files to review`;
@@ -20,8 +42,8 @@ export function renderHome(container, { sessions, activeRun, open, stop, apps, l
   const recent = eligible.filter((session) => !needsAttention(session)).sort(byTime).slice(0, 8);
   const rows = (items) => items.map((session) => `
     <li class="home-run">
-      <div><strong>${title(session)}</strong><p class="muted">${replyLabel(session)}</p></div>
-      <button type="button" class="btn btn-sm" data-home-open="${escapeHtml(session.id)}" ${activeRun ? "disabled" : ""}>Open conversation</button>
+      <div><strong>${title(session)}</strong><p class="muted">${escapeHtml(homeRowSummary(session))}</p></div>
+      <button type="button" class="btn btn-sm" data-home-open="${escapeHtml(session.id)}" ${activeRun ? "disabled" : ""}>${homeOpenLabel(session)}</button>
     </li>`).join("");
 
   container.innerHTML = `
