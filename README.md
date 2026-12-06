@@ -126,8 +126,8 @@ cargo run -p keel-core --bin keel-desktop-cli -- --help
 ```
 
 `keel-desktop-cli` exposes model information and one-shot prompts through
-Desktop's local engine. For a terminal coding session, use the Keel CLI.
-[Keel Code](https://github.com/olivermikkola/keel-code)
+Desktop's local engine. For a terminal coding session, use
+[Keel Code](https://github.com/olivermikkola/keel-code).
 
 ## Repository layout
 
@@ -147,8 +147,9 @@ One engine, focused surfaces — the canonical positioning is the
 | --- | --- |
 | [Keel Code](https://github.com/olivermikkola/keel-code) | CLI + TUI coding agent (`keel`) for small local models — Code mode's canonical engine |
 | **Keel Desktop** (this repo) | Everyday local-AI app: Chat, Work, Images, Code, Arena compare |
-| [Keel Mobile](https://moesystems.com/keel-mobile/) | Standalone on-device iPhone agent — the model runs on the phone |
+| [Keel Mobile](https://moesystems.com/keel/mobile/) | Standalone on-device iPhone agent — the model runs on the phone |
 | [Keel Mobile for Android](https://github.com/olivermikkola/keel-mobile-android) | On-device Android agent, source-build pre-alpha |
+| [Keel Web](https://moesystems.com/keel/web/) | Browser-local WebGPU AI agent — runs in your browser with no install |
 | [Keel Console](https://github.com/olivermikkola/keel-xbox) | Living-room app for Xbox / TV |
 | [Keel Arena](https://github.com/olivermikkola/keel-arena) | Public benchmarks and scorecards — the proof layer |
 
