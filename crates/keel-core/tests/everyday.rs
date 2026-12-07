@@ -29,6 +29,8 @@ fn empty_session() -> ChatSession {
         messages: vec![],
         staged_edits: vec![],
         updated_at: 0,
+        allowed_tools: Vec::new(),
+        allowed_tools_workspace: None,
     }
 }
 fn user(content: &str) -> UiMessage {

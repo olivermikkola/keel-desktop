@@ -503,6 +503,8 @@ pub fn chat_session_from_keel_journal(
         messages,
         staged_edits: Vec::new(),
         updated_at,
+        allowed_tools: Vec::new(),
+        allowed_tools_workspace: None,
     })
 }
 
@@ -2190,6 +2192,8 @@ mod tests {
             messages: read_keel_session(path).unwrap(),
             staged_edits: vec![],
             updated_at: 0,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
         }
     }
 
@@ -3559,6 +3563,8 @@ mod tests {
             messages: Vec::new(),
             staged_edits: Vec::new(),
             updated_at: 1,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
         };
         assert_eq!(
             require_code_session_journal(&code).expect("code+journal"),

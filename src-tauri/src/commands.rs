@@ -339,6 +339,8 @@ pub async fn create_session(
         messages: Vec::new(),
         staged_edits: Vec::new(),
         updated_at: now_epoch(),
+        allowed_tools: Vec::new(),
+        allowed_tools_workspace: None,
     };
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
@@ -1823,6 +1825,8 @@ pub async fn send_message(
         .get(&allowance_key)
         .cloned()
         .unwrap_or_default();
+    // "Allow for this chat" from an earlier app run, kept with the thread.
+    allowed.extend(session.remembered_allowances());
 
     let mut custom_instructions = keel_core::context::instructions(&cfg, project.as_ref());
     if let (Some(file), Some(root)) = (&input.selected_file, &ws_path) {
@@ -1980,9 +1984,10 @@ pub async fn send_message(
         .always_allowed
         .lock()
         .await
-        .insert(allowance_key, final_allowed);
+        .insert(allowance_key, final_allowed.clone());
     state.approvals.lock().await.clear();
     session = final_session;
+    session.remember_allowances(&final_allowed);
     session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
 
@@ -2016,6 +2021,13 @@ async fn stream_keel_cli(
         recorder.session.id,
         recorder.session.workspace_path.as_deref().unwrap_or("")
     );
+    state
+        .always_allowed
+        .lock()
+        .await
+        .entry(allowance_key.clone())
+        .or_default()
+        .extend(recorder.session.remembered_allowances());
     let always_allowed = Arc::clone(&state.always_allowed);
     let approvals = Arc::clone(&state.approvals);
     let app_for_approval = app.clone();
@@ -2102,6 +2114,14 @@ async fn stream_keel_cli(
     };
     *state.active_cli_stop.lock().await = None;
     state.approvals.lock().await.clear();
+    let allowed_now = state
+        .always_allowed
+        .lock()
+        .await
+        .get(&allowance_key)
+        .cloned()
+        .unwrap_or_default();
+    recorder.session.remember_allowances(&allowed_now);
     if let Some(error) = recording_error {
         recorder.fail(&format!("Could not save part of this reply: {error}"))
     } else {
@@ -2243,6 +2263,28 @@ pub async fn apply_staged_edit_cmd(
     apply_staged_edit(&root, edit).map_err(|e| e.to_string())?;
     session.last_code_test = None;
     session.updated_at = now_epoch();
+    save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+/// Forget "Allow for this chat": the next tool step asks again.
+#[tauri::command]
+pub async fn clear_chat_allowances(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ChatSession, String> {
+    let _guard = state
+        .turn_lock
+        .try_lock()
+        .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
+    session.remember_allowances(&Default::default());
+    let prefix = format!("{session_id}:");
+    state
+        .always_allowed
+        .lock()
+        .await
+        .retain(|key, _| !key.starts_with(&prefix));
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
 }

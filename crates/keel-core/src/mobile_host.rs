@@ -961,6 +961,8 @@ impl MobileHostRuntime {
             messages: Vec::new(),
             staged_edits: Vec::new(),
             updated_at: now_epoch(),
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
         };
         save_session(&self.data_dir, &session)?;
         self.thread_detail(&session.id).await

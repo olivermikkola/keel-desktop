@@ -538,6 +538,7 @@ fn main() {
             commands::stop_generation,
             commands::respond_approval,
             commands::apply_staged_edit_cmd,
+            commands::clear_chat_allowances,
             commands::discard_staged_edit_cmd,
             commands::apply_all_staged_edits,
             commands::create_code_worktree,

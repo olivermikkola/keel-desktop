@@ -142,6 +142,8 @@ mod tests {
             pinned: false,
             staged_edits: vec![],
             updated_at: 0,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
             messages: vec![],
         };
         let mut recorder = TurnRecorder::new(&data, session).unwrap();
