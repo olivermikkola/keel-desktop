@@ -131,6 +131,7 @@ const els = {
   promptInput: document.getElementById("prompt-input"),
   micBtn: document.getElementById("mic-btn"),
   composerWsChip: document.getElementById("composer-ws-chip"),
+  jumpLatestBtn: document.getElementById("jump-latest-btn"),
   thinkingToggle: document.getElementById("thinking-toggle"),
   sendBtn: document.getElementById("send-btn"),
   stopBtn: document.getElementById("stop-btn"),
@@ -1652,7 +1653,29 @@ function renderChat() {
 
   els.chatScroll.innerHTML = html;
   els.chatScroll.querySelectorAll("details[data-details-id]").forEach((d) => { if (details.has(d.dataset.detailsId)) d.open = details.get(d.dataset.detailsId); });
-  els.chatScroll.scrollTop = shouldStick ? els.chatScroll.scrollHeight : oldTop;
+  if (appState.streaming ? appState.followRun : shouldStick) scrollChatToEnd();
+  else els.chatScroll.scrollTop = oldTop;
+  updateJumpLatest();
+}
+
+/*
+ * Following a running reply is a choice the person makes by scrolling, not a
+ * distance check on every update: opening the Thinking box or a big tool result
+ * used to push the view past "near the bottom" and it never followed again.
+ */
+let programmaticScroll = false;
+function chatAtEnd() {
+  return els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight < 100;
+}
+function scrollChatToEnd() {
+  programmaticScroll = true;
+  els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
+  const release = () => { programmaticScroll = false; };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(release);
+  else release();
+}
+function updateJumpLatest() {
+  els.jumpLatestBtn?.classList.toggle("hidden", !(appState.streaming && !appState.followRun));
 }
 
 let streamingRafId = null;
@@ -1683,12 +1706,13 @@ function updateStreamingNode() {
     renderChat();
     return;
   }
-  const shouldStick = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight < 100;
   const oldTop = els.chatScroll.scrollTop;
   const details = new Map([...node.querySelectorAll("details[data-details-id]")].map((d) => [d.dataset.detailsId, d.open]));
   node.innerHTML = renderStreamingInnerHtml();
   node.querySelectorAll("details[data-details-id]").forEach((d) => { if (details.has(d.dataset.detailsId)) d.open = details.get(d.dataset.detailsId); });
-  els.chatScroll.scrollTop = shouldStick ? els.chatScroll.scrollHeight : oldTop;
+  if (appState.followRun) scrollChatToEnd();
+  else els.chatScroll.scrollTop = oldTop;
+  updateJumpLatest();
 }
 
 function scheduleStreamingUpdate() {
@@ -2073,6 +2097,7 @@ async function sendCurrentPrompt() {
   });
 
   appState.streaming = true;
+  appState.followRun = true;
   streamingStartedAt = Date.now();
   appState.streamingText = "";
   appState.streamingAfterTool = false;
@@ -2118,6 +2143,7 @@ async function sendCurrentPrompt() {
     });
   } finally {
     appState.streaming = false;
+    updateJumpLatest();
     streamingStartedAt = 0;
     if (streamingRafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(streamingRafId);
@@ -4851,6 +4877,16 @@ function wireUi() {
 
   els.workspacePillBtn.onclick = () => openWorkspace();
   els.composerWsChip.onclick = () => openWorkspace();
+  els.chatScroll.addEventListener("scroll", () => {
+    if (programmaticScroll || !appState.streaming) return;
+    appState.followRun = chatAtEnd();
+    updateJumpLatest();
+  });
+  els.jumpLatestBtn.onclick = () => {
+    appState.followRun = true;
+    scrollChatToEnd();
+    updateJumpLatest();
+  };
 
   els.toggleViewerBtn.onclick = () => {
     appState.viewerOpen = !appState.viewerOpen;
