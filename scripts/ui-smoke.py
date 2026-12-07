@@ -219,7 +219,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'respond_approval':
   if (window.__test.acp && args.id==='perm-1') {
    window.__test.acpDecision=args.decision;
-   const edit={id:'acp-edit-1',kind:'edit',path:'calc.py',summary:'Keel CLI edit · calc.py',diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n',added_lines:1,removed_lines:1,status:'pending'};
+   const edit={id:'acp-edit-1',kind:'edit',path:'calc.py',summary:'Keel CLI edit · calc.py',diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n',added_lines:1,removed_lines:1,status:'applied'};
    window.__test.acp.session.staged_edits.push(edit);
    emit('keel://agent-event',{type:'staged_edit_added',edit});
    emit('keel://agent-event',{type:'tool_call_result',name:'edit_file',result:'edited calc.py',is_error:false,edit_id:null});
@@ -227,6 +227,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   }
   result=null;break;
  case 'apply_staged_edit_cmd': {const s=sessions.find(s=>s.id===args.sessionId);const edit=s.staged_edits.find(e=>e.id===args.editId);edit.status='applied';files.push(edit.path);fileContent[edit.path]=edit.new_content;result=s;break;}
+ case 'undo_staged_edit_cmd': {const s=window.__test.acp?.session?.id===args.sessionId?window.__test.acp.session:sessions.find(s=>s.id===args.sessionId);const edit=s.staged_edits.find(e=>e.id===args.editId);edit.status='reverted';result=JSON.parse(JSON.stringify(s));break;}
  case 'create_code_worktree': {const s=sessions.find(s=>s.id===args.sessionId);s.code_checkout={original:s.workspace_path,isolated:'/test/worktrees/'+s.id,base:'deadbeef12345678'};s.applied_code_patch=null;s.last_code_test=null;result=s;break;}
  case 'review_code_worktree': {result={paths:['calc.py','test_calc.py'],diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-return a - b\n+return a + b\n'};break;}
  case 'run_code_test': {const s=sessions.find(s=>s.id===args.sessionId);const pass=!args.command.includes('fail');s.last_code_test={command:args.command,exit_code:pass?0:1,output:pass?'2 passed':'1 failed',passed:pass};result=s;break;}
@@ -546,6 +547,12 @@ async def acp_code_mode(browser, port):
     assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='stop_generation').length===1")
     await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
     await page.locator('#send-btn').wait_for()
+    # The CLI already wrote this edit: no second Approve, but it can be undone.
+    assert await page.locator('#diff-pane-approve').count() == 0
+    await page.locator('#diff-pane-undo').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='undo_staged_edit_cmd' && c.args.editId==='acp-edit-1')")
+    await page.get_by_text('Undone · change reverted.', exact=False).first.wait_for()
+    await page.screenshot(path=str(OUTPUT / 'code-acp-undo.png'))
     assert not page.errors, page.errors
     await page.close()
 

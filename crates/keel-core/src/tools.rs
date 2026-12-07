@@ -60,6 +60,8 @@ pub enum StagedEditStatus {
     Pending,
     Applied,
     Discarded,
+    /// Was applied (by Desktop or written directly by the Keel CLI), then undone.
+    Reverted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,6 +635,99 @@ pub fn apply_unified_diff(original: &str, diff: &str) -> Result<String> {
     Ok(out)
 }
 
+/// The same change in the other direction: removed and added lines swap,
+/// and so do the old and new ranges in each hunk header.
+pub fn reverse_unified_diff(diff: &str) -> String {
+    let mut out = Vec::new();
+    for line in diff.split('\n') {
+        if let Some(path) = line.strip_prefix("--- ") {
+            out.push(format!("+++ {path}"));
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            out.push(format!("--- {path}"));
+        } else if line.starts_with("@@") {
+            let mut parts = line.splitn(4, ' ');
+            let (at, old, new, rest) = (parts.next(), parts.next(), parts.next(), parts.next());
+            match (at, old, new) {
+                (Some(at), Some(old), Some(new))
+                    if old.starts_with('-') && new.starts_with('+') =>
+                {
+                    let mut header = format!("{at} -{} +{}", &new[1..], &old[1..]);
+                    if let Some(rest) = rest {
+                        header.push(' ');
+                        header.push_str(rest);
+                    }
+                    out.push(header);
+                }
+                _ => out.push(line.to_string()),
+            }
+        } else if let Some(text) = line.strip_prefix('-') {
+            out.push(format!("+{text}"));
+        } else if let Some(text) = line.strip_prefix('+') {
+            out.push(format!("-{text}"));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    // Header lines swapped places too: keep `---` before `+++`.
+    for i in 0..out.len().saturating_sub(1) {
+        if out[i].starts_with("+++ ") && out[i + 1].starts_with("--- ") {
+            out.swap(i, i + 1);
+        }
+    }
+    out.join("\n")
+}
+
+/// Undo an applied edit on disk. Keel CLI edits are written straight to the
+/// workspace, so this is how a person backs one out after reviewing it. Fails,
+/// changing nothing, when the file no longer matches what the edit produced.
+pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
+    if edit.status != StagedEditStatus::Applied {
+        bail!("Only an applied change can be undone");
+    }
+    ensure_not_mcp_config(&edit.path)?;
+    let resolved = confine_path(root, &edit.path)?;
+    match edit.kind {
+        StagedEditKind::Rename => {
+            let moved = confine_path(root, edit.new_path.as_deref().context("Missing new_path")?)?;
+            if resolved.exists() {
+                bail!("{} exists again, so the rename can't be undone", edit.path);
+            }
+            std::fs::rename(&moved, &resolved)?;
+        }
+        _ => {
+            if edit.diff.trim().is_empty() {
+                bail!("This change has no diff to undo it from");
+            }
+            let current = if resolved.is_file() {
+                std::fs::read_to_string(&resolved)
+                    .with_context(|| format!("Reading {} before undoing", edit.path))?
+            } else {
+                String::new()
+            };
+            let restored = apply_unified_diff(&current, &reverse_unified_diff(&edit.diff))
+                .with_context(|| {
+                    format!(
+                        "{} changed since this edit, so it can't be undone automatically",
+                        edit.path
+                    )
+                })?;
+            if edit.kind == StagedEditKind::Create {
+                if !restored.trim().is_empty() {
+                    bail!("{} has other content now, so it wasn't removed", edit.path);
+                }
+                std::fs::remove_file(&resolved)?;
+            } else {
+                if let Some(parent) = resolved.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&resolved, restored)?;
+            }
+        }
+    }
+    edit.status = StagedEditStatus::Reverted;
+    Ok(())
+}
+
 fn parse_hunk_old_start(header: &str) -> Result<usize> {
     let range = header
         .split_whitespace()
@@ -1114,6 +1209,84 @@ pub fn openai_tool_schemas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn applied(kind: StagedEditKind, path: &str, diff: &str) -> StagedEdit {
+        StagedEdit {
+            id: "e1".into(),
+            kind,
+            path: path.into(),
+            new_path: None,
+            summary: format!("Keel CLI edit · {path}"),
+            old_content: None,
+            new_content: None,
+            diff: diff.into(),
+            added_lines: 0,
+            removed_lines: 0,
+            status: StagedEditStatus::Applied,
+        }
+    }
+
+    #[test]
+    fn undo_reverses_a_multi_hunk_cli_edit_on_disk() {
+        let dir = std::env::temp_dir().join(format!("keel_undo_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before: String = (1..=20).map(|n| format!("{n}\n")).collect();
+        let after = before
+            .replace("\n5\n", "\nfive\n")
+            .replace("\n15\n", "\n15\nnew\n");
+        // What the Keel CLI already wrote, and the diff it reported (keel-code #105 format).
+        std::fs::write(dir.join("f.txt"), &after).unwrap();
+        let diff = "--- a/f.txt\n+++ b/f.txt\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n@@ -13,6 +13,7 @@\n 13\n 14\n 15\n+new\n 16\n 17\n 18\n";
+        let mut edit = applied(StagedEditKind::Edit, "f.txt", diff);
+        undo_applied_edit(&dir, &mut edit).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), before);
+        assert_eq!(edit.status, StagedEditStatus::Reverted);
+        // Undoing twice is refused, and the file is left alone.
+        assert!(undo_applied_edit(&dir, &mut edit).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_removes_a_created_file_and_refuses_when_the_file_moved_on() {
+        let dir = std::env::temp_dir().join(format!("keel_undo_new_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("n.py"), "print(1)\n").unwrap();
+        let mut created = applied(
+            StagedEditKind::Create,
+            "n.py",
+            "--- /dev/null\n+++ b/n.py\n@@ -0,0 +1,1 @@\n+print(1)\n",
+        );
+        undo_applied_edit(&dir, &mut created).unwrap();
+        assert!(!dir.join("n.py").exists());
+
+        std::fs::write(dir.join("g.txt"), "a\nZ\nc\n").unwrap();
+        let mut stale = applied(
+            StagedEditKind::Edit,
+            "g.txt",
+            "--- a/g.txt\n+++ b/g.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n",
+        );
+        let error = undo_applied_edit(&dir, &mut stale).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("changed since this edit"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("g.txt")).unwrap(),
+            "a\nZ\nc\n"
+        );
+        assert_eq!(stale.status, StagedEditStatus::Applied);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reverse_diff_swaps_lines_headers_and_ranges() {
+        let diff = "--- a/f\n+++ b/f\n@@ -2,3 +2,4 @@ fn x()\n a\n-b\n+B\n+C\n";
+        assert_eq!(
+            reverse_unified_diff(diff),
+            "--- b/f\n+++ a/f\n@@ -2,4 +2,3 @@ fn x()\n a\n+b\n-B\n-C\n"
+        );
+    }
 
     #[test]
     fn confines_paths_and_blocks_escapes() {

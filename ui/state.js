@@ -131,7 +131,7 @@ export function countStagedEdits(edits = []) {
   for (const edit of edits) {
     if (edit.status === "applied") applied += 1;
     else if (edit.status === "pending") pending += 1;
-    else if (edit.status === "discarded") discarded += 1;
+    else if (edit.status === "discarded" || edit.status === "reverted") discarded += 1;
   }
   return { applied, pending, discarded };
 }
