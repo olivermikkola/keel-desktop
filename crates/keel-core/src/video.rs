@@ -770,7 +770,8 @@ fn parse_block_scenes(raw: &str) -> Result<Vec<VideoScene>> {
         bail!("Storyboard must include at least one scene.");
     }
     let mut scenes = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let scene_no = idx + 1;
         let mut image: Option<String> = None;
         let mut say: Option<String> = None;
         let mut overlay: Option<String> = None;
@@ -781,20 +782,20 @@ fn parse_block_scenes(raw: &str) -> Result<Vec<VideoScene>> {
                 continue;
             }
             let Some((raw_key, raw_val)) = line.split_once(':') else {
-                bail!("Unrecognized storyboard line `{line}`. Expected `image:`, `say:`, `overlay:`, or `motion:`.");
+                bail!("Scene {scene_no}: unrecognized line `{line}`. Expected `image:`, `say:`, `overlay:`, or `motion:`.");
             };
             let key = raw_key.trim().to_ascii_lowercase();
             let val = raw_val.trim();
             match key.as_str() {
                 "image" | "photo" | "picture" | "clip" | "media" => {
                     if val.is_empty() {
-                        bail!("Each scene needs an image: or clip: path.");
+                        bail!("{}", image_hint(scene_no));
                     }
                     image = Some(val.to_string());
                 }
                 "say" | "narration" | "line" | "text" => {
                     if val.is_empty() {
-                        bail!("Each say: line must be 1 to {MAX_NARRATION_CHARS} characters.");
+                        bail!("Scene {scene_no}: the `say:` line is empty. `say:` carries the narration that sets the scene's length, 1 to {MAX_NARRATION_CHARS} characters.");
                     }
                     say = Some(val.to_string());
                 }
@@ -811,7 +812,7 @@ fn parse_block_scenes(raw: &str) -> Result<Vec<VideoScene>> {
                 }
             }
         }
-        scenes.push(make_scene(image, say, overlay, motion)?);
+        scenes.push(make_scene(scene_no, image, say, overlay, motion)?);
     }
     Ok(scenes)
 }
@@ -823,10 +824,11 @@ fn parse_json_scenes(raw: &str) -> Result<Vec<VideoScene>> {
         bail!("JSON scenes array must not be empty.");
     }
     let mut scenes = Vec::with_capacity(items.len());
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        let scene_no = idx + 1;
         let obj = item
             .as_object()
-            .context("Each scene in JSON array must be an object")?;
+            .with_context(|| format!("Scene {scene_no}: each scene in a JSON array must be an object like {{\"image\": \"a.png\", \"say\": \"One line.\"}}"))?;
         let pick = |keys: &[&str]| -> Option<String> {
             for k in keys {
                 if let Some(v) = obj.get(*k) {
@@ -847,12 +849,19 @@ fn parse_json_scenes(raw: &str) -> Result<Vec<VideoScene>> {
             Some(m) => CameraMotion::parse(&m)?,
             None => CameraMotion::None,
         };
-        scenes.push(make_scene(image, say, overlay, motion)?);
+        scenes.push(make_scene(scene_no, image, say, overlay, motion)?);
     }
     Ok(scenes)
 }
 
+fn image_hint(scene_no: usize) -> String {
+    format!(
+        "Scene {scene_no} has no image. Every scene needs an `image:` line with a workspace photo (.png/.jpg/.webp) or clip (.mp4/.mov/.webm) path."
+    )
+}
+
 fn make_scene(
+    scene_no: usize,
     image: Option<String>,
     say: Option<String>,
     overlay: Option<String>,
@@ -861,17 +870,29 @@ fn make_scene(
     let image_path = image
         .as_deref()
         .map(str::trim)
-        .filter(|s| is_media_path(s))
-        .context("Each image: path must be a relative workspace photo (.png/.jpg/.webp) or clip (.mp4/.mov/.webm).")?
+        .filter(|s| !s.is_empty())
+        .with_context(|| image_hint(scene_no))?
         .to_string();
+    if !is_media_path(&image_path) {
+        bail!(
+            "Scene {scene_no}'s image `{image_path}` can't be used. It must be a relative workspace photo (.png/.jpg/.webp) or clip (.mp4/.mov/.webm)."
+        );
+    }
     let narration = say
         .unwrap_or_default()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     let narration_len = narration.chars().count();
-    if narration_len == 0 || narration_len > MAX_NARRATION_CHARS {
-        bail!("Each say: line must be 1 to {MAX_NARRATION_CHARS} characters.");
+    if narration_len == 0 {
+        bail!(
+            "Scene {scene_no} has no `say:` line. Every scene needs narration of 1 to {MAX_NARRATION_CHARS} characters, and its length sets how long the scene stays on screen."
+        );
+    }
+    if narration_len > MAX_NARRATION_CHARS {
+        bail!(
+            "Scene {scene_no}'s `say:` line is {narration_len} characters; the limit is {MAX_NARRATION_CHARS}. Split it across two scenes or shorten it."
+        );
     }
     let cleaned_overlay = match overlay {
         Some(o) => {
@@ -879,7 +900,10 @@ fn make_scene(
             if trimmed.is_empty() {
                 None
             } else if trimmed.chars().count() > MAX_OVERLAY_CHARS {
-                bail!("Each overlay: line must be at most {MAX_OVERLAY_CHARS} characters.");
+                bail!(
+                    "Scene {scene_no}'s `overlay:` line is {} characters; the limit is {MAX_OVERLAY_CHARS}.",
+                    trimmed.chars().count()
+                );
             } else {
                 Some(trimmed.to_string())
             }
@@ -1842,6 +1866,42 @@ mod tests {
         let manifest = ShortVideoManifest::from_plan(&retimed);
         assert_eq!(manifest.to_plan(), retimed);
         assert!(manifest.storyboard_block().contains("image: a.png"));
+    }
+
+    #[test]
+    fn scene_errors_name_the_scene_and_the_field_that_is_missing() {
+        let json = r#"[{"image":"a.png"},{"image":"b.png","say":"A fine second line."}]"#;
+        let err = parse_scenes(json).unwrap_err().to_string();
+        assert!(err.contains("Scene 1"), "{err}");
+        assert!(err.contains("`say:`"), "{err}");
+
+        let blocks = "image: a.png\nsay: A fine first line.\n\nimage: b.png";
+        let err = parse_scenes(blocks).unwrap_err().to_string();
+        assert!(err.contains("Scene 2"), "{err}");
+        assert!(err.contains("`say:`"), "{err}");
+
+        let too_long = "x".repeat(MAX_NARRATION_CHARS + 20);
+        let err = parse_scenes(&format!("image: a.png\nsay: {too_long}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Scene 1"), "{err}");
+        assert!(err.contains("300"), "{err}");
+        assert!(err.contains("280"), "{err}");
+
+        let err = parse_scenes(r#"[{"say":"No image here."}]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Scene 1"), "{err}");
+        assert!(err.contains("`image:`"), "{err}");
+
+        // An image that is there but unusable says so, instead of "no image".
+        let err = parse_scenes("image: a.png\nsay: One.\n\nimage: logo.gif\nsay: Two.")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Scene 2's image `logo.gif` can't be used"),
+            "{err}"
+        );
     }
 
     #[test]
