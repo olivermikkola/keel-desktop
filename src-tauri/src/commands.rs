@@ -2162,9 +2162,9 @@ fn code_run_failure_text(error: &str) -> String {
 /// their tool steps. Keep what was streamed instead of blanking the reply.
 fn keel_cli_final_content(answer: String, streamed: &str) -> String {
     if !answer.trim().is_empty() {
-        answer
+        answer.trim_end().to_string()
     } else if !streamed.trim().is_empty() {
-        streamed.to_string()
+        streamed.trim_end().to_string()
     } else {
         "Keel Code finished without a written answer. The steps above show what it did.".into()
     }

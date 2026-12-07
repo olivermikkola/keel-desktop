@@ -27,6 +27,7 @@ import {
   TEXT_SIZES,
   TONE_MODES,
   approvalPreview,
+  withParagraphBreak,
   countStagedEdits,
   detectViewerForPreset,
   estimateSessionTokens,
@@ -1224,6 +1225,9 @@ function renderHeader() {
   const mode = modeForPreset(appState.session?.app_preset);
   els.promptInput.placeholder = MODES[mode].placeholder;
   els.composerWsChip.textContent = appState.workspacePath ? shortWs : "Open folder";
+  // Long folder names are cut with … in the pills; the full path is on hover.
+  els.composerWsChip.title = appState.workspacePath || "Choose workspace folder";
+  els.workspacePillLabel.parentElement.title = appState.workspacePath || "Choose workspace folder";
   els.composerWsChip.classList.toggle("hidden", mode === "chat");
   els.workspacePillBtn.classList.toggle("hidden", mode === "chat" && appState.activeView !== "tools");
   els.harnessPillBtn.classList.toggle("hidden", mode !== "code");
@@ -1919,6 +1923,11 @@ function handleAgentEvent(ev) {
     scheduleStreamingUpdate();
     return;
   } else if (ev.type === "content_delta") {
+    // Narration after a tool step starts a new paragraph (matches the saved reply).
+    if (appState.streamingAfterTool) {
+      appState.streamingAfterTool = false;
+      appState.streamingText = withParagraphBreak(appState.streamingText);
+    }
     appState.streamingText += ev.text;
     scheduleStreamingUpdate();
     return;
@@ -1926,6 +1935,7 @@ function handleAgentEvent(ev) {
     if (ev.note) showToast(ev.note);
     return;
   } else if (ev.type === "tool_call_start") {
+    appState.streamingAfterTool = true;
     appState.streamingTools.push({
       name: ev.name,
       arguments: ev.arguments || {},
@@ -2057,6 +2067,7 @@ async function sendCurrentPrompt() {
   appState.streaming = true;
   streamingStartedAt = Date.now();
   appState.streamingText = "";
+  appState.streamingAfterTool = false;
   appState.streamingThinking = "";
   appState.streamingTools = [];
   els.sendBtn.classList.add("hidden");

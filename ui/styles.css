@@ -2456,3 +2456,14 @@ button:focus:not(:focus-visible) {
   overflow: auto;
   border-radius: 8px;
 }
+
+/* A long folder name must not push the header buttons off screen. */
+#workspace-pill-label,
+#composer-ws-chip {
+  display: inline-block;
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}

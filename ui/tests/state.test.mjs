@@ -4,6 +4,7 @@ import { parseCsv, parseStudyDeck, renderMarkdown } from "../markdown.js";
 import {
   ACCENT_MODES,
   approvalPreview,
+  withParagraphBreak,
   APPEARANCE_DEFAULTS,
   DENSITY_MODES,
   TONE_MODES,
@@ -235,4 +236,11 @@ test("approval card shows what an edit would change", () => {
   const long = approvalPreview({ content: Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n") }, 24);
   assert.equal(long.length, 25);
   assert.equal(long.at(-1).text, "… 6 more lines");
+});
+
+test("narration after a tool step starts a new paragraph", () => {
+  assert.equal(withParagraphBreak("Now I have the full picture."), "Now I have the full picture.\n\n");
+  assert.equal(withParagraphBreak("Done.\n"), "Done.\n\n");
+  assert.equal(withParagraphBreak("Done.\n\n"), "Done.\n\n");
+  assert.equal(withParagraphBreak(""), "");
 });
