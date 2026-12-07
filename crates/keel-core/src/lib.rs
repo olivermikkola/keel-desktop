@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod appimage;
 pub mod apps;
 pub mod audio;
 pub mod carousel;

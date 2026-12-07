@@ -171,6 +171,9 @@ fn resolve_startup_workspace(args: &[String]) -> Option<String> {
 }
 
 fn main() {
+    // AppImage launchers export their own library paths; undo that before any
+    // child process (ffmpeg, git, MCP servers) inherits them.
+    keel_core::appimage::sanitize_process_env();
     let cli_args: Vec<String> = std::env::args().collect();
     if cli_args.iter().any(|a| a == "--smoke-test") {
         println!(
