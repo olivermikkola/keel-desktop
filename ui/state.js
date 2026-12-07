@@ -76,6 +76,12 @@ export function approvalPreview(args, maxLines = 24) {
   return out;
 }
 
+/** A new paragraph before more text, unless there is none yet or one already. */
+export function withParagraphBreak(text = "") {
+  if (!String(text).trim() || text.endsWith("\n\n")) return text;
+  return text + (text.endsWith("\n") ? "\n" : "\n\n");
+}
+
 export function filterModels(models = [], query = "", filter = "all") {
   const q = query.trim().toLowerCase();
   return models.filter((m) => {

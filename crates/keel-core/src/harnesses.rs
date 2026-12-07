@@ -1230,6 +1230,8 @@ fn project_acp_update(
                 .to_string();
             let name = update["title"].as_str().unwrap_or("tool").to_string();
             tools.insert(id, name.clone());
+            // Narration after this step is a new paragraph in the final answer too.
+            crate::recording::push_paragraph_break(text);
             emit(AgentEvent::ToolCallStart {
                 name,
                 arguments: update.get("rawInput").cloned().unwrap_or(Value::Null),

@@ -4,10 +4,27 @@ use crate::sessions::{ChatSession, UiMessage};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Separate narration written before and after a tool step: Code runs say
+/// "Now I have the full picture." then call a tool, then "Now implementing."
+/// and the saved reply read "...picture.Now implementing.".
+pub fn push_paragraph_break(content: &mut String) {
+    if content.trim().is_empty() || content.ends_with("\n\n") {
+        return;
+    }
+    content.push_str(if content.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    });
+}
+
 pub struct TurnRecorder {
     data: PathBuf,
     pub session: ChatSession,
     last_save: Instant,
+    /// A tool step ran since the last text: the next text starts a new
+    /// paragraph instead of running into the previous sentence.
+    after_tool: bool,
 }
 impl TurnRecorder {
     pub fn new(data: &Path, mut session: ChatSession) -> anyhow::Result<Self> {
@@ -25,12 +42,16 @@ impl TurnRecorder {
             data: data.to_path_buf(),
             session,
             last_save: Instant::now(),
+            after_tool: false,
         })
     }
     pub fn record(&mut self, event: &AgentEvent) -> anyhow::Result<()> {
         let message = self.session.messages.last_mut().expect("draft message");
         let durable = match event {
             AgentEvent::ContentDelta { text } => {
+                if std::mem::take(&mut self.after_tool) {
+                    push_paragraph_break(&mut message.content);
+                }
                 message.content.push_str(text);
                 false
             }
@@ -39,6 +60,7 @@ impl TurnRecorder {
                 false
             }
             AgentEvent::ToolCallStart { name, arguments } => {
+                self.after_tool = true;
                 message.tool_calls.push(crate::sessions::UiToolLog {
                     name: name.clone(),
                     arguments: arguments.clone(),
@@ -96,5 +118,61 @@ impl TurnRecorder {
             message.content.push_str(reason);
         }
         crate::sessions::save_session(&self.data, &self.session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_after_a_tool_step_starts_a_new_paragraph() {
+        let data = std::env::temp_dir().join(format!("keel-rec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let session = ChatSession {
+            id: "t".into(),
+            title: "t".into(),
+            app_preset: crate::apps::AppPreset::Code,
+            workspace_path: None,
+            keel_session_log: None,
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            project_id: None,
+            pinned: false,
+            staged_edits: vec![],
+            updated_at: 0,
+            messages: vec![],
+        };
+        let mut recorder = TurnRecorder::new(&data, session).unwrap();
+        let say = |r: &mut TurnRecorder, t: &str| {
+            r.record(&AgentEvent::ContentDelta { text: t.into() })
+                .unwrap()
+        };
+        say(&mut recorder, "Now I have the full ");
+        say(&mut recorder, "picture.");
+        recorder
+            .record(&AgentEvent::ToolCallStart {
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            })
+            .unwrap();
+        say(&mut recorder, "Now implementing.");
+        let content = &recorder.session.messages.last().unwrap().content;
+        assert_eq!(content, "Now I have the full picture.\n\nNow implementing.");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn paragraph_break_is_not_doubled_or_leading() {
+        let mut empty = String::new();
+        push_paragraph_break(&mut empty);
+        assert_eq!(empty, "");
+        let mut one = "Done.\n".to_string();
+        push_paragraph_break(&mut one);
+        assert_eq!(one, "Done.\n\n");
+        let mut two = "Done.\n\n".to_string();
+        push_paragraph_break(&mut two);
+        assert_eq!(two, "Done.\n\n");
     }
 }
