@@ -1024,6 +1024,14 @@ where
     .await
 }
 
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 /// The `keel` on PATH predates `--acp` / `--profile`. The caller can fall back
 /// to `keel run --json` ([`run_keel_cli_turn`]) for this turn.
 #[derive(Debug)]
@@ -1164,10 +1172,20 @@ where
         .and_then(Result::ok)
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
         .unwrap_or_default();
+    classify_acp_exit(result, &stderr)
+}
+
+/// How a finished `keel --acp` process ended, given what it wrote to stderr.
+/// An old CLI can exit before Desktop finishes writing `initialize`; the write
+/// then fails with a broken pipe instead of a clean close. Read its stderr
+/// either way, so "unknown option --acp" still falls back to `keel run --json`.
+fn classify_acp_exit(result: Result<Option<String>>, stderr: &str) -> Result<Option<String>> {
     match result {
-        Err(error) if error.downcast_ref::<AcpClosedEarly>().is_some() => {
+        Err(error)
+            if error.downcast_ref::<AcpClosedEarly>().is_some() || is_broken_pipe(&error) =>
+        {
             if stderr.contains("unknown option") {
-                Err(KeelAcpUnsupported(stderr).into())
+                Err(KeelAcpUnsupported(stderr.to_string()).into())
             } else if stderr.is_empty() {
                 Err(error)
             } else {
@@ -3239,6 +3257,36 @@ mod tests {
         );
         assert!(args.contains("--profile minimal"), "{args}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_cli_that_exits_mid_write_still_falls_back_to_json() {
+        // CI flake: the old CLI exited before Desktop's `initialize` write
+        // landed, so the turn failed with "Broken pipe" instead of falling back.
+        let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context("Writing to the Keel CLI");
+        let error = classify_acp_exit(Err(pipe), "error: unknown option --acp").unwrap_err();
+        assert!(
+            error.downcast_ref::<KeelAcpUnsupported>().is_some(),
+            "{error:#}"
+        );
+
+        let quiet = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let error = classify_acp_exit(Err(quiet), "").unwrap_err();
+        assert!(error.downcast_ref::<KeelAcpUnsupported>().is_none());
+
+        let other =
+            classify_acp_exit(Err(anyhow::anyhow!("model said no")), "unknown option").unwrap_err();
+        assert!(
+            other.downcast_ref::<KeelAcpUnsupported>().is_none(),
+            "{other:#}"
+        );
+        assert_eq!(
+            classify_acp_exit(Ok(Some("done".into())), "")
+                .unwrap()
+                .as_deref(),
+            Some("done")
+        );
     }
 
     #[tokio::test]
