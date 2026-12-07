@@ -48,6 +48,34 @@ export function parseDiffLines(diffText = "") {
   });
 }
 
+/**
+ * What an approval would change, from the tool's arguments: an edit's old/new
+ * text, a new file's content, or a shell command. Returned as diff lines so the
+ * approval card can show it instead of only "edit_file path".
+ */
+export function approvalPreview(args, maxLines = 24) {
+  if (!args || typeof args !== "object") return [];
+  const lines = (text, kind, sign) =>
+    String(text).replace(/\n$/, "").split("\n").map((line) => ({ kind, text: `${sign}${line}` }));
+  const oldText = args.old ?? args.old_string ?? args.search;
+  const newText = args.new ?? args.new_string ?? args.replace;
+  let out = [];
+  if (typeof oldText === "string" && typeof newText === "string") {
+    out = [...lines(oldText, "del", "-"), ...lines(newText, "add", "+")];
+  } else if (typeof args.content === "string") {
+    out = lines(args.content, "add", "+");
+  } else if (typeof args.patch === "string" || typeof args.diff === "string") {
+    out = parseDiffLines(args.patch ?? args.diff);
+  } else if (typeof args.command === "string" && args.command.includes("\n")) {
+    out = lines(args.command, "ctx", "");
+  }
+  if (out.length > maxLines) {
+    const hidden = out.length - maxLines;
+    out = [...out.slice(0, maxLines), { kind: "meta", text: `… ${hidden} more line${hidden === 1 ? "" : "s"}` }];
+  }
+  return out;
+}
+
 export function filterModels(models = [], query = "", filter = "all") {
   const q = query.trim().toLowerCase();
   return models.filter((m) => {

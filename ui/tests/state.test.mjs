@@ -3,6 +3,7 @@ import test from "node:test";
 import { parseCsv, parseStudyDeck, renderMarkdown } from "../markdown.js";
 import {
   ACCENT_MODES,
+  approvalPreview,
   APPEARANCE_DEFAULTS,
   DENSITY_MODES,
   TONE_MODES,
@@ -222,4 +223,16 @@ test("preserves speed and token counts in live telemetry status line", () => {
     }),
     "Leaves this computer · 2 messages",
   );
+});
+
+test("approval card shows what an edit would change", () => {
+  // Keel Code's edit_file arguments, as forwarded from ACP rawInput.
+  const edit = approvalPreview({ path: "runtime.rs", old: "a\nb\n", new: "a\nc\n" });
+  assert.deepEqual(edit.map((l) => `${l.kind}:${l.text}`), ["del:-a", "del:-b", "add:+a", "add:+c"]);
+  assert.deepEqual(approvalPreview({ path: "x.py", content: "print(1)" }), [{ kind: "add", text: "+print(1)" }]);
+  assert.deepEqual(approvalPreview({ command: "ls" }), []);
+  assert.deepEqual(approvalPreview(null), []);
+  const long = approvalPreview({ content: Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n") }, 24);
+  assert.equal(long.length, 25);
+  assert.equal(long.at(-1).text, "… 6 more lines");
 });

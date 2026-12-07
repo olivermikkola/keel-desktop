@@ -26,6 +26,7 @@ import {
   DENSITY_MODES,
   TEXT_SIZES,
   TONE_MODES,
+  approvalPreview,
   countStagedEdits,
   detectViewerForPreset,
   estimateSessionTokens,
@@ -1980,10 +1981,20 @@ function handleAgentEvent(ev) {
   }
 }
 
+function approvalPreviewHtml(args) {
+  const lines = approvalPreview(args);
+  if (!lines.length) return "";
+  const rows = lines
+    .map((line) => `<div class="diff-line diff-${line.kind}">${escapeHtml(line.text) || "&nbsp;"}</div>`)
+    .join("");
+  return `<div class="diff-lines approval-preview">${rows}</div>`;
+}
+
 function renderApprovalCard(req) {
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
       <div><strong>Approval required:</strong> ${escapeHtml(req.summary)}</div>
+      ${approvalPreviewHtml(req.arguments)}
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
         <button id="appr-always" class="btn btn-sm">Allow for this chat</button>
