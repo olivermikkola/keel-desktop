@@ -2125,6 +2125,11 @@ async fn stream_keel_cli(
 /// of pasting the raw HTTP error and JSON body into the reply.
 fn code_run_failure_text(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
+    if lower.contains("step limit") {
+        return "Keel used all its steps for this turn before finishing. \
+                Press Continue to let it keep going from here."
+            .to_string();
+    }
     let server_gone = [
         "connection refused",
         "error sending request",
@@ -4068,6 +4073,13 @@ mod keel_cli_reply {
             "{refused}"
         );
         assert!(!refused.contains("it said"), "{refused}");
+    }
+
+    #[test]
+    fn running_out_of_steps_points_at_continue() {
+        let text = code_run_failure_text("step limit (16) reached without a final answer");
+        assert!(text.contains("used all its steps"), "{text}");
+        assert!(text.contains("Continue"), "{text}");
     }
 
     #[test]
