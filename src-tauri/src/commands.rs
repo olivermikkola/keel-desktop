@@ -120,7 +120,16 @@ pub async fn get_bootstrap_state(
 ) -> Result<BootstrapState, String> {
     let cfg = state.config.lock().await.clone();
     let models = list_models(&state.data_dir, &cfg.custom_model_paths);
-    let runtime = state.runtime.lock().await.status();
+    let mut runtime = state.runtime.lock().await.status();
+    // Ollama and LM Studio only report a window once the model is loaded, which
+    // is usually the first reply. A server on this computer answers at once,
+    // so ask again on refresh; a remote one waits for the next send.
+    if runtime.state == "external"
+        && runtime.active_context_size.is_none()
+        && keel_core::runtime::is_loopback_url(&runtime.base_url)
+    {
+        runtime.active_context_size = remember_external_context_size(&state).await;
+    }
     let sessions = list_sessions(&state.data_dir);
     let presets = AppPreset::all().iter().map(|p| p.info()).collect();
     let harnesses = detect_harnesses();
@@ -1119,9 +1128,17 @@ pub async fn remember_external_context_size(state: &AppState) -> Option<u32> {
     if status.active_context_size.is_some() {
         return status.active_context_size;
     }
-    let url = state.config.lock().await.external_base_url.clone()?;
+    let (url, model) = {
+        let cfg = state.config.lock().await;
+        (
+            cfg.external_base_url.clone()?,
+            cfg.external_model_name.clone(),
+        )
+    };
     let key = keel_core::remote::load_external_api_key(&state.data_dir, &url);
-    let ctx = keel_core::runtime::probe_external_context_size(&url, key.as_deref()).await?;
+    let ctx =
+        keel_core::runtime::probe_external_context_size(&url, key.as_deref(), model.as_deref())
+            .await?;
     state.runtime.lock().await.set_external_context_size(ctx);
     Some(ctx)
 }
@@ -1182,11 +1199,15 @@ pub async fn set_external_endpoint(
         return Err(error.to_string());
     }
     *cfg = updated;
-    rt.set_external_url(base_url, Some(chosen));
-    // Ask a llama.cpp server for its real context window (`-c`) so external
-    // models budget against 128K instead of the 8K catalog fallback.
-    if let Some(ctx) =
-        keel_core::runtime::probe_external_context_size(base_url, key_for_request.as_deref()).await
+    rt.set_external_url(base_url, Some(chosen.clone()));
+    // Ask the server (llama.cpp, Ollama or LM Studio) for the window it really
+    // runs the model with, instead of the 8K catalog fallback.
+    if let Some(ctx) = keel_core::runtime::probe_external_context_size(
+        base_url,
+        key_for_request.as_deref(),
+        Some(chosen.as_str()),
+    )
+    .await
     {
         rt.set_external_context_size(ctx);
     }
@@ -2285,6 +2306,32 @@ pub async fn clear_chat_allowances(
         .lock()
         .await
         .retain(|key, _| !key.starts_with(&prefix));
+    save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn undo_staged_edit_cmd(
+    state: State<'_, AppState>,
+    session_id: String,
+    edit_id: String,
+) -> Result<ChatSession, String> {
+    let _guard = state
+        .turn_lock
+        .try_lock()
+        .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
+    let root = session
+        .active_workspace()
+        .ok_or_else(|| "No workspace folder selected".to_string())?;
+    let edit = session
+        .staged_edits
+        .iter_mut()
+        .find(|e| e.id == edit_id)
+        .ok_or_else(|| "Staged edit not found".to_string())?;
+    keel_core::tools::undo_applied_edit(&root, edit).map_err(|e| format!("{e:#}"))?;
+    session.last_code_test = None;
+    session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
 }

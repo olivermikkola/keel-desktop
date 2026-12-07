@@ -443,8 +443,10 @@ function renderToolOrEditHtml(tool) {
     const hasDraft = previewableDraft(staged);
     const statusLabel =
       staged.status === "applied"
-        ? "Approved · written to workspace"
-        : "Rejected · discarded";
+        ? String(staged.summary || "").startsWith("Keel CLI") ? "Written by Keel Code" : "Approved · written to workspace"
+        : staged.status === "reverted"
+          ? "Undone · change reverted"
+          : "Rejected · discarded";
     const footer = isPending
       ? `<div class="inline-edit-footer">
            <button class="inline-edit-btn reject" ${appState.streaming ? "disabled" : ""} data-edit-reject="${escapeHtml(staged.id)}">${hasDraft ? "Discard" : "Reject"}</button>
@@ -454,7 +456,9 @@ function renderToolOrEditHtml(tool) {
          </div>`
       : `<div class="inline-edit-resolved ${staged.status === "applied" ? "applied" : ""}">
            <span>${statusLabel}</span>
-           <span>${staged.status === "applied" ? "✓" : "×"}</span>
+           ${staged.status === "applied" && staged.diff
+             ? `<button class="inline-edit-btn reject" ${appState.streaming ? "disabled" : ""} data-edit-undo="${escapeHtml(staged.id)}">Undo</button>`
+             : `<span>${staged.status === "applied" ? "✓" : "×"}</span>`}
          </div>`;
 
     return `
@@ -2151,6 +2155,23 @@ function renderViewerOptions() {
     .join("");
 }
 
+/** Reverse an applied change on disk (Keel CLI edits are written directly). */
+async function undoEdit(editId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const sessionId = appState.session.id;
+    const updated = await invoke("undo_staged_edit_cmd", { sessionId, editId });
+    if (appState.session?.id !== sessionId) return;
+    appState.session = updated;
+    await refreshWorkspaceFiles();
+    renderAll();
+    showToast("Change undone.");
+  } catch (err) {
+    showToast(String(err).replace(/^Error:\s*/, ""));
+    if (btn) btn.disabled = false;
+  }
+}
+
 function diffViewCallbacks() {
   const edits = appState.session?.staged_edits || [];
   return {
@@ -2173,6 +2194,7 @@ function diffViewCallbacks() {
         if (btn) btn.disabled = false;
       }
     },
+    onUndo: undoEdit,
     onReject: async (editId, btn) => {
       if (btn) btn.disabled = true;
       try {
@@ -3420,6 +3442,18 @@ function openDiffsModal() {
         };
         actions.appendChild(discBtn);
         actions.appendChild(applyBtn);
+        card.appendChild(actions);
+      } else if (edit.status === "applied" && edit.diff) {
+        const undoBtn = document.createElement("button");
+        undoBtn.className = "btn btn-ghost btn-sm";
+        undoBtn.textContent = "Undo";
+        undoBtn.onclick = async () => {
+          await undoEdit(edit.id, undoBtn);
+          openDiffsModal();
+        };
+        const actions = document.createElement("div");
+        actions.className = "row";
+        actions.appendChild(undoBtn);
         card.appendChild(actions);
       }
       body.appendChild(card);
@@ -4769,6 +4803,13 @@ function wireUi() {
         appState.viewerTab = "preview";
         renderViewerPane();
       }
+      return;
+    }
+    const undoBtn = e.target.closest("[data-edit-undo]");
+    if (undoBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (appState.session) await undoEdit(undoBtn.getAttribute("data-edit-undo"), undoBtn);
       return;
     }
     const approveBtn = e.target.closest("[data-edit-approve]");
