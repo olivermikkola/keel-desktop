@@ -1105,6 +1105,25 @@ pub async fn remove_capability_pack(
     .map_err(|e| e.to_string())?
 }
 
+/// The real window of a connected external llama.cpp server (`/props` n_ctx),
+/// asked once and kept for this app run. The runtime forgets it on restart,
+/// so startup and the next send ask again; `None` when not external or the
+/// server doesn't say (callers keep their fallback).
+pub async fn remember_external_context_size(state: &AppState) -> Option<u32> {
+    let status = state.runtime.lock().await.status();
+    if status.state != "external" {
+        return None;
+    }
+    if status.active_context_size.is_some() {
+        return status.active_context_size;
+    }
+    let url = state.config.lock().await.external_base_url.clone()?;
+    let key = keel_core::remote::load_external_api_key(&state.data_dir, &url);
+    let ctx = keel_core::runtime::probe_external_context_size(&url, key.as_deref()).await?;
+    state.runtime.lock().await.set_external_context_size(ctx);
+    Some(ctx)
+}
+
 #[tauri::command]
 pub async fn set_external_endpoint(
     state: State<'_, AppState>,
@@ -1574,19 +1593,8 @@ pub async fn send_message(
         cfg.clone()
     };
     let mut rt_status = state.runtime.lock().await.status();
-    // An external llama.cpp server remembers its real window (from `/props`)
-    // only for this process lifetime. Re-probe once when it is missing so a
-    // restart does not fall back to 8K before the first connect.
-    if rt_status.state == "external" && rt_status.active_context_size.is_none() {
-        if let Some(url) = cfg.external_base_url.as_deref() {
-            let key = keel_core::remote::load_external_api_key(&state.data_dir, url);
-            if let Some(ctx) =
-                keel_core::runtime::probe_external_context_size(url, key.as_deref()).await
-            {
-                state.runtime.lock().await.set_external_context_size(ctx);
-                rt_status.active_context_size = Some(ctx);
-            }
-        }
+    if rt_status.active_context_size.is_none() {
+        rt_status.active_context_size = remember_external_context_size(&state).await;
     }
     let use_external_harness = cfg.harness_mode != "keel" && session.app_preset == AppPreset::Code;
     let use_keel_cli = use_external_harness && cfg.harness_mode == "keel-cli";

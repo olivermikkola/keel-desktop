@@ -539,6 +539,10 @@ async function init() {
         showToast(`${p.from_name} couldn't start on this computer, so Keel switched to ${p.to_name} automatically.`);
       }
     });
+    await events.listen("keel://runtime-context", async () => {
+      await refreshBootstrap();
+      renderContextMeter();
+    });
     await events.listen("keel://image-job", () => images.onJob());
     await events.listen("keel://video-job", () => images.onVideoJob());
     await events.listen("keel://document-check-progress", (ev) => images.onDocumentCheckProgress(ev.payload));
