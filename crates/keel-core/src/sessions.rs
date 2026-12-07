@@ -197,6 +197,33 @@ pub struct ChatSession {
     pub messages: Vec<UiMessage>,
     pub staged_edits: Vec<StagedEdit>,
     pub updated_at: u64,
+    /// Tools the person allowed "for this chat", kept with the thread so an
+    /// app restart doesn't ask again. Valid only for `allowed_tools_workspace`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools_workspace: Option<String>,
+}
+
+impl ChatSession {
+    /// Tools allowed for this chat, if they were granted for its current folder.
+    pub fn remembered_allowances(&self) -> std::collections::HashSet<String> {
+        if self.allowed_tools_workspace == self.workspace_path {
+            self.allowed_tools.iter().cloned().collect()
+        } else {
+            Default::default()
+        }
+    }
+
+    /// Keep the chat's allowances (for its current folder) with the thread.
+    pub fn remember_allowances(&mut self, tools: &std::collections::HashSet<String>) {
+        let mut tools: Vec<String> = tools.iter().cloned().collect();
+        tools.sort();
+        self.allowed_tools_workspace = (!tools.is_empty())
+            .then(|| self.workspace_path.clone())
+            .flatten();
+        self.allowed_tools = tools;
+    }
 }
 
 impl ChatSession {
@@ -679,6 +706,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn allow_for_this_chat_survives_a_reload_but_not_a_new_folder() {
+        let dir = std::env::temp_dir().join(format!("keel_allow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sess: ChatSession = serde_json::from_value(serde_json::json!({
+            "id": "s-allow", "title": "t", "app_preset": "code",
+            "workspace_path": "/w/a", "messages": [], "staged_edits": [], "updated_at": 1
+        }))
+        .expect("a thread saved before this field existed still loads");
+        assert!(sess.remembered_allowances().is_empty());
+
+        sess.remember_allowances(&["shell".to_string(), "edit_file".to_string()].into());
+        save_session(&dir, &sess).unwrap();
+        let mut back = load_session(&dir, "s-allow").unwrap();
+        let tools = back.remembered_allowances();
+        assert!(
+            tools.contains("shell") && tools.contains("edit_file"),
+            "{tools:?}"
+        );
+
+        // Moving the chat to another folder doesn't carry the allowances along.
+        back.workspace_path = Some("/w/b".into());
+        assert!(back.remembered_allowances().is_empty());
+        back.remember_allowances(&Default::default());
+        assert!(back.allowed_tools.is_empty() && back.allowed_tools_workspace.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn round_trips_config_and_sessions() {
         let dir = std::env::temp_dir().join(format!("keel_sess_test_{}", uuid::Uuid::new_v4()));
         let cfg = DesktopConfig {
@@ -703,6 +758,8 @@ mod tests {
             messages: vec![],
             staged_edits: vec![],
             updated_at: 42,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
         };
         save_session(&dir, &sess).unwrap();
         let list = list_sessions(&dir);
@@ -737,6 +794,8 @@ mod tests {
             }],
             staged_edits: vec![],
             updated_at: 1,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
         };
         save_session(&dir, &session).unwrap();
         let first = list_sessions(&dir);
@@ -795,6 +854,8 @@ mod tests {
                     }],
                     staged_edits: vec![],
                     updated_at: 1,
+                    allowed_tools: Vec::new(),
+                    allowed_tools_workspace: None,
                 }
             };
         save_session(

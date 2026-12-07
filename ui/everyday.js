@@ -141,6 +141,22 @@ export function createEveryday(api) {
         catch (error) { body.querySelector("#thread-error").textContent = String(error); }
       };
       const actions = body.querySelector("#thread-export").parentElement;
+      const allowed = thread.allowed_tools_workspace === thread.workspace_path ? thread.allowed_tools || [] : [];
+      if (allowed.length) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML = `<span class="muted grow">Runs without asking in this chat: <span class="mono">${safe(allowed.join(", "))}</span></span><button id="thread-ask-again" type="button" class="btn btn-sm">Ask again</button>`;
+        actions.before(row);
+        row.querySelector("#thread-ask-again").onclick = async () => {
+          try {
+            state().session = await invoke("clear_chat_allowances", { sessionId: thread.id });
+            row.remove();
+            toast("Keel will ask before running tools in this chat again.");
+          } catch (error) {
+            body.querySelector("#thread-error").textContent = String(error);
+          }
+        };
+      }
       if (thread.app_preset === "code") {
         if (thread.keel_session_log) {
           const showJournal = document.createElement("button");
