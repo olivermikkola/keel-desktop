@@ -402,7 +402,7 @@ pub fn list_audio_packs() -> Vec<AudioPackManifest> {
         AudioPackManifest {
             id: "stt-whisper-base".into(),
             capability: AudioCapability::Stt,
-            display_name: "Speech to text · Whisper base (unpinned)".into(),
+            display_name: "Speech to text · Whisper base (use your own file)".into(),
             min_vram_mib: 1024,
             runner_kind: AudioRunnerKind::AudioStt,
             download_url: Some(WHISPER_BASE_DOWNLOAD_PLACEHOLDER.into()),
@@ -419,7 +419,7 @@ pub fn list_audio_packs() -> Vec<AudioPackManifest> {
         AudioPackManifest {
             id: "tts-local-en".into(),
             capability: AudioCapability::Tts,
-            display_name: "Text to speech · English (stub)".into(),
+            display_name: "Text to speech · English (use your own program)".into(),
             min_vram_mib: 512,
             runner_kind: AudioRunnerKind::AudioTts,
             download_url: None,

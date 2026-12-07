@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantStatus, connectedExternalLocation, createProgressTracker, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
+import { assistantStatus, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
 
 const MB = 1024 * 1024;
 
@@ -196,4 +196,13 @@ test("a setup request from KeelOS Welcome installs only a model guided setup off
   assert.equal(setupChoiceFor(plan, "some-other-model"), null);
   assert.equal(setupChoiceFor({ recommended_model: { id: "bonsai-4b" } }, "bonsai-9b"), null);
   assert.equal(setupChoiceFor(null, null), null);
+});
+
+test("settings don't claim where an external server runs the model", () => {
+  const note = externalRunWhereNote("http://127.0.0.1:8099/v1");
+  assert.match(note, /connected to http:\/\/127\.0\.0\.1:8099\/v1/);
+  assert.match(note, /That app decides/);
+  assert.doesNotMatch(note, /runs on the processor/);
+  assert.match(externalRunWhereNote("<b>x</b>"), /&lt;b&gt;/);
+  assert.match(externalRunWhereNote(""), /your own AI app/);
 });

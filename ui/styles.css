@@ -2449,3 +2449,10 @@ button:focus:not(:focus-visible) {
   0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, 0.35); }
   50% { box-shadow: 0 0 0 5px rgba(255, 107, 107, 0); }
 }
+
+/* What an approval would change (edit old/new, new file content). */
+.approval-preview {
+  max-height: 240px;
+  overflow: auto;
+  border-radius: 8px;
+}

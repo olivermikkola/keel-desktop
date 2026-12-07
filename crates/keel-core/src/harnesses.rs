@@ -968,6 +968,7 @@ where
         .arg("--log")
         .arg(turn.log)
         .args(["--base-url", turn.base_url, "--model", turn.model])
+        .args(["--steps", &CODE_TURN_MAX_STEPS.to_string()])
         .env_remove("KEEL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
         .stdin(Stdio::piped())
@@ -1066,6 +1067,12 @@ const ACP_PROMPT_REQUEST: u64 = 3;
 /// After Stop, how long the CLI gets to finish its cancelled turn.
 const ACP_CANCEL_GRACE: Duration = Duration::from_secs(10);
 
+/// Tool steps one Code turn may take before Keel stops and asks to continue.
+/// The CLI's own ACP default (16) is used up just reading a real repository:
+/// in a stress test Qwen4 spent all 16 on reading and never reached an edit.
+/// Stop and the idle timeout still end a run that loops.
+pub const CODE_TURN_MAX_STEPS: usize = 50;
+
 /// Run one Code turn through `keel --acp` (JSON-RPC 2.0 over stdio): live text,
 /// thoughts, tool calls and diffs as `session/update`, approvals as
 /// `session/request_permission`, Stop as `session/cancel`. The thread's journal
@@ -1100,7 +1107,8 @@ where
         .arg(&root)
         .arg("--log")
         .arg(turn.log)
-        .args(["--base-url", turn.base_url, "--model", turn.model]);
+        .args(["--base-url", turn.base_url, "--model", turn.model])
+        .args(["--steps", &CODE_TURN_MAX_STEPS.to_string()]);
     if let Some(profile) = turn.profile {
         command.args(["--profile", profile]);
     }

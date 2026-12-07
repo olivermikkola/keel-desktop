@@ -76,7 +76,7 @@ export function createWelcome(api) {
         <button id="welcome-skip" class="btn btn-ghost btn-sm" type="button">Not now</button>
       </div>
       <div class="welcome-desktop-foot">${canAutoSetup() ? escapeHtml(sizeLine) : "Automatic setup isn't available on this computer yet. You can still connect an AI you already run."}</div>
-      <div class="welcome-links">${sizeToggle}<button id="welcome-existing" class="text-action" type="button">I already use Ollama or LM Studio</button></div>`;
+      <div class="welcome-links">${sizeToggle}<button id="welcome-existing" class="text-action" type="button">I already use my own AI app</button></div>`;
     body.querySelector("#welcome-start").onclick = start;
     body.querySelector("#welcome-skip").onclick = skip;
     body.querySelector("#welcome-existing").onclick = () => { view = "existing"; render(); };
@@ -146,11 +146,12 @@ export function createWelcome(api) {
   function renderExisting() {
     body.innerHTML = `
       <div class="welcome-eyebrow">USE WHAT YOU HAVE</div>
-      <h1 class="welcome-headline">Connect Ollama or LM Studio.</h1>
-      <p class="welcome-sub">Already running Ollama or LM Studio on this computer? Pick it below — nothing extra is downloaded.</p>
+      <h1 class="welcome-headline">Connect the AI app you already use.</h1>
+      <p class="welcome-sub">Already running Ollama, LM Studio, or a llama.cpp server on this computer? Pick it below — nothing extra is downloaded.</p>
       <div class="row" style="margin-top:4px">
         <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:11434/v1">Ollama</button>
         <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:1234/v1">LM Studio</button>
+        <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:8080/v1">llama.cpp</button>
       </div>
       <label class="welcome-label" for="setup-url">App address</label>
       <input id="setup-url" class="input mono" value="http://127.0.0.1:11434/v1" />
