@@ -1249,7 +1249,11 @@ function renderContextMeter() {
   const pill = els.contextMeterPill;
   const b = appState.bootstrap;
   if (!pill || !b) return;
-  const used = appState.lastContextTokens || estimateSessionTokens(appState.session?.messages || []);
+  // Keel Code (CLI) keeps and compacts its own context and doesn't report usage,
+  // so summing the saved transcript (whole files from tool results) here gave
+  // numbers like "145K / 8.2K" for a turn whose real prompt was ~40K.
+  const cliCode = appState.session?.app_preset === "code" && b.config?.harness_mode === "keel-cli";
+  const used = appState.lastContextTokens || (cliCode ? 0 : estimateSessionTokens(appState.session?.messages || []));
   const meter = formatContextMeter(used, activeContextBudget(b));
   if (!meter) {
     pill.textContent = "";
