@@ -858,7 +858,10 @@ fn staged_edit_from_cli_file_edit(
         diff,
         added_lines: added,
         removed_lines: removed,
-        status: StagedEditStatus::Pending,
+        // The Keel CLI already wrote this change to disk. Recording it as
+        // pending offered "Approve" (which re-applied the diff) and "Reject"
+        // (which left the file changed). It is applied; Undo reverses it.
+        status: StagedEditStatus::Applied,
     }
 }
 
@@ -2885,7 +2888,8 @@ mod tests {
         assert_eq!(edit.path, "src/main.rs");
         assert_eq!(edit.id, "call-edit");
         assert!(edit.diff.contains("println!"), "diff={}", edit.diff);
-        assert_eq!(edit.status, StagedEditStatus::Pending);
+        // Desktop runs the CLI without --shadow, so the file is already written.
+        assert_eq!(edit.status, StagedEditStatus::Applied);
         assert!(edit.added_lines >= 1 && edit.removed_lines >= 1);
     }
 

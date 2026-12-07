@@ -12,6 +12,8 @@
 //!   or `json` (`keel run --json`, the fallback for CLIs from before ACP)
 //! - `KEEL_CHECK_PROFILE` — `minimal` / `standard` / `full` (ACP only)
 //! - `KEEL_CHECK_STOP_AFTER` — press Stop this many seconds in (shows session/cancel)
+//! - `KEEL_CHECK_UNDO` — after the turn, Undo every edit the CLI applied and
+//!   print each file before and after (what the Undo button does)
 use anyhow::{Context, Result};
 use keel_core::agent::{AgentEvent, ApprovalDecision};
 use keel_core::harnesses::{run_keel_acp_turn, run_keel_cli_turn, KeelAcpTurn, KeelCliTurn};
@@ -62,8 +64,19 @@ async fn main() -> Result<()> {
     } else {
         std::mem::forget(stop);
     }
-    let emit = |event: AgentEvent| match event {
+    let staged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let staged_sink = std::sync::Arc::clone(&staged);
+    let emit = move |event: AgentEvent| match event {
         AgentEvent::ContentDelta { text } => eprint!("{text}"),
+        AgentEvent::StagedEditAdded { edit } => {
+            eprintln!(
+                "\n{:7.1}s edit {} recorded as {:?}",
+                started.elapsed().as_secs_f64(),
+                edit.path,
+                edit.status
+            );
+            staged_sink.lock().unwrap().push(edit);
+        }
         AgentEvent::ThinkingDelta { .. } => {}
         other => eprintln!("\n{:7.1}s {other:?}", started.elapsed().as_secs_f64()),
     };
@@ -121,6 +134,19 @@ async fn main() -> Result<()> {
             log.display()
         ),
         Err(error) => anyhow::bail!("FAIL after {seconds:.1}s: {error:#}"),
+    }
+    if std::env::var_os("KEEL_CHECK_UNDO").is_some() {
+        let mut edits = staged.lock().unwrap().clone();
+        for edit in edits.iter_mut().rev() {
+            let file = root.join(&edit.path);
+            let before = std::fs::read_to_string(&file).unwrap_or_default();
+            keel_core::tools::undo_applied_edit(&root, edit)?;
+            let after = std::fs::read_to_string(&file).unwrap_or_default();
+            println!(
+                "undo {} ({:?}):\n--- before undo\n{before}--- after undo\n{after}",
+                edit.path, edit.status
+            );
+        }
     }
     Ok(())
 }

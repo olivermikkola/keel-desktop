@@ -27,7 +27,7 @@ export function renderCodeView(container, fileName, content) {
   container.innerHTML = `<div class="viewer-scroll code-viewer">${linesHtml}</div>`;
 }
 
-export function renderDiffView(container, edit, { edits = [], onSelect, onApprove, onReject } = {}) {
+export function renderDiffView(container, edit, { edits = [], onSelect, onApprove, onReject, onUndo } = {}) {
   if (!edit) {
     container.innerHTML = `<div class="viewer-empty">No staged edits in this session yet. Ask Keel to modify a file to review diffs here.</div>`;
     return;
@@ -44,7 +44,11 @@ export function renderDiffView(container, edit, { edits = [], onSelect, onApprov
   const pendingActions =
     edit.status === "pending" && onApprove && onReject
       ? `<div class="row" style="margin-top:8px"><button id="diff-pane-reject" type="button" class="btn btn-ghost btn-sm">Reject</button><button id="diff-pane-approve" type="button" class="btn btn-primary btn-sm">Approve</button></div>`
-      : "";
+      : edit.status === "applied" && edit.diff && onUndo
+        ? `<div class="row" style="margin-top:8px"><span class="muted grow">Written to the workspace.</span><button id="diff-pane-undo" type="button" class="btn btn-ghost btn-sm">Undo</button></div>`
+        : edit.status === "reverted"
+          ? `<div class="row" style="margin-top:8px"><span class="muted">Undone · change reverted.</span></div>`
+          : "";
   container.innerHTML = `
     <div class="viewer-scroll diff-pane-wrap">
       <div class="diff-pane-head">
@@ -62,6 +66,7 @@ export function renderDiffView(container, edit, { edits = [], onSelect, onApprov
   container.querySelector("#diff-pane-select")?.addEventListener("change", (ev) => onSelect?.(ev.target.value));
   container.querySelector("#diff-pane-approve")?.addEventListener("click", (ev) => onApprove?.(edit.id, ev.target));
   container.querySelector("#diff-pane-reject")?.addEventListener("click", (ev) => onReject?.(edit.id, ev.target));
+  container.querySelector("#diff-pane-undo")?.addEventListener("click", (ev) => onUndo?.(edit.id, ev.target));
 }
 
 const CODE_EXTENSIONS = new Set([

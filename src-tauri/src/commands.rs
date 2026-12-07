@@ -2248,6 +2248,32 @@ pub async fn apply_staged_edit_cmd(
 }
 
 #[tauri::command]
+pub async fn undo_staged_edit_cmd(
+    state: State<'_, AppState>,
+    session_id: String,
+    edit_id: String,
+) -> Result<ChatSession, String> {
+    let _guard = state
+        .turn_lock
+        .try_lock()
+        .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
+    let root = session
+        .active_workspace()
+        .ok_or_else(|| "No workspace folder selected".to_string())?;
+    let edit = session
+        .staged_edits
+        .iter_mut()
+        .find(|e| e.id == edit_id)
+        .ok_or_else(|| "Staged edit not found".to_string())?;
+    keel_core::tools::undo_applied_edit(&root, edit).map_err(|e| format!("{e:#}"))?;
+    session.last_code_test = None;
+    session.updated_at = now_epoch();
+    save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+#[tauri::command]
 pub async fn discard_staged_edit_cmd(
     state: State<'_, AppState>,
     session_id: String,
