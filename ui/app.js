@@ -17,7 +17,7 @@ import {
   voiceSetupHint,
   wavToBase64,
 } from "./voice.js";
-import { assistantStatus, connectedExternalLocation, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
+import { assistantStatus, connectedExternalLocation, externalRunWhereNote, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
 import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
@@ -1699,6 +1699,21 @@ function notifyHiddenReply() {
   }
 }
 
+/**
+ * A run that stops for approval waits until someone answers. If the user is in
+ * another window, tell them; otherwise a long Code run can sit idle unseen.
+ */
+function notifyApprovalNeeded(ev) {
+  try {
+    if (typeof document === "undefined" || document.hasFocus()) return;
+    const what = String(ev?.summary || ev?.command || ev?.tool || ev?.name || "").replace(/\s+/g, " ").trim();
+    const body = what ? `Keel wants to run: ${what.length > 160 ? `${what.slice(0, 157)}…` : what}` : "Keel is waiting for your approval.";
+    invoke("notify_turn_finished", { title: "Approval needed", body }).catch(() => {});
+  } catch {
+    /* notifications are best-effort */
+  }
+}
+
 let voiceRecorder = null;
 let voiceTranscribing = false;
 let readAloudAudio = null;
@@ -1932,6 +1947,7 @@ function handleAgentEvent(ev) {
   } else if (ev.type === "approval_required") {
     els.telemetryLeft.textContent = "Waiting for approval";
     renderApprovalCard(ev);
+    notifyApprovalNeeded(ev);
     if (appState.activeView === "home") renderHomeView();
   } else if (ev.type === "turn_finished") {
     const fromServer = Number(ev.elapsed_secs);
@@ -2675,11 +2691,12 @@ function renderModelsWorkspace() {
       </div>
 
       <details class="card">
-        <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, or local file path)</summary>
+        <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, llama.cpp, or local file path)</summary>
         <div class="row" style="margin-top:8px">
           <span class="muted">Quick fill:</span>
           <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:11434/v1">Ollama</button>
           <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:1234/v1">LM Studio</button>
+          <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:8080/v1">llama.cpp</button>
           ${isRunningExternal ? '<button type="button" id="ws-ext-clear" class="btn btn-ghost btn-sm">Switch back to built-in AI</button>' : ""}
         </div>
         <div class="row">
@@ -3427,6 +3444,14 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       };
     });
     paintSpeed();
+    if (b.runtime?.state === "external") {
+      // Graphics chip vs processor is decided by the user's own AI app, not by Keel.
+      const address = b.runtime.base_url || b.config.external_base_url || "";
+      speedCard.innerHTML = `
+        <strong>Where your AI runs</strong>
+        <p class="muted">${externalRunWhereNote(address)}</p>
+      `;
+    }
     body.appendChild(speedCard);
 
     const checkCard = document.createElement("div");
@@ -3697,12 +3722,12 @@ function openCustomizeModal({ codeSettings = false } = {}) {
             );
             const id = escapeHtml(pack.id);
             return `
-              <div class="row" style="align-items:flex-start;gap:10px;margin-bottom:10px" data-audio-pack="${id}">
-                <div class="grow">
+              <div class="row" style="align-items:flex-start;gap:6px 10px;margin-bottom:12px;flex-wrap:wrap" data-audio-pack="${id}">
+                <div class="grow" style="flex:1 1 14rem;min-width:14rem">
                   <div>${escapeHtml(pack.display_name || pack.id)}</div>
                   <div class="muted" style="font-size:12px">${escapeHtml(kind)} · ${escapeHtml(status)}</div>
                 </div>
-                <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end;flex:0 1 auto">
                   ${
                     pack.installed
                       ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-remove="${id}">Remove</button>`

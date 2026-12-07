@@ -1130,8 +1130,9 @@ pub async fn set_external_endpoint(
             .await
             .map_err(|_| {
                 if keel_core::runtime::is_loopback_url(base_url) {
-                    "Couldn't connect. Make sure Ollama or LM Studio is open and running, then try again."
-                        .to_string()
+                    format!(
+                        "Nothing answered at {base_url}. Make sure your AI app (Ollama, LM Studio, or a llama.cpp server) is running at that address, then try again."
+                    )
                 } else {
                     "Couldn't connect to that server. Check the address, API key, and that you confirmed a remote server."
                         .to_string()
@@ -2112,11 +2113,44 @@ async fn stream_keel_cli(
             Ok(None) => recorder.fail(
                 "Code run stopped. Your partial answer and any approved changes have been kept.",
             ),
-            Err(error) => recorder.fail(&format!("Could not finish this Code run: {error}")),
+            Err(error) => recorder.fail(&code_run_failure_text(&error.to_string())),
         }
     }
     .map_err(|error| error.to_string())?;
     Ok(recorder.session)
+}
+
+/// Plain words for a failed Code run. When the model server stopped answering
+/// (shut down, restarted, or not running), say so and point at Continue instead
+/// of pasting the raw HTTP error and JSON body into the reply.
+fn code_run_failure_text(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let server_gone = [
+        "connection refused",
+        "error sending request",
+        "shutting down",
+        "status code 502",
+        "status code 503",
+        "connection reset",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if !server_gone {
+        return format!("Could not finish this Code run: {error}");
+    }
+    let said = error
+        .split("\"message\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(|message| format!(" (it said: {message})"))
+        .unwrap_or_default();
+    format!(
+        "Your AI server stopped answering, so this Code run couldn't finish{said}. \
+         Check that it is running, then press Continue to pick up where it left off."
+    )
 }
 
 /// Small models sometimes end a Code run with an empty final message after
@@ -4010,7 +4044,39 @@ mod audio_prepare_pack_vram_wiring {
 
 #[cfg(test)]
 mod keel_cli_reply {
-    use super::keel_cli_final_content;
+    use super::{code_run_failure_text, keel_cli_final_content};
+
+    #[test]
+    fn a_stopped_server_reads_as_plain_words_not_json() {
+        // The exact error a Code run got when the llama.cpp server was stopped mid-turn.
+        let raw = r#"provider request failed: http://127.0.0.1:8099/v1/chat/completions: status code 503: {"error":{"code":503,"message":"server is shutting down","type":"unavailable_error"}}"#;
+        let text = code_run_failure_text(raw);
+        assert!(
+            text.starts_with("Your AI server stopped answering"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(it said: server is shutting down)"),
+            "{text}"
+        );
+        assert!(text.contains("press Continue"), "{text}");
+        assert!(!text.contains('{'), "{text}");
+
+        let refused = code_run_failure_text("error sending request for url (http://127.0.0.1:8099/v1/chat/completions): connection refused");
+        assert!(
+            refused.starts_with("Your AI server stopped answering"),
+            "{refused}"
+        );
+        assert!(!refused.contains("it said"), "{refused}");
+    }
+
+    #[test]
+    fn other_code_run_failures_keep_their_detail() {
+        assert_eq!(
+            code_run_failure_text("tool `shell` failed: exit 2"),
+            "Could not finish this Code run: tool `shell` failed: exit 2"
+        );
+    }
 
     #[test]
     fn keel_cli_final_content_never_blanks_a_streamed_reply() {

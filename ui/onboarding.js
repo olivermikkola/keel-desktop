@@ -227,6 +227,19 @@ export function connectedExternalLocation(runtime) {
   return modelLocation(runtime);
 }
 
+/**
+ * Settings copy while Keel is connected to the user's own AI app: the graphics
+ * chip / processor choice belongs to that app, so don't claim where it runs.
+ */
+export function externalRunWhereNote(address) {
+  const where = String(address || "").trim() || "your own AI app";
+  return `Keel is connected to ${escapeText(where)}. That app decides whether the model uses the graphics chip or the processor. These choices come back when Keel runs its own model.`;
+}
+
+function escapeText(value) {
+  return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+}
+
 export function serverDataNotice(address) {
   return isRemoteModelServer(address)
     ? `${connectedExternalLocation({ state: "external", base_url: address })}. Keel sends prompts and relevant files to this server.`
