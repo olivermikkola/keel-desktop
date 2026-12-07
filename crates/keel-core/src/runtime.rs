@@ -636,48 +636,121 @@ pub async fn probe_openai_models_with_auth(
     Ok(ids)
 }
 
-/// Reads `default_generation_settings.n_ctx` from a llama.cpp server's
-/// `/props` endpoint, which reports the real context window the server booted
-/// with (`-c`). Returns `None` for any other provider or on any error, so the
-/// caller keeps its fallback. `base_url` is the OpenAI-compatible root
-/// (`…/v1`); llama.cpp exposes `/props` at the server root.
-pub async fn probe_external_context_size(base_url: &str, api_key: Option<&str>) -> Option<u32> {
+/// The context window an external server is really running the model with,
+/// asked the way each app reports it: llama.cpp `/props` (`n_ctx`, the `-c`
+/// it booted with), Ollama `/api/ps` (`context_length` of the loaded model)
+/// and LM Studio `/api/v1/models` (`loaded_instances[].config.context_length`).
+/// `None` when none of them says (e.g. the model isn't loaded yet), so the
+/// caller keeps its fallback and can ask again later. `base_url` is the
+/// OpenAI-compatible root (`…/v1`); these endpoints live at the server root.
+pub async fn probe_external_context_size(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> Option<u32> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let props = props_url(&parsed);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let mut request = client.get(props);
-    if let Some(auth) = crate::remote::bearer_authorization(api_key) {
-        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    let get = |path: &'static str| {
+        let mut request = client.get(root_url(&parsed, path));
+        if let Some(auth) = crate::remote::bearer_authorization(api_key) {
+            request = request.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        async move {
+            request
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .text()
+                .await
+                .ok()
+        }
+    };
+    let model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default");
+    if let Some(ctx) = get("/props").await.and_then(|b| parse_llama_n_ctx(&b)) {
+        return Some(ctx);
     }
-    let body = request
-        .send()
+    if let Some(ctx) = get("/api/ps")
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
+        .and_then(|b| parse_ollama_ps_ctx(&b, model))
+    {
+        return Some(ctx);
+    }
+    get("/api/v1/models")
         .await
-        .ok()?;
-    parse_llama_n_ctx(&body)
+        .and_then(|b| parse_lmstudio_loaded_ctx(&b, model))
 }
 
-/// llama.cpp serves `/props` at the server root, not under the `/v1` prefix.
-/// Keeping the parsed URL (rather than rebuilding it from the host) keeps IPv6
-/// brackets, ports and userinfo intact.
-fn props_url(base: &reqwest::Url) -> reqwest::Url {
+/// A path at the server root (not under `/v1`). Keeping the parsed URL rather
+/// than rebuilding it from the host keeps IPv6 brackets, ports and userinfo.
+fn root_url(base: &reqwest::Url, path: &str) -> reqwest::Url {
     let mut url = base.clone();
-    url.set_path("/props");
+    url.set_path(path);
     url.set_query(None);
     url.set_fragment(None);
     url
+}
+
+fn positive_ctx(value: Option<&serde_json::Value>) -> Option<u32> {
+    u32::try_from(value?.as_u64()?).ok().filter(|ctx| *ctx > 0)
+}
+
+/// Ollama `/api/ps`: the running window of the chosen model, or of the only
+/// loaded one when no model is named. Not loaded → `None`.
+pub fn parse_ollama_ps_ctx(json: &str, model: Option<&str>) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let models = val.get("models")?.as_array()?;
+    let entry = match model {
+        Some(name) => models.iter().find(|m| {
+            m.get("name").and_then(|v| v.as_str()) == Some(name)
+                || m.get("model").and_then(|v| v.as_str()) == Some(name)
+        })?,
+        None if models.len() == 1 => &models[0],
+        None => return None,
+    };
+    positive_ctx(entry.get("context_length"))
+}
+
+/// LM Studio `/api/v1/models`: the loaded instance's `config.context_length`
+/// for the chosen model (matched on `key` or instance `id`), or for the only
+/// loaded model when none is named. `max_context_length` is the model's
+/// ceiling, not what it runs with, so it is not used.
+pub fn parse_lmstudio_loaded_ctx(json: &str, model: Option<&str>) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let loaded: Vec<&serde_json::Value> = val
+        .get("models")?
+        .as_array()?
+        .iter()
+        .flat_map(|m| {
+            let key = m.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+            m.get("loaded_instances")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(move |instance| (key, instance))
+        })
+        .filter(|(key, instance)| {
+            model.is_none_or(|name| {
+                *key == name || instance.get("id").and_then(|v| v.as_str()) == Some(name)
+            })
+        })
+        .map(|(_, instance)| instance)
+        .collect();
+    if model.is_none() && loaded.len() != 1 {
+        return None;
+    }
+    positive_ctx(loaded.first()?.get("config")?.get("context_length"))
 }
 
 /// Pulls a positive `n_ctx` out of a `/props` (or `/v1/props`) JSON body.
@@ -852,8 +925,43 @@ mod tests {
     }
 
     #[test]
+    fn ollama_reports_the_loaded_models_running_window() {
+        // Real /api/ps from Ollama 0.32 after a /v1/chat/completions call.
+        let ps = r#"{"models":[{"name":"qwen2.5:1.5b","model":"qwen2.5:1.5b","size":1169980128,"details":{"family":"qwen2"},"size_vram":0,"context_length":4096}]}"#;
+        assert_eq!(parse_ollama_ps_ctx(ps, Some("qwen2.5:1.5b")), Some(4096));
+        assert_eq!(parse_ollama_ps_ctx(ps, None), Some(4096));
+        // Another model loaded, or nothing loaded yet: don't guess.
+        assert_eq!(parse_ollama_ps_ctx(ps, Some("llama3:8b")), None);
+        assert_eq!(parse_ollama_ps_ctx(r#"{"models":[]}"#, None), None);
+        assert_eq!(
+            parse_ollama_ps_ctx(r#"{"default_generation_settings":{}}"#, None),
+            None
+        );
+    }
+
+    #[test]
+    fn lm_studio_reports_the_loaded_instances_window_not_the_maximum() {
+        // Shape from LM Studio's documented GET /api/v1/models (0.4+).
+        let models = r#"{"models":[
+            {"type":"llm","key":"google/gemma-4-26b-a4b","loaded_instances":[{"id":"google/gemma-4-26b-a4b","config":{"context_length":4096,"parallel":4}}],"max_context_length":262144},
+            {"type":"llm","key":"deepseek-r1","loaded_instances":[],"max_context_length":131072}]}"#;
+        assert_eq!(
+            parse_lmstudio_loaded_ctx(models, Some("google/gemma-4-26b-a4b")),
+            Some(4096)
+        );
+        assert_eq!(parse_lmstudio_loaded_ctx(models, None), Some(4096));
+        assert_eq!(parse_lmstudio_loaded_ctx(models, Some("deepseek-r1")), None);
+        // An Ollama or llama.cpp body is not mistaken for LM Studio.
+        assert_eq!(
+            parse_lmstudio_loaded_ctx(r#"{"models":[{"name":"x","context_length":4096}]}"#, None),
+            None
+        );
+    }
+
+    #[test]
     fn props_url_is_the_server_root_for_any_host() {
-        let props = |base: &str| props_url(&reqwest::Url::parse(base).unwrap()).to_string();
+        let props =
+            |base: &str| root_url(&reqwest::Url::parse(base).unwrap(), "/props").to_string();
         assert_eq!(
             props("http://127.0.0.1:8099/v1"),
             "http://127.0.0.1:8099/props"
@@ -884,7 +992,7 @@ mod tests {
             let _ = socket.write_all(response.as_bytes()).await;
             request
         });
-        let ctx = probe_external_context_size(&format!("http://{addr}/v1"), None)
+        let ctx = probe_external_context_size(&format!("http://{addr}/v1"), None, None)
             .await
             .expect("llama-server answers /props");
         assert_eq!(ctx, 131072);
@@ -903,7 +1011,7 @@ mod tests {
         assert_eq!(runtime.status().active_context_size, None);
         // Nothing reachable on port 9: the probe must answer None, not an error.
         assert_eq!(
-            probe_external_context_size("http://127.0.0.1:9/v1", None).await,
+            probe_external_context_size("http://127.0.0.1:9/v1", None, None).await,
             None
         );
         runtime.set_external_context_size(131072);
