@@ -32,14 +32,23 @@ pub fn sanitize_process_env() {
     if !is_appimage() {
         return;
     }
-    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-    for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"] {
-        std::env::remove_var(key);
-    }
-    let Some(appdir) = appdir else {
+    let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) else {
+        // Nothing to tell the AppImage's entries apart by: drop the variables
+        // that make host programs load bundled code.
+        for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"] {
+            std::env::remove_var(key);
+        }
         return;
     };
-    for key in ["PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS"] {
+    // AppRun prepends its own entries; whatever the user had (a ROCm/CUDA
+    // LD_LIBRARY_PATH, their PYTHONPATH) stays for the programs Keel runs.
+    for key in [
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PATH",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
+    ] {
         let Some(existing) = std::env::var_os(key) else {
             continue;
         };
@@ -48,6 +57,31 @@ pub fn sanitize_process_env() {
             None => std::env::remove_var(key),
         }
     }
+    if let Some(preload) = std::env::var_os("LD_PRELOAD") {
+        match strip_preload_entries(&preload, &appdir) {
+            Some(kept) => std::env::set_var("LD_PRELOAD", kept),
+            None => std::env::remove_var("LD_PRELOAD"),
+        }
+    }
+    if std::env::var_os("PYTHONHOME")
+        .is_some_and(|home| is_appimage_path(Path::new(&home), &appdir))
+    {
+        std::env::remove_var("PYTHONHOME");
+    }
+}
+
+fn is_appimage_path(entry: &Path, appdir: &Path) -> bool {
+    entry.starts_with(appdir) || entry.components().any(is_mount_component)
+}
+
+/// `LD_PRELOAD` separates entries with spaces or colons.
+fn strip_preload_entries(value: &OsStr, appdir: &Path) -> Option<OsString> {
+    let text = value.to_string_lossy();
+    let kept: Vec<&str> = text
+        .split([' ', ':'])
+        .filter(|entry| !entry.is_empty() && !is_appimage_path(Path::new(entry), appdir))
+        .collect();
+    (!kept.is_empty()).then(|| OsString::from(kept.join(" ")))
 }
 
 /// Drops the entries a mounted AppImage contributed to a `:`-separated path
@@ -55,8 +89,7 @@ pub fn sanitize_process_env() {
 fn strip_appdir_entries(value: &OsStr, appdir: &Path) -> Option<OsString> {
     let kept: Vec<PathBuf> = std::env::split_paths(value)
         .filter(|entry| !entry.as_os_str().is_empty())
-        .filter(|entry| !entry.starts_with(appdir))
-        .filter(|entry| !entry.components().any(is_mount_component))
+        .filter(|entry| !is_appimage_path(entry, appdir))
         .collect();
     if kept.is_empty() {
         None
@@ -98,6 +131,31 @@ mod tests {
         assert_eq!(
             strip_appdir_entries(path, appdir),
             Some(OsString::from("/usr/bin"))
+        );
+    }
+
+    #[test]
+    fn the_users_own_library_and_preload_entries_survive() {
+        // AppRun prepends its dirs to whatever LD_LIBRARY_PATH the user had.
+        let appdir = Path::new("/tmp/.mount_Keel-DJnijIk");
+        let ld = OsStr::new(
+            "/tmp/.mount_Keel-DJnijIk/usr/lib/:/tmp/.mount_Keel-DJnijIk/usr/lib/x86_64-linux-gnu/:/opt/rocm/lib",
+        );
+        assert_eq!(
+            strip_appdir_entries(ld, appdir),
+            Some(OsString::from("/opt/rocm/lib"))
+        );
+        let preload = OsStr::new("/tmp/.mount_Keel-DJnijIk/usr/lib/libhook.so /usr/lib/libmine.so");
+        assert_eq!(
+            strip_preload_entries(preload, appdir),
+            Some(OsString::from("/usr/lib/libmine.so"))
+        );
+        assert_eq!(
+            strip_preload_entries(
+                OsStr::new("/tmp/.mount_Keel-DJnijIk/usr/lib/libhook.so"),
+                appdir
+            ),
+            None
         );
     }
 

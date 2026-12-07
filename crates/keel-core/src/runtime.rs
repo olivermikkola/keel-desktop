@@ -695,6 +695,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_bare_program_name_adds_no_empty_library_entry() {
+        assert_eq!(runner_ld_library_path(Path::new("lspci")), None);
+        let full = runner_ld_library_path(Path::new("/opt/keel/llama-server")).unwrap();
+        assert!(full.to_string_lossy().starts_with("/opt/keel"), "{full:?}");
+    }
+
+    #[test]
     fn the_same_launch_stays_loaded_and_a_new_placement_does_not() {
         let current = LoadedLaunch {
             model_id: "bonsai-4b".into(),
@@ -926,7 +934,9 @@ fn reserve_port(preferred: u16) -> std::io::Result<std::net::TcpListener> {
 
 #[cfg(target_os = "linux")]
 fn runner_ld_library_path(bin: &Path) -> Option<std::ffi::OsString> {
-    let dir = bin.parent()?;
+    // A bare name (`lspci`) has an empty parent; an empty LD_LIBRARY_PATH
+    // entry means "the current directory", so leave it out.
+    let dir = bin.parent().filter(|dir| !dir.as_os_str().is_empty())?;
     let mut paths = vec![dir.to_path_buf()];
     if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
         paths.extend(std::env::split_paths(&existing));
