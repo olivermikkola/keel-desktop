@@ -71,7 +71,16 @@ impl CodeCheckout {
 
     /// Include new, changed and removed tracked content by staging only in the detached worktree.
     pub fn review(&self) -> Result<CodePatch> {
-        run(&self.isolated, ["add", "--all", "--"])?;
+        run(
+            &self.isolated,
+            [
+                "add",
+                "--all",
+                "--",
+                ".",
+                crate::publish::KEEL_STATE_EXCLUDE,
+            ],
+        )?;
         let paths = text(
             &self.isolated,
             [
