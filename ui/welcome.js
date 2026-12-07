@@ -76,7 +76,7 @@ export function createWelcome(api) {
         <button id="welcome-skip" class="btn btn-ghost btn-sm" type="button">Not now</button>
       </div>
       <div class="welcome-desktop-foot">${canAutoSetup() ? escapeHtml(sizeLine) : "Automatic setup isn't available on this computer yet. You can still connect an AI you already run."}</div>
-      <div class="welcome-links">${sizeToggle}<button id="welcome-existing" class="text-action" type="button">I already use Ollama, LM Studio, or llama.cpp</button></div>`;
+      <div class="welcome-links">${sizeToggle}<button id="welcome-existing" class="text-action" type="button">I already use my own AI app</button></div>`;
     body.querySelector("#welcome-start").onclick = start;
     body.querySelector("#welcome-skip").onclick = skip;
     body.querySelector("#welcome-existing").onclick = () => { view = "existing"; render(); };
