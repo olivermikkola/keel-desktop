@@ -870,9 +870,14 @@ fn make_scene(
     let image_path = image
         .as_deref()
         .map(str::trim)
-        .filter(|s| is_media_path(s))
+        .filter(|s| !s.is_empty())
         .with_context(|| image_hint(scene_no))?
         .to_string();
+    if !is_media_path(&image_path) {
+        bail!(
+            "Scene {scene_no}'s image `{image_path}` can't be used. It must be a relative workspace photo (.png/.jpg/.webp) or clip (.mp4/.mov/.webm)."
+        );
+    }
     let narration = say
         .unwrap_or_default()
         .split_whitespace()
@@ -1888,6 +1893,15 @@ mod tests {
             .to_string();
         assert!(err.contains("Scene 1"), "{err}");
         assert!(err.contains("`image:`"), "{err}");
+
+        // An image that is there but unusable says so, instead of "no image".
+        let err = parse_scenes("image: a.png\nsay: One.\n\nimage: logo.gif\nsay: Two.")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Scene 2's image `logo.gif` can't be used"),
+            "{err}"
+        );
     }
 
     #[test]
