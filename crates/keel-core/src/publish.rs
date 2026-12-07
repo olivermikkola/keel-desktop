@@ -56,6 +56,7 @@ pub fn inspect_repo(folder: &Path) -> Result<PublishStatus> {
         .lines()
         .filter(|line| line.len() > 3)
         .map(|line| line[3..].trim().to_owned())
+        .filter(|path| !is_keel_state(path))
         .collect();
     let remote_name = text(&root, ["remote"]).ok().and_then(|out| {
         let names: Vec<_> = out
@@ -94,6 +95,17 @@ pub fn inspect_repo(folder: &Path) -> Result<PublishStatus> {
         gh_available,
         gh_authenticated,
     })
+}
+
+/// Keel Code keeps per-project state (session recordings with the whole
+/// conversation, a file tree cache) in `.keel/` at the project root. It is
+/// never part of the user's change, so publishing must not commit it.
+pub const KEEL_STATE_DIR: &str = ".keel";
+pub const KEEL_STATE_EXCLUDE: &str = ":(exclude).keel";
+
+pub fn is_keel_state(path: &str) -> bool {
+    let path = path.trim_matches('"');
+    path == KEEL_STATE_DIR || path.starts_with(".keel/")
 }
 
 pub fn publish_changes(
@@ -157,7 +169,7 @@ pub fn publish_changes(
 
     if !status.dirty_files.is_empty() {
         if scoped.is_empty() {
-            run(&root, ["add", "--all", "--"])?;
+            run(&root, ["add", "--all", "--", ".", KEEL_STATE_EXCLUDE])?;
         } else {
             let mut add_args: Vec<&OsStr> = vec![
                 OsStr::new("--literal-pathspecs"),
@@ -411,6 +423,55 @@ mod tests {
             "fatal: unable to access 'https://tok:ghp_secret@github.com/o/r.git/'"
         )
         .contains("ghp_secret"));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn publishing_a_keel_cli_run_never_commits_its_session_recordings() {
+        // Code mode on the Keel CLI writes files directly, so no applied-patch
+        // file list reaches publish and it stages the whole tree. Keel Code also
+        // leaves `.keel/recordings/*.keelrec` (the full conversation) in the repo.
+        let scratch =
+            std::env::temp_dir().join(format!("keel-publish-keel-dir-{}", uuid::Uuid::new_v4()));
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, ["init", "-q"]).unwrap();
+        run(&repo, ["config", "user.name", "Keel Test"]).unwrap();
+        run(&repo, ["config", "user.email", "test@example.invalid"]).unwrap();
+        run(&repo, ["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        run(&repo, ["add", "--all"]).unwrap();
+        run(&repo, ["commit", "-qm", "Initial"]).unwrap();
+
+        std::fs::write(repo.join("app.txt"), "v2\n").unwrap();
+        std::fs::create_dir_all(repo.join(".keel/recordings")).unwrap();
+        std::fs::write(
+            repo.join(".keel/recordings/session-1.keelrec"),
+            "{\"role\":\"user\",\"content\":\"private prompt\"}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".keel/tree.json"), "{}").unwrap();
+
+        let status = inspect_repo(&repo).unwrap();
+        assert_eq!(status.dirty_files, vec!["app.txt"]);
+
+        let plan = PublishPlan {
+            branch_name: "fix/v2".into(),
+            commit_message: "Update app to v2".into(),
+            pr_title: "Update app to v2".into(),
+            pr_body: String::new(),
+            push_remote: false,
+            open_pr: false,
+            files: Vec::new(),
+        };
+        publish_changes(&repo, &plan, Some(true)).unwrap();
+        let committed = text(&repo, ["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(committed.trim(), "app.txt");
+        assert!(repo.join(".keel/recordings/session-1.keelrec").exists());
+
+        // Only Keel state changed: nothing to publish.
+        std::fs::write(repo.join(".keel/tree.json"), "{\"v\":2}").unwrap();
+        assert!(inspect_repo(&repo).unwrap().dirty_files.is_empty());
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }
