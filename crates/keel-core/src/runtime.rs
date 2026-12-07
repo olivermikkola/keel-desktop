@@ -267,6 +267,15 @@ impl RuntimeManager {
         self.loaded = None;
     }
 
+    /// Records the real context window an external llama.cpp server reported
+    /// via `/props` (`n_ctx`), so budgeting and the footer stop assuming 8K.
+    /// `None` keeps whatever the probe left (nothing), and callers fall back.
+    pub fn set_external_context_size(&mut self, ctx: u32) {
+        if ctx > 0 {
+            self.active_context_size = Some(ctx);
+        }
+    }
+
     pub fn is_managed(&self) -> bool {
         self.child.is_some()
     }
@@ -627,6 +636,60 @@ pub async fn probe_openai_models_with_auth(
     Ok(ids)
 }
 
+/// Reads `default_generation_settings.n_ctx` from a llama.cpp server's
+/// `/props` endpoint, which reports the real context window the server booted
+/// with (`-c`). Returns `None` for any other provider or on any error, so the
+/// caller keeps its fallback. `base_url` is the OpenAI-compatible root
+/// (`…/v1`); llama.cpp exposes `/props` at the server root.
+pub async fn probe_external_context_size(base_url: &str, api_key: Option<&str>) -> Option<u32> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let props = props_url(&parsed);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let mut request = client.get(props);
+    if let Some(auth) = crate::remote::bearer_authorization(api_key) {
+        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    }
+    let body = request
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    parse_llama_n_ctx(&body)
+}
+
+/// llama.cpp serves `/props` at the server root, not under the `/v1` prefix.
+/// Keeping the parsed URL (rather than rebuilding it from the host) keeps IPv6
+/// brackets, ports and userinfo intact.
+fn props_url(base: &reqwest::Url) -> reqwest::Url {
+    let mut url = base.clone();
+    url.set_path("/props");
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+/// Pulls a positive `n_ctx` out of a `/props` (or `/v1/props`) JSON body.
+pub fn parse_llama_n_ctx(json: &str) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let n_ctx = val
+        .get("default_generation_settings")?
+        .get("n_ctx")?
+        .as_u64()?;
+    u32::try_from(n_ctx).ok().filter(|ctx| *ctx > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +828,89 @@ mod tests {
         assert_eq!(runtime.base_url, "http://127.0.0.1:8080/v1");
         runtime.stop_sync();
         assert_eq!(runtime.status().state, "stopped");
+    }
+
+    #[test]
+    fn n_ctx_comes_from_props_default_generation_settings() {
+        assert_eq!(
+            parse_llama_n_ctx(
+                r#"{"default_generation_settings":{"n_ctx":131072,"model":"x"}}"
+            ),
+            Some(131072)
+        );
+        // Missing field, zero, or a non-llama.cpp body all mean "server didn't say".
+        assert_eq!(parse_llama_n_ctx(r#"{"default_generation_settings":{}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_llama_n_ctx(r#"{"default_generation_settings":{"n_ctx":0}}"#),
+            None
+        );
+        assert_eq!(parse_llama_n_ctx(r#"{"data":[]}"#), None);
+        assert_eq!(parse_llama_n_ctx("not json"), None);
+    }
+
+    #[test]
+    fn props_url_is_the_server_root_for_any_host() {
+        let props = |base: &str| props_url(&reqwest::Url::parse(base).unwrap()).to_string();
+        assert_eq!(
+            props("http://127.0.0.1:8099/v1"),
+            "http://127.0.0.1:8099/props"
+        );
+        assert_eq!(props("http://[::1]:8080/v1/"), "http://[::1]:8080/props");
+        assert_eq!(
+            props("https://ai.example.com/v1?x=1"),
+            "https://ai.example.com/props"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_llama_server_props_reports_its_real_context_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"default_generation_settings":{"n_ctx":131072}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            request
+        });
+        let ctx = probe_external_context_size(&format!("http://{addr}/v1"), None)
+            .await
+            .expect("llama-server answers /props");
+        assert_eq!(ctx, 131072);
+        let request = server.await.unwrap();
+        // /props lives at the server root, not under the OpenAI-compatible /v1 prefix.
+        assert!(
+            request.starts_with("GET /props"),
+            "unexpected request: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_context_probe_stays_silent_for_a_server_that_does_not_say() {
+        let mut runtime = RuntimeManager::new(18180);
+        runtime.set_external_url("http://127.0.0.1:9/v1", Some("remote".into()));
+        assert_eq!(runtime.status().active_context_size, None);
+        // Nothing reachable on port 9: the probe must answer None, not an error.
+        assert_eq!(
+            probe_external_context_size("http://127.0.0.1:9/v1", None).await,
+            None
+        );
+        runtime.set_external_context_size(131072);
+        assert_eq!(runtime.status().active_context_size, Some(131072));
+        // A non-positive report never overwrites a good answer.
+        runtime.set_external_context_size(0);
+        assert_eq!(runtime.status().active_context_size, Some(131072));
     }
 }
 

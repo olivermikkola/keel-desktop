@@ -12,7 +12,7 @@ use keel_core::runtime::RuntimeManager;
 use keel_core::sessions::{default_config_dir, default_data_dir, load_config};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tauri::{Listener, Manager, RunEvent};
+use tauri::{Emitter, Listener, Manager, RunEvent};
 use tokio::sync::Mutex;
 
 /// Tray entry point. Kept out of the builder chain so a headless smoke run can
@@ -397,6 +397,20 @@ fn main() {
                         }
                     });
                 }
+            }
+            if !ui_smoke {
+                // A saved external llama.cpp server: learn its real context
+                // window now, so the footer isn't 8K until the first message.
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<crate::commands::AppState>();
+                    if crate::commands::remember_external_context_size(&state)
+                        .await
+                        .is_some()
+                    {
+                        let _ = handle.emit("keel://runtime-context", ());
+                    }
+                });
             }
             let lan_bg = Arc::clone(&lan_for_setup);
             let pin_init = lan_pin.clone();

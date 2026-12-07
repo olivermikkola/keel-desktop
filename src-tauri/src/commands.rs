@@ -1105,6 +1105,25 @@ pub async fn remove_capability_pack(
     .map_err(|e| e.to_string())?
 }
 
+/// The real window of a connected external llama.cpp server (`/props` n_ctx),
+/// asked once and kept for this app run. The runtime forgets it on restart,
+/// so startup and the next send ask again; `None` when not external or the
+/// server doesn't say (callers keep their fallback).
+pub async fn remember_external_context_size(state: &AppState) -> Option<u32> {
+    let status = state.runtime.lock().await.status();
+    if status.state != "external" {
+        return None;
+    }
+    if status.active_context_size.is_some() {
+        return status.active_context_size;
+    }
+    let url = state.config.lock().await.external_base_url.clone()?;
+    let key = keel_core::remote::load_external_api_key(&state.data_dir, &url);
+    let ctx = keel_core::runtime::probe_external_context_size(&url, key.as_deref()).await?;
+    state.runtime.lock().await.set_external_context_size(ctx);
+    Some(ctx)
+}
+
 #[tauri::command]
 pub async fn set_external_endpoint(
     state: State<'_, AppState>,
@@ -1162,6 +1181,13 @@ pub async fn set_external_endpoint(
     }
     *cfg = updated;
     rt.set_external_url(base_url, Some(chosen));
+    // Ask a llama.cpp server for its real context window (`-c`) so external
+    // models budget against 128K instead of the 8K catalog fallback.
+    if let Some(ctx) =
+        keel_core::runtime::probe_external_context_size(base_url, key_for_request.as_deref()).await
+    {
+        rt.set_external_context_size(ctx);
+    }
     let status = rt.status();
     Ok(status)
 }
@@ -1567,6 +1593,9 @@ pub async fn send_message(
         cfg.clone()
     };
     let mut rt_status = state.runtime.lock().await.status();
+    if rt_status.active_context_size.is_none() {
+        rt_status.active_context_size = remember_external_context_size(&state).await;
+    }
     let use_external_harness = cfg.harness_mode != "keel" && session.app_preset == AppPreset::Code;
     let use_keel_cli = use_external_harness && cfg.harness_mode == "keel-cli";
     if session.app_preset != AppPreset::Chat && session.workspace_path.is_none() {
@@ -1730,25 +1759,18 @@ pub async fn send_message(
 
     let ram_gb = keel_core::setup::system_ram_gb();
     let catalog = list_models(&state.data_dir, &cfg.custom_model_paths);
-    let configured_ctx = catalog
-        .iter()
-        .find(|m| m.id == model_name)
-        .map(|m| {
-            keel_core::setup::effective_context_size(m.context_size, cfg.context_window, ram_gb)
-                as usize
-        })
-        .unwrap_or_else(|| {
-            keel_core::setup::effective_context_size(8192, cfg.context_window, ram_gb) as usize
-        });
-    // When running our managed llama-server, always budget against the actual -c window it booted with.
-    let context_size = if rt_status.state == "running" {
-        rt_status
-            .active_context_size
-            .map(|c| c as usize)
-            .unwrap_or(configured_ctx)
-    } else {
-        configured_ctx
-    };
+    let catalog_ctx = catalog.iter().find(|m| m.id == model_name).map(|m| {
+        keel_core::setup::effective_context_size(m.context_size, cfg.context_window, ram_gb)
+            as usize
+    });
+    // When our managed llama-server or an external server reports its real
+    // window (the -c context, or `/props` n_ctx), always budget against that.
+    // An off-catalog external model keeps the 8K fallback only when the server
+    // never said; never a hard 8192 that ignores the Settings window.
+    let reported_ctx = rt_status.active_context_size.map(|c| c as usize);
+    let context_size = reported_ctx.or(catalog_ctx).unwrap_or_else(|| {
+        keel_core::setup::effective_context_size(8192, cfg.context_window, ram_gb) as usize
+    });
 
     let ws_path = if session.app_preset == AppPreset::Chat {
         None
@@ -2302,6 +2324,16 @@ pub struct CustomizeUpdate {
     pub code_profile: Option<String>,
 }
 
+/// The Settings UI offers 0 (Auto) and 4K–128K. Keep every offered window as
+/// chosen, only bounding out-of-range values to the UI's own limits.
+fn canonical_context_window(ctx: u32) -> u32 {
+    if ctx == 0 {
+        0
+    } else {
+        ctx.clamp(2048, 131_072)
+    }
+}
+
 #[tauri::command]
 pub async fn save_customize_settings(
     state: State<'_, AppState>,
@@ -2314,7 +2346,7 @@ pub async fn save_customize_settings(
     cfg.harness_pinned = true;
     cfg.llama_server_path = update.llama_server_path.filter(|s| !s.trim().is_empty());
     if let Some(ctx) = update.context_window {
-        cfg.context_window = if ctx == 0 { 0 } else { ctx.clamp(2048, 32768) };
+        cfg.context_window = canonical_context_window(ctx);
     }
     if let Some(run_where) = update.run_where {
         cfg.run_where = keel_core::hardware::canonical_run_where(&run_where);
@@ -4098,5 +4130,24 @@ mod keel_cli_reply {
             "Fixed calc.py."
         );
         assert!(keel_cli_final_content(String::new(), "").contains("without a written answer"));
+    }
+}
+
+#[cfg(test)]
+mod context_window_settings {
+    use super::canonical_context_window;
+
+    /// The Settings UI offers 4K–128K plus Auto (0). Saving must never clamp
+    /// a chosen window below what the UI offers, or 64K/128K silently become 32K.
+    #[test]
+    fn settings_window_survives_round_trip_up_to_the_largest_option() {
+        assert_eq!(canonical_context_window(0), 0);
+        assert_eq!(canonical_context_window(4096), 4096);
+        assert_eq!(canonical_context_window(32768), 32768);
+        assert_eq!(canonical_context_window(65536), 65536);
+        assert_eq!(canonical_context_window(131072), 131072);
+        // Out-of-range values are still bounded, just at the UI's own limits.
+        assert_eq!(canonical_context_window(1024), 2048);
+        assert_eq!(canonical_context_window(1_000_000), 131072);
     }
 }
