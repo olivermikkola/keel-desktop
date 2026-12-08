@@ -3,6 +3,10 @@ use keel_core::agent::{
 };
 use keel_core::apps::{AppPreset, AppPresetInfo};
 use keel_core::audio::{self, AudioArtifact, AudioPackManifest};
+use keel_core::download_queue::{
+    hydrate_queue_from_disk, persist_enqueued_download, remove_persisted_download,
+    DownloadQueueSnapshot, DownloadQueueState,
+};
 use keel_core::harnesses::{
     code_execution_boundary, detect_harnesses, run_external_harness, run_keel_acp_turn,
     run_keel_cli_turn, CodeExecutionBoundary, HarnessOption, KeelAcpTurn, KeelAcpUnsupported,
@@ -18,8 +22,9 @@ use keel_core::model_check::{self, ModelCheckReport};
 use keel_core::models::{
     candidate_models_for_auto_start, catalog_download_url, clear_pending_download,
     default_user_models_dir, delete_model_file, discover_huggingface_models, download_gguf,
-    list_models, models_dir, pending_downloads, record_pending_download, resolve_huggingface_input,
-    scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
+    download_with_pause, list_models, models_dir, record_pending_download,
+    resolve_huggingface_input, scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
+    DownloadPaused,
 };
 use keel_core::runtime::{
     check_runner_starts, find_llama_server, runner_build_number, ModelLaunch, RuntimeManager,
@@ -48,6 +53,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 static PREPARE_PACK_VRAM_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Default)]
+pub struct DownloadQueueController {
+    pub state: Mutex<DownloadQueueState>,
+    pub active_pause: Mutex<Option<watch::Sender<bool>>>,
+    pub worker_running: Mutex<bool>,
+}
+
 pub struct AppState {
     pub images: keel_core::images::ImageService,
     pub videos: keel_core::video::VideoService,
@@ -65,6 +77,7 @@ pub struct AppState {
     pub always_allowed: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
     pub download_lock: Mutex<()>,
+    pub download_queue: Arc<DownloadQueueController>,
     pub setup_pause: Mutex<Option<watch::Sender<bool>>>,
     pub active_cli_stop: Mutex<Option<watch::Sender<bool>>>,
     pub document_check: crate::document_check::DocumentCheckControl,
@@ -104,6 +117,7 @@ pub struct BootstrapState {
     pub model_checks: std::collections::BTreeMap<String, ModelCheckReport>,
     pub offered_model_id: String,
     pub initial_workspace: Option<String>,
+    pub download_queue: DownloadQueueSnapshot,
 }
 
 fn now_epoch() -> u64 {
@@ -151,6 +165,7 @@ pub async fn get_bootstrap_state(
     let offered_model_id = model_check::offered_model_id(&computer.recommended_model_id, &failed);
     computer.recommended_model_id = offered_model_id.clone();
 
+    let download_queue = state.download_queue.state.lock().await.snapshot();
     Ok(BootstrapState {
         version: keel_core::version().to_string(),
         config: cfg,
@@ -168,6 +183,7 @@ pub async fn get_bootstrap_state(
         model_checks,
         offered_model_id,
         initial_workspace: state.initial_workspace.clone(),
+        download_queue,
     })
 }
 
@@ -1322,68 +1338,268 @@ pub async fn download_catalog_model(
     }
 }
 
+fn emit_download_queue(app: &AppHandle, snapshot: &DownloadQueueSnapshot) {
+    let _ = app.emit("keel://download-queue-changed", snapshot);
+}
+
+async fn spawn_download_queue_worker(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let mut running = state.download_queue.worker_running.lock().await;
+    if *running {
+        return;
+    }
+    *running = true;
+    drop(running);
+
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        loop {
+            let next_id = {
+                let mut q = state.download_queue.state.lock().await;
+                let Some(id) = q.next_queued() else {
+                    break;
+                };
+                q.mark_downloading(&id);
+                let snap = q.snapshot();
+                emit_download_queue(&app, &snap);
+                id
+            };
+
+            let _download = state.download_lock.lock().await;
+            let cfg = state.config.lock().await.clone();
+            let models_now = list_models(&state.data_dir, &cfg.custom_model_paths);
+            let Some(model) = models_now.into_iter().find(|m| m.id == next_id) else {
+                let _ = remove_persisted_download(&state.data_dir, &next_id);
+                let mut q = state.download_queue.state.lock().await;
+                q.mark_completed(&next_id);
+                emit_download_queue(&app, &q.snapshot());
+                continue;
+            };
+
+            if model.installed && !model.damaged {
+                let _ = remove_persisted_download(&state.data_dir, &next_id);
+                let mut q = state.download_queue.state.lock().await;
+                q.mark_completed(&next_id);
+                emit_download_queue(&app, &q.snapshot());
+                continue;
+            }
+
+            let url = catalog_download_url(&model);
+            let dest = models_dir(&state.data_dir).join(&model.file_name);
+            if model.damaged && dest.is_file() {
+                let _ = std::fs::remove_file(&dest);
+            }
+
+            let (pause_tx, mut pause_rx) = watch::channel(false);
+            {
+                let mut slot = state.download_queue.active_pause.lock().await;
+                *slot = Some(pause_tx);
+            }
+            // If pause or cancel arrived right before we installed the channel,
+            // reflect it immediately.
+            {
+                let q = state.download_queue.state.lock().await;
+                if q.is_paused() || !q.contains(&next_id) {
+                    if let Some(tx) = state.download_queue.active_pause.lock().await.as_ref() {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+
+            let model_id_for_cb = model.id.clone();
+            let app_for_cb = app.clone();
+            let result = download_with_pause(
+                &url,
+                &dest,
+                model.sha256.as_deref(),
+                &model_id_for_cb,
+                Some(&mut pause_rx),
+                |prog| {
+                    let _ = app_for_cb.emit("keel://download-progress", prog);
+                },
+            )
+            .await;
+
+            {
+                let mut slot = state.download_queue.active_pause.lock().await;
+                *slot = None;
+            }
+
+            match result {
+                Ok(_) => {
+                    let _ = remove_persisted_download(&state.data_dir, &next_id);
+                    let mut q = state.download_queue.state.lock().await;
+                    q.mark_completed(&next_id);
+                    let snap = q.snapshot();
+                    drop(q);
+                    emit_download_queue(&app, &snap);
+                    let _ = app.emit(
+                        "keel://download-queue-finished",
+                        serde_json::json!({
+                            "model_id": next_id,
+                            "name": model.name,
+                        }),
+                    );
+                }
+                Err(error) if error.is::<DownloadPaused>() => {
+                    let mut q = state.download_queue.state.lock().await;
+                    let still_present = q.contains(&next_id);
+                    if still_present {
+                        q.mark_paused(&next_id);
+                    }
+                    let snap = q.snapshot();
+                    let paused = q.is_paused();
+                    drop(q);
+                    emit_download_queue(&app, &snap);
+                    if paused {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let mut q = state.download_queue.state.lock().await;
+                    if q.contains(&next_id) {
+                        q.mark_failed(&next_id, error.to_string());
+                    }
+                    let snap = q.snapshot();
+                    drop(q);
+                    emit_download_queue(&app, &snap);
+                }
+            }
+        }
+
+        let mut running = state.download_queue.worker_running.lock().await;
+        *running = false;
+    });
+}
+
+#[tauri::command]
+pub async fn get_download_queue(
+    state: State<'_, AppState>,
+) -> Result<DownloadQueueSnapshot, String> {
+    Ok(state.download_queue.state.lock().await.snapshot())
+}
+
+#[tauri::command]
+pub async fn enqueue_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<DownloadQueueSnapshot, String> {
+    let cfg = state.config.lock().await.clone();
+    let models = list_models(&state.data_dir, &cfg.custom_model_paths);
+    let model = models
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| format!("Unknown model: {model_id}"))?;
+    if model.installed && !model.damaged {
+        return Err(format!("{} is already downloaded.", model.name));
+    }
+
+    persist_enqueued_download(&state.data_dir, &model.id).map_err(|e| e.to_string())?;
+    let snapshot = {
+        let mut q = state.download_queue.state.lock().await;
+        q.enqueue(&model.id, &model.name, Some(model.bytes));
+        q.snapshot()
+    };
+    emit_download_queue(&app, &snapshot);
+    spawn_download_queue_worker(app).await;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn cancel_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<DownloadQueueSnapshot, String> {
+    let _ = remove_persisted_download(&state.data_dir, &model_id);
+    let (snapshot, was_active) = {
+        let mut q = state.download_queue.state.lock().await;
+        let (_, was_active) = q.cancel(&model_id);
+        (q.snapshot(), was_active)
+    };
+    if was_active {
+        if let Some(tx) = state.download_queue.active_pause.lock().await.as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+    emit_download_queue(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn pause_download_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadQueueSnapshot, String> {
+    let (snapshot, was_active) = {
+        let mut q = state.download_queue.state.lock().await;
+        let was_active = q.pause();
+        (q.snapshot(), was_active)
+    };
+    if was_active {
+        if let Some(tx) = state.download_queue.active_pause.lock().await.as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+    emit_download_queue(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn resume_download_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadQueueSnapshot, String> {
+    let snapshot = {
+        let mut q = state.download_queue.state.lock().await;
+        q.resume();
+        q.snapshot()
+    };
+    emit_download_queue(&app, &snapshot);
+    spawn_download_queue_worker(app).await;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn prioritize_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<DownloadQueueSnapshot, String> {
+    let snapshot = {
+        let mut q = state.download_queue.state.lock().await;
+        q.prioritize(&model_id);
+        q.snapshot()
+    };
+    emit_download_queue(&app, &snapshot);
+    Ok(snapshot)
+}
+
 /// Pick up catalog downloads that a quit or a crash interrupted. Runs once at
-/// startup; models that finished are cleared, and an already-installed model
-/// left in the note is dropped without touching the network.
+/// startup; models that finished are cleared, and remaining ones are hydrated
+/// into the background download queue so they resume sequentially.
 pub async fn resume_interrupted_downloads(app: AppHandle) -> Vec<String> {
     let state = app.state::<AppState>();
-    let pending = pending_downloads(&state.data_dir);
-    if pending.is_empty() {
-        return Vec::new();
-    }
-    let _download = state.download_lock.lock().await;
     let cfg = state.config.lock().await.clone();
-    let mut finished = Vec::new();
-    for entry in pending {
-        let models_now = list_models(&state.data_dir, &cfg.custom_model_paths);
-        let Some(model) = models_now.into_iter().find(|m| m.id == entry.model_id) else {
-            let _ = clear_pending_download(&state.data_dir, &entry.model_id);
-            continue;
-        };
-        if model.installed && !model.damaged {
-            let _ = clear_pending_download(&state.data_dir, &entry.model_id);
-            continue;
+    let models_now = list_models(&state.data_dir, &cfg.custom_model_paths);
+    let enqueued = {
+        let mut q = state.download_queue.state.lock().await;
+        let ids = hydrate_queue_from_disk(&state.data_dir, &mut q, |id| {
+            models_now
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| (m.name.clone(), Some(m.bytes), m.installed && !m.damaged))
+        });
+        if !ids.is_empty() {
+            emit_download_queue(&app, &q.snapshot());
         }
-        let _ = app.emit(
-            "keel://downloads-resumed",
-            serde_json::json!({
-                "stage": "start",
-                "model_id": model.id,
-                "name": model.name,
-            }),
-        );
-        let url = catalog_download_url(&model);
-        let dest = models_dir(&state.data_dir).join(&model.file_name);
-        let model_id = model.id.clone();
-        let result = download_gguf(&url, &dest, model.sha256.as_deref(), &model_id, |prog| {
-            let _ = app.emit("keel://download-progress", prog);
-        })
-        .await;
-        match result {
-            Ok(_) => {
-                let _ = clear_pending_download(&state.data_dir, &model_id);
-                let _ = app.emit(
-                    "keel://downloads-resumed",
-                    serde_json::json!({ "stage": "done", "model_id": model_id, "name": model.name }),
-                );
-                finished.push(model_id);
-            }
-            Err(error) => {
-                let _ = app.emit(
-                    "keel://downloads-resumed",
-                    serde_json::json!({
-                        "stage": "failed",
-                        "model_id": model_id,
-                        "name": model.name,
-                        "error": error.to_string(),
-                    }),
-                );
-                // Leave the note in place; the next launch tries again.
-                break;
-            }
-        }
+        ids
+    };
+    if !enqueued.is_empty() {
+        spawn_download_queue_worker(app).await;
     }
-    finished
+    enqueued
 }
 
 #[tauri::command]
@@ -4022,6 +4238,7 @@ mod audio_prepare_pack_vram_wiring {
             always_allowed: Arc::new(Mutex::new(HashMap::new())),
             active_abort: Arc::new(Mutex::new(None)),
             download_lock: Mutex::new(()),
+            download_queue: Arc::new(DownloadQueueController::default()),
             setup_pause: Mutex::new(None),
             active_cli_stop: Mutex::new(None),
             document_check: Default::default(),

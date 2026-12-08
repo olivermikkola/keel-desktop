@@ -30,6 +30,8 @@ import {
   withParagraphBreak,
   countStagedEdits,
   detectViewerForPreset,
+  downloadQueueItemForModel,
+  downloadQueueSummary,
   estimateSessionTokens,
   filterModels,
   findReusableEmptySession,
@@ -42,6 +44,7 @@ import {
   modelFitBadge,
   modelFitLabel,
   normalizeAppearance,
+  normalizeDownloadQueue,
   shortPath,
 } from "./state.js";
 import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, inlineWorkspaceImages } from "./viewers.js";
@@ -82,6 +85,7 @@ const appState = {
   streamingThinking: "",
   streamingTools: [],
   downloadProgress: {},
+  downloadQueue: { active_model_id: null, paused: false, items: [] },
   busyModelId: null,
   busyModelAction: null,
   modelSwitcherOpen: false,
@@ -648,6 +652,27 @@ async function init() {
     setTimeout(() => {
       checkAppUpdate({ silent: true });
     }, 2500);
+    await events.listen("keel://download-queue-changed", (ev) => {
+      appState.downloadQueue = normalizeDownloadQueue(ev.payload);
+      if (appState.activeView === "models") renderModelsWorkspace();
+    });
+    await events.listen("keel://download-queue-finished", async (ev) => {
+      const p = ev.payload || {};
+      await refreshBootstrap();
+      const wasLive = isRuntimeLive(appState.bootstrap?.runtime);
+      if (!wasLive && p.model_id && !appState.busyModelId && !appState.waking) {
+        try {
+          await invoke("start_model", { modelId: p.model_id });
+          await refreshBootstrap();
+          showToast(`${p.name || "Your AI"} is downloaded and ready.`);
+        } catch {
+          showToast(`${p.name || "Model"} finished downloading.`);
+        }
+      } else {
+        showToast(`${p.name || "Model"} finished downloading.`);
+      }
+      renderAll();
+    });
     await events.listen("keel://downloads-resumed", async (ev) => {
       const p = ev.payload || {};
       if (p.stage === "start") {
@@ -1312,9 +1337,23 @@ async function switchToModel(modelId) {
 }
 
 async function downloadCatalogModel(modelId, { repair = false } = {}) {
+  if (!repair) {
+    try {
+      const snap = await invoke("enqueue_model_download", { modelId });
+      appState.downloadQueue = normalizeDownloadQueue(snap);
+      renderModelsWorkspace();
+      const item = downloadQueueItemForModel(appState.downloadQueue, modelId);
+      if (item && item.status === "queued") {
+        showToast(`Queued ${item.name} for background download.`);
+      }
+    } catch (err) {
+      showToast(friendlyRuntimeError(err));
+    }
+    return;
+  }
   if (appState.busyModelId) return;
   appState.busyModelId = modelId;
-  appState.busyModelAction = repair ? "repairing" : "downloading";
+  appState.busyModelAction = "repairing";
   renderModelsWorkspace();
   try {
     await invoke("download_catalog_model", { modelId });
@@ -1332,7 +1371,7 @@ async function downloadCatalogModel(modelId, { repair = false } = {}) {
         showToast(`Downloaded, but couldn't start yet: ${friendlyRuntimeError(startErr)}`);
       }
     } else {
-      showToast(repair ? "Model repaired and ready to use." : "Model downloaded.");
+      showToast("Model repaired and ready to use.");
     }
   } catch (err) {
     showToast(friendlyRuntimeError(err));
@@ -1340,6 +1379,37 @@ async function downloadCatalogModel(modelId, { repair = false } = {}) {
     appState.busyModelId = null;
     appState.busyModelAction = null;
     renderAll();
+  }
+}
+
+async function cancelQueuedDownload(modelId) {
+  try {
+    const snap = await invoke("cancel_model_download", { modelId });
+    appState.downloadQueue = normalizeDownloadQueue(snap);
+    renderModelsWorkspace();
+  } catch (err) {
+    showToast(friendlyRuntimeError(err));
+  }
+}
+
+async function prioritizeQueuedDownload(modelId) {
+  try {
+    const snap = await invoke("prioritize_model_download", { modelId });
+    appState.downloadQueue = normalizeDownloadQueue(snap);
+    renderModelsWorkspace();
+  } catch (err) {
+    showToast(friendlyRuntimeError(err));
+  }
+}
+
+async function toggleDownloadQueuePaused() {
+  try {
+    const cmd = appState.downloadQueue?.paused ? "resume_download_queue" : "pause_download_queue";
+    const snap = await invoke(cmd);
+    appState.downloadQueue = normalizeDownloadQueue(snap);
+    renderModelsWorkspace();
+  } catch (err) {
+    showToast(friendlyRuntimeError(err));
   }
 }
 
@@ -2569,11 +2639,55 @@ function renderModelsWorkspace() {
     b.models.filter((m) => m.installed).map((m) => (m.file_name || "").toLowerCase()),
   );
 
+  const queue = normalizeDownloadQueue(
+    appState.downloadQueue?.items?.length ? appState.downloadQueue : b.download_queue,
+  );
+  const queueSummaryText = downloadQueueSummary(queue);
+  const queueCardHtml = queue.items.length
+    ? `
+      <div class="card" id="models-download-queue">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <strong style="font-size:13px">${escapeHtml(queueSummaryText)}</strong>
+          <button id="dl-queue-toggle-pause" type="button" class="btn btn-ghost btn-sm">${queue.paused ? "Resume queue" : "Pause queue"}</button>
+        </div>
+        <div class="stack" style="gap:6px;margin-top:8px">
+          ${queue.items
+            .map((item, idx) => {
+              const statusLabel =
+                item.status === "downloading"
+                  ? "Downloading"
+                  : item.status === "paused"
+                    ? "Paused"
+                    : item.status === "failed"
+                      ? `Failed${item.error ? `: ${item.error}` : ""}`
+                      : "Queued";
+              const canMoveUp = item.status === "queued" && idx > (queue.active_model_id ? 1 : 0);
+              return `
+                <div class="row" style="justify-content:space-between;font-size:12.5px;gap:8px">
+                  <span class="grow"><strong>${escapeHtml(item.name)}</strong> · <span class="muted">${escapeHtml(statusLabel)}</span></span>
+                  <div class="row" style="gap:4px">
+                    ${canMoveUp ? `<button type="button" class="btn btn-ghost btn-sm" data-queue-up="${escapeHtml(item.model_id)}">Next</button>` : ""}
+                    ${item.status === "failed" ? `<button type="button" class="btn btn-ghost btn-sm" data-dl-model="${escapeHtml(item.model_id)}">Retry</button>` : ""}
+                    <button type="button" class="btn btn-ghost btn-sm" data-queue-cancel="${escapeHtml(item.model_id)}">Cancel</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
   const rowsHtml = filtered
     .map((m) => {
       const isRunning = rt.active_model_id === m.id && rt.state === "running";
       const isSelected = inspected?.id === m.id;
       const isThisBusy = appState.busyModelId === m.id;
+      const queueItem = downloadQueueItemForModel(queue, m.id);
+      const isQueuedActive = queueItem?.status === "downloading";
+      const isQueuedWaiting = queueItem?.status === "queued";
+      const isQueuedPaused = queueItem?.status === "paused";
       const tier = tierLabel(m);
       const badgeClass = m.damaged ? "model-badge warn" : isRunning ? "model-badge live" : "model-badge";
       const badgeText = m.damaged ? "Needs repair" : isRunning ? "In use" : tier;
@@ -2593,7 +2707,7 @@ function renderModelsWorkspace() {
       const subText = m.damaged
         ? m.damage_reason || "This download looks incomplete or damaged."
         : `${m.detail} · ${formatBytes(m.bytes)}${fitBadge ? ` · ${fitBadge.detail}` : ""}${measuredTps ? ` · ${measuredTps}` : ""}`;
-      const isDownloading = isThisBusy && ["downloading", "repairing"].includes(appState.busyModelAction);
+      const isDownloading = isQueuedActive || (isThisBusy && ["downloading", "repairing"].includes(appState.busyModelAction));
       let actionHtml = "";
       if (m.damaged) {
         actionHtml = `
@@ -2605,9 +2719,17 @@ function renderModelsWorkspace() {
       } else if (m.installed) {
         const label = isThisBusy && appState.busyModelAction === "starting" ? "Starting…" : isRunning ? "In use" : "Use";
         actionHtml = `<button class="pill-action-use" data-start-model="${escapeHtml(m.id)}" ${anyBusy || isRunning ? "disabled" : ""}>${label}</button>`;
+      } else if (isQueuedActive || isQueuedWaiting || isQueuedPaused) {
+        const statusText = isQueuedActive ? "Downloading…" : isQueuedPaused ? "Paused" : "Queued";
+        actionHtml = `
+          <div class="model-row-actions">
+            <span class="model-badge">${statusText}</span>
+            <button class="btn btn-ghost btn-sm" data-queue-cancel="${escapeHtml(m.id)}">Cancel</button>
+          </div>
+        `;
       } else {
-        const label = isThisBusy && appState.busyModelAction === "downloading" ? "Downloading…" : "Download";
-        actionHtml = `<button class="pill-action-get" data-dl-model="${escapeHtml(m.id)}" ${anyBusy ? "disabled" : ""}>${label}</button>`;
+        const label = queueItem?.status === "failed" ? "Retry" : "Download";
+        actionHtml = `<button class="pill-action-get" data-dl-model="${escapeHtml(m.id)}">${label}</button>`;
       }
       const prog = appState.downloadProgress[m.id];
       const progPct = prog?.total_bytes ? Math.round((prog.downloaded_bytes / prog.total_bytes) * 100) : 0;
@@ -2751,6 +2873,7 @@ function renderModelsWorkspace() {
         <span>${escapeHtml(storageText)}</span>
         <button id="models-open-folder" type="button" class="btn btn-ghost btn-sm">Open folder</button>
       </div>
+      ${queueCardHtml}
       <div class="models-search-bar">
         ${
           isDiscover
@@ -2966,6 +3089,15 @@ function renderModelsWorkspace() {
   });
   els.viewModels.querySelectorAll("[data-del-model]").forEach((btn) => {
     btn.onclick = () => removeLocalModel(btn.getAttribute("data-del-model"));
+  });
+  els.viewModels.querySelectorAll("[data-queue-cancel]").forEach((btn) => {
+    btn.onclick = () => cancelQueuedDownload(btn.getAttribute("data-queue-cancel"));
+  });
+  els.viewModels.querySelectorAll("[data-queue-up]").forEach((btn) => {
+    btn.onclick = () => prioritizeQueuedDownload(btn.getAttribute("data-queue-up"));
+  });
+  document.getElementById("dl-queue-toggle-pause")?.addEventListener("click", () => {
+    toggleDownloadQueuePaused();
   });
   els.viewModels.querySelectorAll("[data-ext-preset]").forEach((btn) => {
     btn.onclick = () => {
