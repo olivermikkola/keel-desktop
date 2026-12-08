@@ -317,3 +317,47 @@ export function formatLiveTelemetry({
   if (Number(completionTokens) > 0) parts.push(`${Math.round(Number(completionTokens))} tokens`);
   return parts.filter(Boolean).join(" · ");
 }
+
+export function normalizeDownloadQueue(raw = null) {
+  const items = Array.isArray(raw?.items)
+    ? raw.items.filter((i) => i && typeof i.model_id === "string")
+    : [];
+  return {
+    active_model_id: typeof raw?.active_model_id === "string" ? raw.active_model_id : null,
+    paused: Boolean(raw?.paused),
+    items,
+  };
+}
+
+export function downloadQueueItemForModel(queue, modelId) {
+  const norm = normalizeDownloadQueue(queue);
+  return norm.items.find((i) => i.model_id === modelId) || null;
+}
+
+export function downloadQueueSummary(queue) {
+  const norm = normalizeDownloadQueue(queue);
+  if (!norm.items.length) return "";
+  const active = norm.items.find((i) => i.status === "downloading");
+  const waiting = norm.items.filter((i) => i.status === "queued").length;
+  const paused = norm.items.filter((i) => i.status === "paused").length;
+  const failed = norm.items.filter((i) => i.status === "failed").length;
+  if (norm.paused) {
+    const count = norm.items.length;
+    return `Downloads paused (${count} ${count === 1 ? "model" : "models"} in queue)`;
+  }
+  if (active) {
+    return waiting > 0
+      ? `Downloading ${active.name} · ${waiting} more queued`
+      : `Downloading ${active.name}`;
+  }
+  if (waiting > 0) {
+    return `${waiting} ${waiting === 1 ? "model" : "models"} queued`;
+  }
+  if (paused > 0) {
+    return `${paused} ${paused === 1 ? "download" : "downloads"} paused`;
+  }
+  if (failed > 0) {
+    return `${failed} ${failed === 1 ? "download" : "downloads"} failed`;
+  }
+  return "";
+}
