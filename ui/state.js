@@ -93,6 +93,54 @@ export function filterModels(models = [], query = "", filter = "all") {
   });
 }
 
+/**
+ * Plain "Fits / Tight / Won't fit" badge based on actual VRAM (discrete GPU)
+ * or actual system RAM (NPU, unified memory, integrated GPU, or processor).
+ */
+export function modelFitBadge(
+  modelBytes,
+  systemRamGb,
+  { vramTotalMib = 0, vramKind = "", target = "auto" } = {},
+) {
+  if (!Number.isFinite(modelBytes) || modelBytes <= 0) {
+    return null;
+  }
+  const modelGb = modelBytes / (1024 * 1024 * 1024);
+  const useDiscreteVram =
+    target !== "npu" &&
+    target !== "processor" &&
+    vramKind === "discrete" &&
+    Number.isFinite(vramTotalMib) &&
+    vramTotalMib > 0;
+
+  if (useDiscreteVram) {
+    const vramGb = vramTotalMib / 1024;
+    const vramLabel = `${vramGb >= 10 ? Math.round(vramGb) : vramGb.toFixed(1)} GB VRAM`;
+    if (modelGb * 1.25 + 0.25 <= vramGb) {
+      return { status: "Fits", tone: "good", detail: `Fits · ${vramLabel}` };
+    }
+    if (modelGb * 0.5 <= vramGb) {
+      return { status: "Tight", tone: "warn", detail: `Tight · ${vramLabel}` };
+    }
+  }
+
+  if (!Number.isFinite(systemRamGb) || systemRamGb <= 0) {
+    return useDiscreteVram
+      ? { status: "Won't fit", tone: "bad", detail: "Won't fit in VRAM" }
+      : null;
+  }
+
+  const ramLabel = `${Math.round(systemRamGb)} GB RAM`;
+  const scope = target === "npu" ? `${ramLabel} (NPU / unified)` : ramLabel;
+  if (modelGb * 1.6 <= systemRamGb) {
+    return { status: "Fits", tone: "good", detail: `Fits · ${scope}` };
+  }
+  if (modelGb * 1.15 <= systemRamGb) {
+    return { status: "Tight", tone: "warn", detail: `Tight · ${scope}` };
+  }
+  return { status: "Won't fit", tone: "bad", detail: `Won't fit · ${scope}` };
+}
+
 export function modelFitLabel(modelBytes, systemRamGb, vramTotalMib = 0) {
   if (!Number.isFinite(modelBytes) || modelBytes <= 0) {
     return "";

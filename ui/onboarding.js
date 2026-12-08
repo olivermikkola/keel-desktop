@@ -145,6 +145,23 @@ export function speedSettingsCopy() {
       ["graphics", "Graphics chip"],
       ["processor", "Processor"],
     ],
+    runTargetGuide: [
+      {
+        key: "graphics",
+        title: "Fastest (Graphics card)",
+        detail: "Best speed, uses more power and fans.",
+      },
+      {
+        key: "npu",
+        title: "Quiet / Battery (AMD NPU via FastFlowLM)",
+        detail: "Cooler, keeps graphics free, usually slower decode.",
+      },
+      {
+        key: "processor",
+        title: "Fallback (Processor)",
+        detail: "Works on any computer when graphics or NPU isn't used.",
+      },
+    ],
     share: "How much of the model sits on the graphics chip?",
     shareOptions: [
       ["auto", "Automatic"],
@@ -153,6 +170,13 @@ export function speedSettingsCopy() {
     ],
     later: "The next message uses this. Keel keeps the model loaded until you change it.",
   };
+}
+
+/** Formats a real measured decode speed from a model check (empty if absent). */
+export function formatMeasuredSpeed(tps) {
+  const n = Number(tps);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return n >= 10 ? `${Math.round(n)} tok/s` : `${n.toFixed(1)} tok/s`;
 }
 
 /** Status-line phrase for the previous reply. Empty when there isn't one yet. */

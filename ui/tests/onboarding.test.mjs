@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantStatus, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
+import { assistantStatus, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatMeasuredSpeed, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
 
 const MB = 1024 * 1024;
 
@@ -188,6 +188,13 @@ test("answer time and the model check speak in everyday words", () => {
   const copy = speedSettingsCopy();
   assert.match(copy.where, /Where should the model run/);
   assert.equal(copy.whereOptions[1][1], "Graphics chip");
+  assert.equal(copy.runTargetGuide.length, 3);
+  assert.match(copy.runTargetGuide[0].title, /Fastest/);
+  assert.match(copy.runTargetGuide[1].title, /Quiet \/ Battery/);
+  assert.match(copy.runTargetGuide[2].title, /Fallback/);
+  assert.equal(formatMeasuredSpeed(9.04), "9.0 tok/s");
+  assert.equal(formatMeasuredSpeed(42.6), "43 tok/s");
+  assert.equal(formatMeasuredSpeed(0), "");
   assert.match(modelCheckIntro(), /saved preference/);
   assert.doesNotMatch(modelCheckIntro(), /GPU|token|llama/i);
 });
