@@ -17,13 +17,15 @@ let cfg = {selected_model_id:'test',external_base_url:null,external_model_name:n
 let runtime = {state:'stopped',active_model_id:null,base_url:'http://127.0.0.1:18180/v1'};
 const presets = ['chat','general','code','websites','docs','sheets','study','slides'].map(id => ({id,title:({chat:'Chat',general:'Work',code:'Code'})[id] || id[0].toUpperCase()+id.slice(1),summary:'A useful local workspace',starters:['Help me get started'],tools:[]}));
 let files = [], fileContent = {};
+let dlQueue = {paused:false,active_model_id:null,items:[]};
+const dlQueueSnap = () => ({paused:dlQueue.paused,active_model_id:dlQueue.active_model_id,items:dlQueue.items.map(i=>({...i}))});
 const emit = (event,payload) => (listeners[event] || []).forEach(fn => fn({payload}));
 window.__test = {calls:[], emit};
 window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []).push(fn); }},core:{invoke:async (cmd,args={}) => {
  window.__test.calls.push({cmd,args});
  let result;
  switch(cmd) {
- case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'}].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
+ case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'},...(window.__test.includeQueueModels ? [{id:'q-alpha',name:'Alpha 2B',installed:false,damaged:false,quantization:'Q4',bytes:1200000000,detail:'Compact model',tier:'fast'},{id:'q-beta',name:'Beta 4B',installed:false,damaged:false,quantization:'Q4',bytes:2400000000,detail:'Everyday model',tier:'balanced'},{id:'q-gamma',name:'Gamma 9B',installed:false,damaged:false,quantization:'Q2_0',bytes:3600000000,detail:'Stronger model',tier:'balanced'}] : [])].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),download_queue:dlQueueSnap(),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
  case 'refresh_mcp_servers': result=[];break;
  case 'toggle_mcp_server': result=[];break;
  case 'set_workspace_mcp_trust': result=[];break;
@@ -160,6 +162,39 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'stop_runtime':runtime={...runtime,state:'stopped',active_model_id:null};cfg.external_base_url=null;cfg.external_model_name=null;result=runtime;break;
  case 'clear_external_endpoint':runtime={...runtime,state:'stopped',active_model_id:null};cfg.external_base_url=null;cfg.external_model_name=null;result=runtime;break;
  case 'download_catalog_model':window.__test.includeDamaged=false;result=[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'}];break;
+ case 'get_download_queue':result=dlQueueSnap();break;
+ case 'enqueue_model_download': {
+  const id = args.modelId;
+  const names = {'q-alpha':'Alpha 2B','q-beta':'Beta 4B','q-gamma':'Gamma 9B'};
+  if (!dlQueue.items.some(i=>i.model_id===id)) {
+   const isFirst = !dlQueue.active_model_id && !dlQueue.paused;
+   dlQueue.items.push({model_id:id,name:names[id]||id,status:isFirst?'downloading':'queued',downloaded_bytes:0,total_bytes:1000000000,error:null});
+   if (isFirst) dlQueue.active_model_id = id;
+  }
+  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+ }
+ case 'pause_download_queue': {
+  dlQueue.paused = true; dlQueue.active_model_id = null;
+  dlQueue.items = dlQueue.items.map(i=>i.status==='downloading'?{...i,status:'paused'}:i);
+  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+ }
+ case 'resume_download_queue': {
+  dlQueue.paused = false;
+  const next = dlQueue.items.find(i=>i.status==='paused'||i.status==='queued');
+  if (next) { next.status='downloading'; dlQueue.active_model_id=next.model_id; }
+  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+ }
+ case 'prioritize_download_queue': {
+  const idx = dlQueue.items.findIndex(i=>i.model_id===args.modelId);
+  const target = dlQueue.active_model_id ? 1 : 0;
+  if (idx > target) { const [item] = dlQueue.items.splice(idx, 1); dlQueue.items.splice(target, 0, item); }
+  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+ }
+ case 'cancel_download_queue': {
+  dlQueue.items = dlQueue.items.filter(i=>i.model_id!==args.modelId);
+  if (dlQueue.active_model_id === args.modelId) dlQueue.active_model_id = null;
+  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+ }
  case 'delete_model':window.__test.includeDamaged=false;result=[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'}];break;
  case 'pick_model_file':result=null;break;
  case 'set_external_endpoint':if(!String(args.baseUrl||'').match(/127\.0\.0\.1|localhost|\[::1\]/i) && !args.confirmRemote) throw new Error('This server is not on this computer.');cfg.external_base_url=args.baseUrl;cfg.external_model_name=args.modelName || null;runtime={state:'external',active_model_id:null,base_url:args.baseUrl};result=runtime;break;
@@ -958,8 +993,33 @@ async def main(port):
         assert not paused.errors, paused.errors
         await paused.close()
         await document_check_actions_at_minimum_size(browser, port)
-        print('PASS: first-run welcome and setup (progress, queued first question, error and skip), launch wake-up, attachments, source preview, saved preferences, projects, thread rename/pin/search, Chat/Work/Code, file approval, Library, Images, safe HTML previews; no browser errors.')
+        await download_queue_flow(browser, port)
+        print('PASS: first-run welcome and setup (progress, queued first question, error and skip), launch wake-up, attachments, source preview, saved preferences, projects, thread rename/pin/search, Chat/Work/Code, file approval, Library, Images, safe HTML previews, download queue; no browser errors.')
         await browser.close()
+
+async def download_queue_flow(browser, port):
+    page = await new_page(browser, port)
+    await page.evaluate("window.__test.includeQueueModels = true")
+    await page.locator('[data-view=models]').click()
+    await page.locator('[data-dl-model="q-alpha"]').wait_for()
+    await page.locator('[data-dl-model="q-alpha"]').click()
+    await page.locator('[data-dl-model="q-beta"]').click()
+    await page.locator('[data-dl-model="q-gamma"]').click()
+    queue_card = page.locator('#models-download-queue')
+    await queue_card.wait_for()
+    await queue_card.get_by_text('Alpha 2B', exact=False).wait_for()
+    await queue_card.get_by_text('Gamma 9B', exact=False).wait_for()
+    await queue_card.locator('[data-queue-up="q-gamma"]').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='prioritize_download_queue'&&c.args.modelId==='q-gamma')")
+    await page.locator('#dl-queue-toggle-pause').click()
+    await page.locator('#dl-queue-toggle-pause').get_by_text('Resume queue', exact=True).wait_for()
+    await page.locator('#dl-queue-toggle-pause').click()
+    await page.locator('#dl-queue-toggle-pause').get_by_text('Pause queue', exact=True).wait_for()
+    await queue_card.locator('[data-queue-cancel="q-beta"]').click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='cancel_download_queue'&&c.args.modelId==='q-beta')")
+    assert 'Beta 4B' not in await queue_card.inner_text()
+    assert not page.errors, page.errors
+    await page.close()
 
 async def document_check_actions_at_minimum_size(browser, port):
     page = await new_page(browser, port)

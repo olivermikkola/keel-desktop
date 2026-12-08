@@ -2047,13 +2047,19 @@ mod tests {
         let real = cli_dir.join(real_name);
         std::fs::write(&real, b"\x7fELF").unwrap();
         let prev_path = std::env::var_os("PATH");
+        let prev_home = std::env::var_os("HOME");
         let prev_data = std::env::var_os("XDG_DATA_HOME");
         std::env::set_var("PATH", &shim_dir);
+        std::env::set_var("HOME", &root);
         std::env::set_var("XDG_DATA_HOME", &data);
         let found = find_on_path("keel");
         match prev_path {
             Some(value) => std::env::set_var("PATH", value),
             None => std::env::remove_var("PATH"),
+        }
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
         }
         match prev_data {
             Some(value) => std::env::set_var("XDG_DATA_HOME", value),
