@@ -99,11 +99,15 @@ test("a missing system library shows the exact fix command, not generic advice",
   assert.equal(e.retry, true);
 });
 
-test("modelLocation and serverDataNotice distinguish on-device, local server, and remote endpoints", () => {
+test("modelLocation and serverDataNotice distinguish on-device, local server, FastFlowLM NPU, and remote endpoints", () => {
   assert.equal(modelLocation({ state: "running", base_url: "http://127.0.0.1:18180/v1" }), "On this computer");
   assert.equal(modelLocation({ state: "external", base_url: "http://127.0.0.1:11434/v1" }), "Local model server");
   assert.equal(modelLocation({ state: "external", base_url: "http://localhost:8080/v1" }), "Local model server");
   assert.equal(modelLocation({ state: "external", base_url: "http://[::1]:8080/v1" }), "Local model server");
+  assert.equal(modelLocation({ state: "external", base_url: "http://127.0.0.1:52625/v1" }), "Local NPU (FastFlowLM)");
+  assert.equal(modelLocation({ state: "external", base_url: "http://127.0.0.1:9999/v1", external_backend: "fastflowlm" }), "Local NPU (FastFlowLM)");
+  assert.equal(isRemoteModelServer("http://127.0.0.1:52625/v1"), false);
+  assert.match(serverDataNotice("http://127.0.0.1:52625/v1"), /on this computer/);
   assert.equal(modelLocation({ state: "external", base_url: "https://models.example.com/v1" }), "Leaves this computer");
   assert.equal(modelLocation({ state: "external", base_url: "not-a-url" }), "Leaves this computer");
   assert.equal(isRemoteModelServer("https://models.example.com/v1"), true);

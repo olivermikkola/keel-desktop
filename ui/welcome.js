@@ -147,10 +147,11 @@ export function createWelcome(api) {
     body.innerHTML = `
       <div class="welcome-eyebrow">USE WHAT YOU HAVE</div>
       <h1 class="welcome-headline">Connect the AI app you already use.</h1>
-      <p class="welcome-sub">Already running Ollama, LM Studio, or a llama.cpp server on this computer? Pick it below — nothing extra is downloaded.</p>
+      <p class="welcome-sub">Already running Ollama, LM Studio, FastFlowLM (AMD NPU), or a llama.cpp server on this computer? Pick it below — nothing extra is downloaded.</p>
       <div class="row" style="margin-top:4px">
         <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:11434/v1">Ollama</button>
         <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:1234/v1">LM Studio</button>
+        <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:52625/v1">FastFlowLM (NPU)</button>
         <button type="button" class="btn btn-sm" data-preset-url="http://127.0.0.1:8080/v1">llama.cpp</button>
       </div>
       <label class="welcome-label" for="setup-url">App address</label>

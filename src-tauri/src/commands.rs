@@ -1163,22 +1163,25 @@ pub async fn set_external_endpoint(
     if key_for_request.is_some() {
         keel_core::remote::validate_external_key_transport(base_url).map_err(|e| e.to_string())?;
     }
-    let probed =
-        keel_core::runtime::probe_openai_models_with_auth(base_url, key_for_request.as_deref())
-            .await
-            .map_err(|_| {
-                if keel_core::runtime::is_loopback_url(base_url) {
-                    format!(
-                        "Nothing answered at {base_url}. Make sure your AI app (Ollama, LM Studio, or a llama.cpp server) is running at that address, then try again."
-                    )
-                } else {
-                    "Couldn't connect to that server. Check the address, API key, and that you confirmed a remote server."
-                        .to_string()
-                }
-            })?;
+    let probed = keel_core::runtime::probe_openai_models_details_with_auth(
+        base_url,
+        key_for_request.as_deref(),
+    )
+    .await
+    .map_err(|_| {
+        if keel_core::runtime::is_loopback_url(base_url) {
+            format!(
+                "Nothing answered at {base_url}. Make sure your AI app (Ollama, LM Studio, FastFlowLM, or a llama.cpp server) is running at that address, then try again."
+            )
+        } else {
+            "Couldn't connect to that server. Check the address, API key, and that you confirmed a remote server."
+                .to_string()
+        }
+    })?;
+    let detected_backend = probed.backend.clone();
     let chosen = model_name
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| probed.into_iter().next())
+        .or_else(|| probed.ids.into_iter().next())
         .unwrap_or_else(|| "default".to_string());
 
     let mut rt = state.runtime.lock().await;
@@ -1200,15 +1203,22 @@ pub async fn set_external_endpoint(
     }
     *cfg = updated;
     rt.set_external_url(base_url, Some(chosen.clone()));
-    // Ask the server (llama.cpp, Ollama or LM Studio) for the window it really
+    rt.set_external_backend(detected_backend);
+    // Ask the server (llama.cpp, Ollama, LM Studio, or FastFlowLM) for the window it really
     // runs the model with, instead of the 8K catalog fallback.
-    if let Some(ctx) = keel_core::runtime::probe_external_context_size(
-        base_url,
-        key_for_request.as_deref(),
-        Some(chosen.as_str()),
-    )
-    .await
-    {
+    let probed_ctx =
+        keel_core::runtime::parse_fastflowlm_models_ctx(&probed.raw_json, Some(chosen.as_str()));
+    let ctx = if probed_ctx.is_some() {
+        probed_ctx
+    } else {
+        keel_core::runtime::probe_external_context_size(
+            base_url,
+            key_for_request.as_deref(),
+            Some(chosen.as_str()),
+        )
+        .await
+    };
+    if let Some(ctx) = ctx {
         rt.set_external_context_size(ctx);
     }
     let status = rt.status();

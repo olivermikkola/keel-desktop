@@ -2769,11 +2769,12 @@ function renderModelsWorkspace() {
       </div>
 
       <details class="card">
-        <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, llama.cpp, or local file path)</summary>
+        <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, FastFlowLM NPU, llama.cpp, or local file path)</summary>
         <div class="row" style="margin-top:8px">
           <span class="muted">Quick fill:</span>
           <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:11434/v1">Ollama</button>
           <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:1234/v1">LM Studio</button>
+          <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:52625/v1">FastFlowLM (NPU)</button>
           <button type="button" class="btn btn-sm" data-ext-preset="http://127.0.0.1:8080/v1">llama.cpp</button>
           ${isRunningExternal ? '<button type="button" id="ws-ext-clear" class="btn btn-ghost btn-sm">Switch back to built-in AI</button>' : ""}
         </div>

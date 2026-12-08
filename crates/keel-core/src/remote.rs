@@ -18,7 +18,7 @@ pub fn validate_external_connect(base_url: &str, confirm_remote: bool) -> Result
     }
     if is_default_managed_loopback(trimmed) {
         bail!(
-            "That address is Keel's own built-in AI engine. Pick a downloaded model in Models instead, or connect Ollama (11434) or LM Studio (1234)."
+            "That address is Keel's own built-in AI engine. Pick a downloaded model in Models instead, or connect Ollama (11434), LM Studio (1234), or FastFlowLM (52625)."
         );
     }
     let parsed =
