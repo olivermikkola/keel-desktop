@@ -11,111 +11,416 @@ pub struct ParsedToolCall {
     pub parse_error: Option<String>,
 }
 
-/// Extracts `<think>...</think>` blocks from model text so UI can show reasoning separately.
-/// Preserves literal `<think>` mentions that appear inside fenced code blocks (```).
+/// Returns byte ranges `(start, end)` of Markdown fenced code blocks
+/// delimited by 3+ backticks (```` ``` ````) or 3+ tildes (`~~~`) at the start of a line.
+fn fenced_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut active: Option<(usize, char, usize)> = None;
+    let mut offset = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        let fence_char = trimmed_start.chars().next();
+        if let Some(ch @ ('`' | '~')) = fence_char {
+            let run = trimmed_start.chars().take_while(|&c| c == ch).count();
+            if run >= 3 {
+                if let Some((start, open_ch, open_run)) = active {
+                    let rest = &trimmed_start[run..];
+                    if ch == open_ch && run >= open_run && rest.trim().is_empty() {
+                        ranges.push((start, offset + line.len()));
+                        active = None;
+                    }
+                } else {
+                    active = Some((offset, ch, run));
+                }
+            }
+        }
+        offset += line.len();
+    }
+
+    if let Some((start, _, _)) = active {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+fn in_byte_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+fn find_outside_fences(
+    text: &str,
+    from: usize,
+    tags: &[&str],
+    fences: &[(usize, usize)],
+) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &tag in tags {
+        let mut cursor = from;
+        while let Some(rel) = text[cursor..].find(tag) {
+            let pos = cursor + rel;
+            if !in_byte_ranges(pos, fences) {
+                let tag_static: &'static str = match tag {
+                    "<think>" => "<think>",
+                    "</think>" => "</think>",
+                    "<thought>" => "<thought>",
+                    "</thought>" => "</thought>",
+                    _ => unreachable!(),
+                };
+                if best.is_none_or(|(b_pos, _)| pos < b_pos) {
+                    best = Some((pos, tag_static));
+                }
+                break;
+            }
+            cursor = pos + tag.len();
+        }
+    }
+    best
+}
+
+/// Extracts `<think>...</think>` and `<thought>...</thought>` blocks (plus stray
+/// closing-tag leakage from prefilled chat templates) from model text so UI can
+/// show reasoning separately. Preserves literal tags inside fenced code blocks
+/// (```` ``` ```` or `~~~`).
 pub fn split_thinking(raw: &str) -> (String, String) {
+    let fences = fenced_code_ranges(raw);
     let mut thinking = String::new();
     let mut visible = String::new();
     let mut in_think = false;
-    let mut in_fence = false;
-    let mut rest = raw;
+    let mut pos = 0usize;
 
-    while !rest.is_empty() {
+    while pos < raw.len() {
         if !in_think {
-            let next_fence = rest.find("```");
-            let next_think = if in_fence { None } else { rest.find("<think>") };
-            let next_close = if in_fence {
-                None
-            } else {
-                rest.find("</think>")
-            };
+            let next_open = find_outside_fences(raw, pos, &["<think>", "<thought>"], &fences);
+            let next_close = find_outside_fences(raw, pos, &["</think>", "</thought>"], &fences);
+
             // Some chat templates prefill `<think>` in the prompt so the model emits only `</think>`.
-            if let Some(c) = next_close {
-                let before_fence = next_fence.is_none_or(|f| c < f);
-                let before_open = next_think.is_none_or(|t| c < t);
-                if before_fence && before_open && thinking.is_empty() && !visible.contains("```") {
-                    visible.push_str(&rest[..c]);
-                    thinking = std::mem::take(&mut visible).trim().to_string();
-                    rest = &rest[c + "</think>".len()..];
+            if let Some((c_pos, c_tag)) = next_close {
+                let before_open = next_open.is_none_or(|(o_pos, _)| c_pos < o_pos);
+                if before_open {
+                    visible.push_str(&raw[pos..c_pos]);
+                    let leaked = std::mem::take(&mut visible);
+                    let leaked_trimmed = leaked.trim();
+                    if !leaked_trimmed.is_empty() {
+                        if !thinking.is_empty() {
+                            thinking.push('\n');
+                        }
+                        thinking.push_str(leaked_trimmed);
+                    }
+                    pos = c_pos + c_tag.len();
                     continue;
                 }
             }
-            match (next_fence, next_think) {
-                (Some(f), Some(t)) if f < t => {
-                    visible.push_str(&rest[..f + 3]);
-                    rest = &rest[f + 3..];
-                    in_fence = !in_fence;
-                }
-                (Some(f), None) => {
-                    visible.push_str(&rest[..f + 3]);
-                    rest = &rest[f + 3..];
-                    in_fence = !in_fence;
-                }
-                (_, Some(t)) => {
-                    visible.push_str(&rest[..t]);
-                    rest = &rest[t + "<think>".len()..];
-                    in_think = true;
-                }
-                (None, None) => {
-                    visible.push_str(rest);
-                    break;
-                }
+
+            if let Some((o_pos, o_tag)) = next_open {
+                visible.push_str(&raw[pos..o_pos]);
+                pos = o_pos + o_tag.len();
+                in_think = true;
+            } else {
+                visible.push_str(&raw[pos..]);
+                break;
             }
-        } else if let Some(end) = rest.find("</think>") {
-            if !thinking.is_empty() {
-                thinking.push('\n');
+        } else if let Some((c_pos, c_tag)) =
+            find_outside_fences(raw, pos, &["</think>", "</thought>"], &fences)
+        {
+            let piece = raw[pos..c_pos].trim();
+            if !piece.is_empty() {
+                if !thinking.is_empty() {
+                    thinking.push('\n');
+                }
+                thinking.push_str(piece);
             }
-            thinking.push_str(rest[..end].trim());
-            rest = &rest[end + "</think>".len()..];
+            pos = c_pos + c_tag.len();
             in_think = false;
         } else {
-            if !thinking.is_empty() {
-                thinking.push('\n');
+            let piece = raw[pos..].trim();
+            if !piece.is_empty() {
+                if !thinking.is_empty() {
+                    thinking.push('\n');
+                }
+                thinking.push_str(piece);
             }
-            thinking.push_str(rest.trim());
             break;
         }
     }
+
     (thinking.trim().to_string(), visible.trim().to_string())
 }
 
-/// Tolerant fallback parser for `<tool_call>{...}</tool_call>` blocks emitted by small local models.
-pub fn parse_tool_calls_from_text(text: &str) -> (Vec<ParsedToolCall>, String) {
-    let mut calls = Vec::new();
-    let mut cleaned = String::new();
-    let mut rest = text;
-    let mut idx = 0usize;
+fn is_valid_xml_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
 
-    while let Some(start) = rest.find("<tool_call>") {
-        cleaned.push_str(&rest[..start]);
-        let after_start = &rest[start + "<tool_call>".len()..];
-        let (block, remainder) = if let Some(end) = after_start.find("</tool_call>") {
-            (
-                &after_start[..end],
-                &after_start[end + "</tool_call>".len()..],
-            )
-        } else {
-            (after_start, "")
-        };
+fn unwrap_single_edge_newline(s: &str) -> &str {
+    let s = s
+        .strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
 
-        if let Some(parsed) = parse_json_call_object(block.trim(), idx) {
-            calls.push(parsed);
-            idx += 1;
-        } else {
-            // Preserve unparseable blocks so nothing is silently lost.
-            cleaned.push_str("<tool_call>");
-            cleaned.push_str(block);
-            if remainder.is_empty() && !after_start.contains("</tool_call>") {
-                // nothing
-            } else {
-                cleaned.push_str("</tool_call>");
-            }
-        }
-        rest = remainder;
+fn peek_xml_function_name(raw: &str) -> Option<String> {
+    let start = raw.find("<function=")?;
+    let rest = &raw[start + "<function=".len()..];
+    let end = rest.find('>')?;
+    let name = rest[..end].trim();
+    if is_valid_xml_ident(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_xml_function_tool_call(
+    inner: &str,
+) -> Result<Option<(String, serde_json::Value)>, String> {
+    let trimmed = inner.trim();
+    let Some(after_fn) = trimmed.strip_prefix("<function=") else {
+        return Ok(None);
+    };
+    let Some(name_end) = after_fn.find('>') else {
+        return Err("unclosed_tag: missing '>' in <function=...>".to_string());
+    };
+    let name = after_fn[..name_end].trim();
+    if !is_valid_xml_ident(name) {
+        return Err(format!("malformed_call: invalid function name `{name}`"));
+    }
+    let after_open = &after_fn[name_end + 1..];
+    let Some(fn_end) = after_open.find("</function>") else {
+        return Err("unclosed_tag: missing </function>".to_string());
+    };
+    let trailing = after_open[fn_end + "</function>".len()..].trim();
+    if !trailing.is_empty() {
+        return Err("malformed_call: unexpected trailing content after </function>".to_string());
     }
 
-    cleaned.push_str(rest);
+    let mut body = after_open[..fn_end].trim();
+    let mut args = serde_json::Map::new();
+    while !body.is_empty() {
+        let Some(after_param) = body.strip_prefix("<parameter=") else {
+            return Err("malformed_call: expected <parameter=...> inside <function>".to_string());
+        };
+        let Some(key_end) = after_param.find('>') else {
+            return Err("unclosed_tag: missing '>' in <parameter=...>".to_string());
+        };
+        let key = after_param[..key_end].trim();
+        if !is_valid_xml_ident(key) {
+            return Err(format!("malformed_call: invalid parameter name `{key}`"));
+        }
+        let val_rest = &after_param[key_end + 1..];
+        let Some(val_end) = val_rest.find("</parameter>") else {
+            return Err(format!("unclosed_tag: missing </parameter> for `{key}`"));
+        };
+        let val = unwrap_single_edge_newline(&val_rest[..val_end]);
+        args.insert(key.to_string(), serde_json::Value::String(val.to_string()));
+        body = val_rest[val_end + "</parameter>".len()..].trim();
+    }
+
+    Ok(Some((name.to_string(), serde_json::Value::Object(args))))
+}
+
+/// Parses inline `<tool_call>` blocks emitted by local models.
+///
+/// Supports both the canonical Keel XML format (`<tool_call><function=NAME>…</function></tool_call>`)
+/// and the legacy JSON fallback (`<tool_call>{"name":…}</tool_call>`).
+/// Skips `<tool_call>` blocks inside Markdown fenced code blocks (```` ``` ```` or `~~~`)
+/// and reports `parse_error` on unclosed or malformed tags.
+pub fn parse_tool_calls_from_text(text: &str) -> (Vec<ParsedToolCall>, String) {
+    let fences = fenced_code_ranges(text);
+    let mut calls = Vec::new();
+    let mut cleaned = String::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+
+    while let Some(rel_start) = text[cursor..].find("<tool_call>") {
+        let start = cursor + rel_start;
+        if in_byte_ranges(start, &fences) {
+            cleaned.push_str(&text[cursor..start + "<tool_call>".len()]);
+            cursor = start + "<tool_call>".len();
+            continue;
+        }
+
+        cleaned.push_str(&text[cursor..start]);
+        let after_start = &text[start + "<tool_call>".len()..];
+        let Some(end) = after_start.find("</tool_call>") else {
+            let name = peek_xml_function_name(after_start).unwrap_or_default();
+            calls.push(ParsedToolCall {
+                id: format!("fallback-call-{idx}"),
+                name,
+                arguments: serde_json::Value::Object(Default::default()),
+                parse_error: Some("unclosed_tag: missing </tool_call>".to_string()),
+            });
+            cursor = text.len();
+            break;
+        };
+
+        let block = &after_start[..end];
+        let next_cursor = start + "<tool_call>".len() + end + "</tool_call>".len();
+
+        match parse_xml_function_tool_call(block) {
+            Ok(Some((name, arguments))) => {
+                calls.push(ParsedToolCall {
+                    id: format!("fallback-call-{idx}"),
+                    name,
+                    arguments,
+                    parse_error: None,
+                });
+                idx += 1;
+            }
+            Err(err) => {
+                let name = peek_xml_function_name(block).unwrap_or_default();
+                calls.push(ParsedToolCall {
+                    id: format!("fallback-call-{idx}"),
+                    name,
+                    arguments: serde_json::Value::Object(Default::default()),
+                    parse_error: Some(err),
+                });
+                idx += 1;
+            }
+            Ok(None) => {
+                if let Some(parsed) = parse_json_call_object(block.trim(), idx) {
+                    calls.push(parsed);
+                    idx += 1;
+                } else {
+                    // Preserve unparseable non-XML, non-JSON blocks so nothing is silently lost.
+                    cleaned.push_str("<tool_call>");
+                    cleaned.push_str(block);
+                    cleaned.push_str("</tool_call>");
+                }
+            }
+        }
+        cursor = next_cursor;
+    }
+
+    if cursor < text.len() {
+        cleaned.push_str(&text[cursor..]);
+    }
     (calls, cleaned.trim().to_string())
+}
+
+/// Shell patterns whose last word is a path target (`rm -rf /`, `rm -rf .git`,
+/// `chmod 777 /`) name that exact target, not every path that starts with it.
+fn is_path_target_pattern(pattern: &str) -> bool {
+    let mut words = pattern.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let last = words.last().unwrap_or("");
+    matches!(first, "rm" | "chmod") && last.starts_with(['/', '~', '$', '.', '*'])
+}
+
+/// Substring match, except that a path-target pattern must end where the path ends:
+/// `rm -rf /` matches `rm -rf /`, `rm -rf /*` and `rm -rf / && ls`, but not
+/// `rm -rf /tmp/build`.
+fn shell_pattern_matches(value: &str, pattern: &str) -> bool {
+    if !is_path_target_pattern(pattern) {
+        return value.contains(pattern);
+    }
+    value.match_indices(pattern).any(|(start, m)| {
+        let rest = &value[start + m.len()..];
+        // `rm -rf ~/` and `rm -rf /*` name the same target as `rm -rf ~` and `rm -rf /`.
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let rest = rest.strip_prefix('*').unwrap_or(rest);
+        match rest.chars().next() {
+            None => true,
+            Some(c) => c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '"' | '\'' | '`'),
+        }
+    })
+}
+
+/// Detects destructive shell commands that would wipe the workspace root,
+/// root filesystem, home directory, or git repository.
+pub fn is_destructive_command(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    let trimmed = lower.trim();
+
+    const DANGEROUS_PATTERNS: [(&str, &str); 23] = [
+        (
+            "rm -rf /",
+            "destructive root directory removal (`rm -rf /`)",
+        ),
+        (
+            "rm -fr /",
+            "destructive root directory removal (`rm -fr /`)",
+        ),
+        ("rm -rf /*", "destructive root directory wipe (`rm -rf /*`)"),
+        (
+            "rm -rf ~",
+            "destructive home directory removal (`rm -rf ~`)",
+        ),
+        (
+            "rm -rf $home",
+            "destructive home directory removal (`rm -rf $HOME`)",
+        ),
+        (
+            "rm -rf /etc",
+            "destructive system directory removal (`rm -rf /etc`)",
+        ),
+        (
+            "rm -rf /usr",
+            "destructive system directory removal (`rm -rf /usr`)",
+        ),
+        (
+            "rm -rf /var",
+            "destructive system directory removal (`rm -rf /var`)",
+        ),
+        (
+            "rm -rf /boot",
+            "destructive system directory removal (`rm -rf /boot`)",
+        ),
+        (
+            "rm -rf .",
+            "destructive workspace directory wipe (`rm -rf .`)",
+        ),
+        (
+            "rm -rf ..",
+            "destructive parent directory removal (`rm -rf ..`)",
+        ),
+        (
+            "rm -rf *",
+            "destructive workspace wildcard wipe (`rm -rf *`)",
+        ),
+        (
+            "rm -rf .git",
+            "destructive git repository removal (`rm -rf .git`)",
+        ),
+        (
+            "rm -rf .keel",
+            "destructive keel harness directory removal (`rm -rf .keel`)",
+        ),
+        (
+            "rm -rf .ssh",
+            "destructive ssh credentials removal (`rm -rf .ssh`)",
+        ),
+        ("mkfs", "destructive filesystem formatting (`mkfs`)"),
+        ("> /dev/sda", "raw disk wipe (`> /dev/sda`)"),
+        ("> /dev/nvme", "raw disk wipe (`> /dev/nvme`)"),
+        ("dd if=/dev/zero", "raw disk wipe (`dd if=/dev/zero`)"),
+        ("dd if=/dev/urandom", "raw disk wipe (`dd if=/dev/urandom`)"),
+        (":(){ :|:& };:", "fork bomb"),
+        (
+            "chmod -r 777 /",
+            "destructive root permission change (`chmod -R 777 /`)",
+        ),
+        (
+            "chmod 777 /",
+            "destructive root permission change (`chmod 777 /`)",
+        ),
+    ];
+
+    for (pat, reason) in DANGEROUS_PATTERNS {
+        if shell_pattern_matches(trimmed, pat) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 fn strip_json_fence(raw: &str) -> &str {
@@ -257,6 +562,50 @@ mod tests {
         let (calls3, _) = parse_tool_calls_from_text(bad_args);
         assert_eq!(calls3.len(), 1);
         assert!(calls3[0].parse_error.is_some());
+    }
+
+    #[test]
+    fn parses_xml_calls_isolates_fences_and_flags_unclosed() {
+        let xml = "Checking.\n<tool_call>\n<function=read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>";
+        let (calls, text) = parse_tool_calls_from_text(xml);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "Cargo.toml");
+        assert!(calls[0].parse_error.is_none());
+        assert_eq!(text, "Checking.");
+
+        let fenced = "Example:\n~~~\n<tool_call><function=shell><parameter=command>echo hi</parameter></function></tool_call>\n~~~";
+        let (calls_fenced, text_fenced) = parse_tool_calls_from_text(fenced);
+        assert!(calls_fenced.is_empty());
+        assert_eq!(text_fenced, fenced);
+
+        let unclosed = "<tool_call><function=shell><parameter=command>echo hi";
+        let (calls_unclosed, _) = parse_tool_calls_from_text(unclosed);
+        assert_eq!(calls_unclosed.len(), 1);
+        assert!(calls_unclosed[0]
+            .parse_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unclosed_tag"));
+    }
+
+    #[test]
+    fn destructive_command_matches_exact_targets_only() {
+        assert!(is_destructive_command("rm -rf /").is_some());
+        assert!(is_destructive_command("rm -rf /*").is_some());
+        assert!(is_destructive_command("rm -rf ~/").is_some());
+        assert!(is_destructive_command("rm -rf $HOME").is_some());
+        assert!(is_destructive_command("rm -rf .").is_some());
+        assert!(is_destructive_command("rm -rf ..").is_some());
+        assert!(is_destructive_command("rm -rf .git/").is_some());
+        assert!(is_destructive_command("rm -rf *").is_some());
+        assert!(is_destructive_command("rm -rf /tmp/t && rm -rf /").is_some());
+
+        assert!(is_destructive_command("rm -rf /tmp/t").is_none());
+        assert!(is_destructive_command("rm -rf ./build").is_none());
+        assert!(is_destructive_command("rm -rf .venv").is_none());
+        assert!(is_destructive_command("rm -rf .github/workflows/old.yml").is_none());
+        assert!(is_destructive_command("rm -rf *.o").is_none());
     }
 
     #[test]
