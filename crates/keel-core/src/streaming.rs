@@ -36,54 +36,77 @@ pub struct TextRouter {
     pending: String,
     mode: u8,
     in_code_fence: bool,
-    backtick_run: usize,
+    fence_char: Option<char>,
+    fence_run: usize,
 }
 impl TextRouter {
     pub fn push(&mut self, text: &str) -> Vec<(bool, String)> {
-        const TAGS: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+        const TAGS: [&str; 6] = [
+            "<think>",
+            "</think>",
+            "<thought>",
+            "</thought>",
+            "<tool_call>",
+            "</tool_call>",
+        ];
         self.pending.push_str(text);
         let mut result: Vec<(bool, String)> = Vec::new();
         while !self.pending.is_empty() {
             if !self.in_code_fence {
                 if let Some(tag) = TAGS.iter().find(|tag| self.pending.starts_with(**tag)) {
-                    self.mode = match *tag {
-                        "<think>" => 1,
-                        "<tool_call>" => 2,
-                        _ => 0,
+                    let next_mode = match (*tag, self.mode) {
+                        ("<think>" | "<thought>", 0) => Some(1),
+                        ("</think>" | "</thought>", 1) => Some(0),
+                        ("</think>" | "</thought>", 0) => Some(0),
+                        ("<tool_call>", 0) => Some(2),
+                        ("</tool_call>", 2) => Some(0),
+                        _ => None,
                     };
-                    self.pending.drain(..tag.len());
-                    self.backtick_run = 0;
-                    continue;
+                    if let Some(new_mode) = next_mode {
+                        self.mode = new_mode;
+                        self.pending.drain(..tag.len());
+                        self.fence_run = 0;
+                        continue;
+                    }
                 }
                 if TAGS.iter().any(|tag| tag.starts_with(&self.pending)) {
                     break;
                 }
             }
 
-            // Advance in chunks up to the next `<` or `` ` `` (avoiding O(N^2) single-char drain).
+            // Advance in chunks up to the next `<`, `` ` ``, or `~` (avoiding O(N^2) single-char drain).
             let next_special = self
                 .pending
                 .char_indices()
                 .skip(1)
-                .find(|&(_, ch)| ch == '<' || ch == '`')
+                .find(|&(_, ch)| ch == '<' || ch == '`' || ch == '~')
                 .map(|(idx, _)| idx)
                 .unwrap_or(self.pending.len());
             let first = self.pending.chars().next().unwrap();
-            let take_bytes = if first == '<' || first == '`' {
+            let take_bytes = if first == '<' || first == '`' || first == '~' {
                 first.len_utf8()
             } else {
                 next_special
             };
             let chunk: String = self.pending.drain(..take_bytes).collect();
             if self.mode == 0 {
-                if chunk == "`" {
-                    self.backtick_run += 1;
-                    if self.backtick_run == 3 {
+                if chunk == "`" || chunk == "~" {
+                    let ch = chunk.chars().next().unwrap();
+                    if self.fence_char == Some(ch) {
+                        self.fence_run += 1;
+                    } else {
+                        self.fence_char = Some(ch);
+                        self.fence_run = 1;
+                    }
+                    if self.fence_run == 3 {
                         self.in_code_fence = !self.in_code_fence;
-                        self.backtick_run = 0;
+                        self.fence_run = 0;
                     }
                 } else {
-                    self.backtick_run = 0;
+                    self.fence_run = 0;
+                    if !self.in_code_fence {
+                        self.fence_char = None;
+                    }
                 }
             }
             if self.mode == 2 {

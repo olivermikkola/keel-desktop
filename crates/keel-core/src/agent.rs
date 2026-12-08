@@ -134,7 +134,10 @@ use std::time::Instant;
 
 use crate::apps::AppPreset;
 use crate::compaction::{compact_messages, ChatTurnMessage};
-use crate::guard::{parse_tool_calls_from_text, split_thinking, CircuitBreaker, RepeatToolGuard};
+use crate::guard::{
+    is_destructive_command, parse_tool_calls_from_text, split_thinking, CircuitBreaker,
+    RepeatToolGuard,
+};
 use crate::mcp::{invoke_mcp_tool, mcp_tools_to_openai_schemas, McpConfigFile, McpToolInfo};
 use crate::tools::{
     apply_staged_edit, build_staged_edit, execute_sql_tool, list_workspace_files_for_agent,
@@ -787,6 +790,10 @@ where
                 .get("command")
                 .and_then(|v| v.as_str())
                 .context("Missing `command`")?;
+
+            if let Some(reason) = is_destructive_command(command) {
+                bail!("Blocked destructive shell command `{command}`: {reason}");
+            }
 
             if !always_allowed.contains("run_shell") {
                 let req_id = uuid::Uuid::new_v4().to_string();
