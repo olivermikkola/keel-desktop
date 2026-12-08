@@ -579,13 +579,14 @@ async fn cached_advice(state: &AppState, model_bytes: u64) -> keel_core::hardwar
         .map(|bin| keel_core::hardware::probe_devices(&bin))
         .unwrap_or_default();
     let machine = keel_core::hardware::detect_machine();
-    let advice = keel_core::hardware::advise(
+    let mut advice = keel_core::hardware::advise(
         &machine,
         &cfg.run_where,
         &cfg.graphics_share,
         model_bytes,
         &devices,
     );
+    advice.amd_npu_ready = keel_core::hardware::detect_amd_npu();
     *state.placement_cache.lock().await = Some(PlacementCache {
         run_where: cfg.run_where,
         graphics_share: cfg.graphics_share,

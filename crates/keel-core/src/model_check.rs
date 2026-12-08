@@ -22,11 +22,15 @@ pub struct ModelCheckItem {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelCheckReport {
     pub model_id: String,
     pub passed: bool,
     pub seconds: u64,
+    /// Measured decode speed in tokens/second during the check, when reported
+    /// or computable from completion token counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
     /// True when the model answered correctly but far too slowly to use
     /// conversationally on this computer.
     #[serde(default)]
@@ -183,6 +187,33 @@ pub fn completion_text(body: &Value) -> String {
         .to_string()
 }
 
+/// Extracts a real decode speed (tokens/second) from a `/chat/completions` JSON
+/// body when reported by FastFlowLM (`usage.decoding_speed_tps`), llama.cpp
+/// (`timings.predicted_per_second`), or computable from `usage.completion_tokens`
+/// and elapsed wall time.
+pub fn extract_tokens_per_second(body: &Value, elapsed: Duration) -> Option<f64> {
+    let direct = body
+        .pointer("/usage/decoding_speed_tps")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            body.pointer("/timings/predicted_per_second")
+                .and_then(Value::as_f64)
+        });
+    let raw = if let Some(tps) = direct.filter(|v| v.is_finite() && *v > 0.0) {
+        tps
+    } else {
+        let tokens = body
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)?;
+        let secs = elapsed.as_secs_f64();
+        if tokens == 0 || !secs.is_finite() || secs < 0.005 {
+            return None;
+        }
+        tokens as f64 / secs
+    };
+    Some((raw * 10.0).round() / 10.0)
+}
+
 pub async fn run_model_check(base_url: &str, model_id: &str) -> Result<ModelCheckReport> {
     run_model_check_with_auth(base_url, model_id, None).await
 }
@@ -201,10 +232,14 @@ pub async fn run_model_check_with_auth(
         .build()
         .context("Could not start the model check")?;
     let mut items = Vec::with_capacity(3);
+    let mut tps_samples: Vec<f64> = Vec::with_capacity(3);
     for case in cases() {
         let graded =
             match ask_model(&client, base_url, model_id, case.system, case.user, api_key).await {
-                Ok(answer) => {
+                Ok((answer, sample_tps)) => {
+                    if let Some(tps) = sample_tps {
+                        tps_samples.push(tps);
+                    }
                     let passed = (case.grade)(&answer);
                     ModelCheckItem {
                         name: case.name.to_string(),
@@ -225,13 +260,20 @@ pub async fn run_model_check_with_auth(
             };
         items.push(graded);
     }
-    Ok(finish_report(model_id, items, started.elapsed()))
+    let avg_tps = if tps_samples.is_empty() {
+        None
+    } else {
+        let mean = tps_samples.iter().sum::<f64>() / tps_samples.len() as f64;
+        Some((mean * 10.0).round() / 10.0)
+    };
+    Ok(finish_report(model_id, items, started.elapsed(), avg_tps))
 }
 
 fn finish_report(
     model_id: &str,
     items: Vec<ModelCheckItem>,
     elapsed: Duration,
+    tokens_per_second: Option<f64>,
 ) -> ModelCheckReport {
     let passed = items.iter().all(|item| item.passed);
     let seconds = elapsed.as_secs();
@@ -253,6 +295,7 @@ fn finish_report(
         passed,
         slow,
         seconds,
+        tokens_per_second,
         summary,
         items,
     }
@@ -265,7 +308,7 @@ async fn ask_model(
     system: &str,
     user: &str,
     api_key: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, Option<f64>)> {
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let body = json!({
         "model": model_id,
@@ -279,12 +322,14 @@ async fn ask_model(
         "chat_template_kwargs": { "enable_thinking": false },
         "reasoning_effort": "none"
     });
+    let case_started = Instant::now();
     let response = post_completion(client, &endpoint, &body, api_key).await?;
+    let tps = extract_tokens_per_second(&response, case_started.elapsed());
     let text = completion_text(&response);
     if text.is_empty() {
         anyhow::bail!("The model returned an empty answer");
     }
-    Ok(text)
+    Ok((text, tps))
 }
 
 fn authorized_post(
@@ -436,6 +481,7 @@ mod tests {
             model_id: "bonsai-4b".into(),
             passed: false,
             seconds: 12,
+            tokens_per_second: Some(14.2),
             slow: false,
             summary: "no".into(),
             items: vec![ModelCheckItem {
@@ -460,9 +506,15 @@ mod tests {
 
     #[test]
     fn a_correct_but_very_slow_model_is_reported_as_slow() {
-        let report = finish_report("bonsai-2.5-27b", passing_items(), Duration::from_secs(300));
+        let report = finish_report(
+            "bonsai-2.5-27b",
+            passing_items(),
+            Duration::from_secs(300),
+            Some(1.2),
+        );
         assert!(report.passed);
         assert!(report.slow);
+        assert_eq!(report.tokens_per_second, Some(1.2));
         assert!(
             report
                 .summary
@@ -474,9 +526,15 @@ mod tests {
 
     #[test]
     fn a_normal_speed_pass_is_not_called_slow() {
-        let report = finish_report("bonsai-4b", passing_items(), Duration::from_secs(20));
+        let report = finish_report(
+            "bonsai-4b",
+            passing_items(),
+            Duration::from_secs(20),
+            Some(28.5),
+        );
         assert!(report.passed);
         assert!(!report.slow);
+        assert_eq!(report.tokens_per_second, Some(28.5));
         assert_eq!(report.summary, "This model passed the check in 20 seconds.");
     }
 
@@ -487,9 +545,36 @@ mod tests {
             passed: false,
             detail: "It ignored a saved preference.".into(),
         }];
-        let report = finish_report("broken", items, Duration::from_secs(300));
+        let report = finish_report("broken", items, Duration::from_secs(300), None);
         assert!(!report.passed);
         assert!(!report.slow);
         assert!(report.summary.contains("didn't pass"));
+    }
+
+    #[test]
+    fn extracts_measured_tokens_per_second_across_backends() {
+        let flm = json!({"usage": {"completion_tokens": 27, "decoding_speed_tps": 8.96}});
+        assert_eq!(
+            extract_tokens_per_second(&flm, Duration::from_secs(3)),
+            Some(9.0)
+        );
+
+        let llama = json!({"timings": {"predicted_per_second": 42.34}});
+        assert_eq!(
+            extract_tokens_per_second(&llama, Duration::from_secs(2)),
+            Some(42.3)
+        );
+
+        let openai = json!({"usage": {"completion_tokens": 40}});
+        assert_eq!(
+            extract_tokens_per_second(&openai, Duration::from_secs(2)),
+            Some(20.0)
+        );
+
+        let empty = json!({});
+        assert_eq!(
+            extract_tokens_per_second(&empty, Duration::from_secs(2)),
+            None
+        );
     }
 }

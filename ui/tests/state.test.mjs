@@ -17,6 +17,7 @@ import {
   formatContextMeter,
   formatLiveTelemetry,
   formatRelativeTime,
+  modelFitBadge,
   modelFitLabel,
   normalizeAppearance,
   parseDiffLines,
@@ -139,6 +140,16 @@ test("estimates model RAM fit clearly", () => {
   assert.equal(modelFitLabel(2 * gb, 16, 8192), "Fits on graphics");
   assert.equal(modelFitLabel(4 * gb, 16, 3072), "Tight on graphics");
   assert.equal(modelFitLabel(8 * gb, 32, 2048), "Fits easily");
+
+  // Plain Fits / Tight / Won't fit badge uses VRAM for discrete GPU and RAM for NPU/unified memory.
+  assert.equal(modelFitBadge(20 * gb, 62, { vramTotalMib: 0, target: "npu" }).status, "Fits");
+  assert.match(modelFitBadge(20 * gb, 62, { vramTotalMib: 0, target: "npu" }).detail, /62 GB RAM \(NPU \/ unified\)/);
+  assert.equal(modelFitBadge(12 * gb, 16, { vramTotalMib: 0, target: "npu" }).status, "Tight");
+  assert.equal(modelFitBadge(20 * gb, 16, { vramTotalMib: 0, target: "npu" }).status, "Won't fit");
+  assert.equal(modelFitBadge(4 * gb, 32, { vramTotalMib: 8192, vramKind: "discrete" }).status, "Fits");
+  assert.match(modelFitBadge(4 * gb, 32, { vramTotalMib: 8192, vramKind: "discrete" }).detail, /8\.0 GB VRAM/);
+  assert.equal(modelFitBadge(6 * gb, 8, { vramTotalMib: 4096, vramKind: "discrete" }).status, "Tight");
+  assert.equal(modelFitBadge(0, 16), null);
 });
 
 test("formats live context window meter and estimates session tokens", () => {

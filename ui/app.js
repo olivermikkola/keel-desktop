@@ -17,7 +17,7 @@ import {
   voiceSetupHint,
   wavToBase64,
 } from "./voice.js";
-import { assistantStatus, connectedExternalLocation, externalRunWhereNote, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
+import { assistantStatus, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
 import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
@@ -39,6 +39,7 @@ import {
   pickInitialSession,
   formatRelativeTime,
   formatTokenCount,
+  modelFitBadge,
   modelFitLabel,
   normalizeAppearance,
   shortPath,
@@ -1411,7 +1412,11 @@ function checkResultHtml(report) {
     .map((item) => `<li>${escapeHtml(item.detail || item.name || "")}</li>`)
     .join("");
   const tone = report.slow ? ` class="check-slow"` : "";
-  return `<p${tone}>${escapeHtml(report.summary || "")}</p>${items ? `<ul class="check-list">${items}</ul>` : ""}`;
+  const speed = formatMeasuredSpeed(report.tokens_per_second);
+  const speedHtml = speed
+    ? `<p class="muted" style="margin-top:4px"><strong>Measured speed:</strong> ${escapeHtml(speed)}</p>`
+    : "";
+  return `<p${tone}>${escapeHtml(report.summary || "")}</p>${speedHtml}${items ? `<ul class="check-list">${items}</ul>` : ""}`;
 }
 
 function renderModelSwitcher() {
@@ -2572,12 +2577,22 @@ function renderModelsWorkspace() {
       const tier = tierLabel(m);
       const badgeClass = m.damaged ? "model-badge warn" : isRunning ? "model-badge live" : "model-badge";
       const badgeText = m.damaged ? "Needs repair" : isRunning ? "In use" : tier;
-      const fit = !m.damaged
-        ? modelFitLabel(m.bytes, b.system_ram_gb, b.computer?.vram_total_mib || 0)
-        : "";
+      const fitOpts = {
+        vramTotalMib: b.computer?.vram_total_mib || 0,
+        vramKind: b.computer?.vram_kind || "",
+        target: rt.external_backend === "fastflowlm" ? "npu" : b.config?.run_where || "auto",
+      };
+      const fitBadge = !m.damaged ? modelFitBadge(m.bytes, b.system_ram_gb, fitOpts) : null;
+      const fitBadgeClass =
+        fitBadge?.tone === "good"
+          ? "model-badge live"
+          : fitBadge?.tone === "warn" || fitBadge?.tone === "bad"
+            ? "model-badge warn"
+            : "model-badge";
+      const measuredTps = formatMeasuredSpeed(b.model_checks?.[m.id]?.tokens_per_second);
       const subText = m.damaged
         ? m.damage_reason || "This download looks incomplete or damaged."
-        : `${m.detail} · ${formatBytes(m.bytes)}${fit ? ` · ${fit}` : ""}`;
+        : `${m.detail} · ${formatBytes(m.bytes)}${fitBadge ? ` · ${fitBadge.detail}` : ""}${measuredTps ? ` · ${measuredTps}` : ""}`;
       const isDownloading = isThisBusy && ["downloading", "repairing"].includes(appState.busyModelAction);
       let actionHtml = "";
       if (m.damaged) {
@@ -2609,6 +2624,7 @@ function renderModelsWorkspace() {
             <div class="model-clean-title">
               <span>${escapeHtml(m.name)}</span>
               ${badgeText ? `<span class="${badgeClass}">${escapeHtml(badgeText)}</span>` : ""}
+              ${fitBadge ? `<span class="${fitBadgeClass}" title="${escapeHtml(fitBadge.detail)}">${escapeHtml(fitBadge.status)}</span>` : ""}
             </div>
             <div class="model-clean-sub">
               ${escapeHtml(subText)}
@@ -2631,8 +2647,12 @@ function renderModelsWorkspace() {
     const visibleDiscover = appState.discoverModels.filter((item) => {
       if (!appState.discoverOnlyFitting) return true;
       if (!item.bytes) return true;
-      const fit = modelFitLabel(item.bytes, b.system_ram_gb, b.computer?.vram_total_mib || 0);
-      return fit !== "Heavy for your RAM";
+      const badge = modelFitBadge(item.bytes, b.system_ram_gb, {
+        vramTotalMib: b.computer?.vram_total_mib || 0,
+        vramKind: b.computer?.vram_kind || "",
+        target: rt.external_backend === "fastflowlm" ? "npu" : b.config?.run_where || "auto",
+      });
+      return badge?.status !== "Won't fit";
     });
     if (appState.discoverLoading) {
       discoverHtml = `<div class="card"><span class="muted">Checking trending GGUF models on Hugging Face…</span></div>`;
@@ -2647,16 +2667,20 @@ function renderModelsWorkspace() {
     } else {
       discoverHtml = visibleDiscover
         .map((item) => {
-          const fit = item.bytes
-            ? modelFitLabel(item.bytes, b.system_ram_gb, b.computer?.vram_total_mib || 0)
-            : "";
+          const fitBadge = item.bytes
+            ? modelFitBadge(item.bytes, b.system_ram_gb, {
+                vramTotalMib: b.computer?.vram_total_mib || 0,
+                vramKind: b.computer?.vram_kind || "",
+                target: rt.external_backend === "fastflowlm" ? "npu" : b.config?.run_where || "auto",
+              })
+            : null;
           const already = installedFileNames.has((item.file_name || "").toLowerCase());
           const sizeText = item.bytes ? formatBytes(item.bytes) : "Size unknown";
           const metaParts = [
             item.author,
             item.quantization,
             sizeText,
-            fit || null,
+            fitBadge ? fitBadge.detail : null,
             item.likes ? `${item.likes} likes` : null,
           ].filter(Boolean);
           return `
@@ -2806,6 +2830,21 @@ function renderModelsWorkspace() {
       </div>
 
       <p class="muted">${inspected ? escapeHtml(inspected.damaged ? inspected.damage_reason || "This model file is incomplete or damaged. Click Repair to download a clean copy." : inspected.detail) : ""}</p>
+      ${(() => {
+        const inspFit = inspected && !inspected.damaged
+          ? modelFitBadge(inspected.bytes, b.system_ram_gb, {
+              vramTotalMib: b.computer?.vram_total_mib || 0,
+              vramKind: b.computer?.vram_kind || "",
+              target: rt.external_backend === "fastflowlm" ? "npu" : b.config?.run_where || "auto",
+            })
+          : null;
+        const inspCheckId = isRunningExternal ? rt.active_model_id : inspected?.id;
+        const inspSpeed = formatMeasuredSpeed(b.model_checks?.[inspCheckId]?.tokens_per_second);
+        const parts = [];
+        if (inspFit) parts.push(`<strong>${escapeHtml(inspFit.status)}</strong> · ${escapeHtml(inspFit.detail.replace(/^(Fits|Tight|Won't fit)\s*·\s*/, ""))}`);
+        if (inspSpeed) parts.push(`<strong>Measured speed:</strong> ${escapeHtml(inspSpeed)}`);
+        return parts.length ? `<p class="muted" style="font-size:12.5px">${parts.join("<br/>")}</p>` : "";
+      })()}
       <p class="muted">Chat, Work, and Code all use the model you pick here.</p>
       <div class="card">
         <div class="row" style="font-size:12px;color:var(--accent)">
@@ -3503,11 +3542,21 @@ function openCustomizeModal({ codeSettings = false } = {}) {
             `<button type="button" class="seg-btn ${current === id ? "active" : ""}" data-${attr}="${id}">${label}</button>`,
         )
         .join("");
+    const guideHtml = (speedCopy.runTargetGuide || [])
+      .map((item) => {
+        const npuTag =
+          item.key === "npu" && b.computer?.amd_npu_ready
+            ? ' <span class="model-badge live">Detected</span>'
+            : "";
+        return `<li><strong>${escapeHtml(item.title)}</strong>${npuTag} — ${escapeHtml(item.detail)}</li>`;
+      })
+      .join("");
     speedCard.innerHTML = `
       <strong>${speedCopy.where}</strong>
       <div class="seg-group">${segButtons(speedCopy.whereOptions, runWhere, "run-where")}</div>
       <strong>${speedCopy.share}</strong>
       <div class="seg-group">${segButtons(speedCopy.shareOptions, graphicsShare, "graphics-share")}</div>
+      <ul class="check-list" style="margin:6px 0">${guideHtml}</ul>
       <p class="muted" id="speed-summary">${escapeHtml(b.computer?.summary || "Automatic chooses where the model runs on this computer.")}</p>
       <p class="muted">${speedCopy.later}</p>
     `;
@@ -3541,6 +3590,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       speedCard.innerHTML = `
         <strong>Where your AI runs</strong>
         <p class="muted">${externalRunWhereNote(address)}</p>
+        <ul class="check-list" style="margin:6px 0">${guideHtml}</ul>
       `;
     }
     body.appendChild(speedCard);

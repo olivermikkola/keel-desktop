@@ -142,6 +142,9 @@ pub struct ComputerAdvice {
     pub vram_free_mib: u64,
     /// `"discrete"`, `"integrated"`, or empty when unknown.
     pub vram_kind: String,
+    /// True when an AMD Ryzen AI / XDNA NPU is present on this computer.
+    #[serde(default)]
+    pub amd_npu_ready: bool,
     /// Empty when using graphics or the person chose the processor; otherwise why.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub processor_reason: String,
@@ -542,6 +545,7 @@ pub fn advise(
         vram_total_mib: snap.total_mib,
         vram_free_mib: snap.usable_free_mib,
         vram_kind: snap.kind,
+        amd_npu_ready: false,
         processor_reason,
         args,
         use_graphics,
