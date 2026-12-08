@@ -203,8 +203,14 @@ export function isFirstRun(storageValue, bootstrap) {
 export function modelLocation(runtime) {
   if (runtime?.state === "running") return "On this computer";
   try {
-    const host = new URL(runtime?.base_url).hostname.toLowerCase();
-    if (host === "localhost" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host)) return "Local model server";
+    const parsed = new URL(runtime?.base_url);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host)) {
+      if (runtime?.external_backend === "fastflowlm" || parsed.port === "52625") {
+        return "Local NPU (FastFlowLM)";
+      }
+      return "Local model server";
+    }
   } catch { /* An invalid address cannot be confirmed as local. */ }
   return "Leaves this computer";
 }

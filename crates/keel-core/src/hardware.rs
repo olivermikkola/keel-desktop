@@ -702,6 +702,42 @@ pub fn probe_devices(bin: &Path) -> Vec<GraphicsDevice> {
         .collect()
 }
 
+/// Detects whether this Linux host exposes an AMD XDNA/Ryzen AI NPU device
+/// (`/dev/accel/accel*` backed by `amdxdna` or AMD vendor `0x1022`).
+pub fn detect_amd_npu() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new("/dev/accel/accel0").exists() {
+            return false;
+        }
+        if Path::new("/sys/module/amdxdna").exists() {
+            return true;
+        }
+        if let Ok(vendor) = std::fs::read_to_string("/sys/class/accel/accel0/device/vendor") {
+            return vendor.trim().eq_ignore_ascii_case("0x1022");
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Parses `lspci -nn` output for an AMD Ryzen AI / XDNA NPU device.
+pub fn parse_amd_npu_from_lspci(lspci: &str) -> bool {
+    lspci.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("[1022:1502]")
+            || lower.contains("[1022:17f0]")
+            || (lower.contains("amd")
+                && (lower.contains("xdna")
+                    || lower.contains("ryzen ai")
+                    || lower.contains("neural processing")
+                    || lower.contains("ipu device")))
+    })
+}
+
 pub fn detect_machine() -> Machine {
     let (mut physical, mut logical) =
         parse_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());

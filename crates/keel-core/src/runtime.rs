@@ -103,6 +103,8 @@ pub struct RuntimeStatus {
     pub active_model_path: Option<String>,
     #[serde(default)]
     pub active_context_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_backend: Option<String>,
     pub llama_server_bin: Option<String>,
     pub managed_pid: Option<u32>,
     pub error: Option<String>,
@@ -226,6 +228,7 @@ pub struct RuntimeManager {
     pub active_model_id: Option<String>,
     pub active_model_path: Option<String>,
     pub active_context_size: Option<u32>,
+    pub external_backend: Option<String>,
     pub llama_server_bin: Option<String>,
     pub port: u16,
     log_path: Option<PathBuf>,
@@ -249,6 +252,7 @@ impl RuntimeManager {
             active_model_id: None,
             active_model_path: None,
             active_context_size: None,
+            external_backend: None,
             llama_server_bin,
             port,
             log_path: None,
@@ -264,7 +268,13 @@ impl RuntimeManager {
         self.active_model_id = model_id.or_else(|| Some("default".to_string()));
         self.active_model_path = None;
         self.active_context_size = None;
+        self.external_backend = None;
         self.loaded = None;
+    }
+
+    /// Records the detected external server backend (for example `"fastflowlm"`).
+    pub fn set_external_backend(&mut self, backend: Option<String>) {
+        self.external_backend = backend;
     }
 
     /// Records the real context window an external llama.cpp server reported
@@ -539,6 +549,11 @@ impl RuntimeManager {
             active_model_id: self.active_model_id.clone(),
             active_model_path: self.active_model_path.clone(),
             active_context_size: self.active_context_size,
+            external_backend: if state == "external" {
+                self.external_backend.clone()
+            } else {
+                None
+            },
             llama_server_bin: self.llama_server_bin.clone(),
             managed_pid: self.child.as_ref().and_then(|c| c.id()),
             error: self.last_error.clone(),
@@ -589,6 +604,16 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
     None
 }
 
+/// Detailed result from probing an OpenAI-compatible `/v1/models` endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalModelsProbe {
+    pub ids: Vec<String>,
+    /// Detected server backend when identifiable (e.g. `"fastflowlm"`).
+    pub backend: Option<String>,
+    /// Raw JSON body so callers can extract backend-specific metadata (like context length).
+    pub raw_json: String,
+}
+
 /// Queries `/v1/models` on an OpenAI-compatible server to list available model IDs.
 pub async fn probe_openai_models(base_url: &str) -> Result<Vec<String>> {
     probe_openai_models_with_auth(base_url, None).await
@@ -599,6 +624,17 @@ pub async fn probe_openai_models_with_auth(
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<Vec<String>> {
+    Ok(probe_openai_models_details_with_auth(base_url, api_key)
+        .await?
+        .ids)
+}
+
+/// Like [`probe_openai_models_with_auth`], also identifying FastFlowLM and
+/// returning the raw `/v1/models` JSON payload.
+pub async fn probe_openai_models_details_with_auth(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<ExternalModelsProbe> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let parsed =
         reqwest::Url::parse(trimmed).context("Enter a valid http:// or https:// server URL")?;
@@ -623,17 +659,83 @@ pub async fn probe_openai_models_with_auth(
         }
         body.extend_from_slice(&chunk);
     }
-    let val: serde_json::Value = serde_json::from_slice(&body)?;
-    let ids = val
-        .get("data")
+    let raw_json = String::from_utf8(body).context("Server returned non-UTF-8 models response")?;
+    let val: serde_json::Value = serde_json::from_str(&raw_json)?;
+    let ids = parse_openai_model_ids_value(&val);
+    let backend = is_fastflowlm_models_response(&raw_json).then(|| "fastflowlm".to_string());
+    Ok(ExternalModelsProbe {
+        ids,
+        backend,
+        raw_json,
+    })
+}
+
+/// Extracts usable model IDs from an OpenAI-compatible `/v1/models` payload.
+///
+/// FastFlowLM lists its entire catalog in `/v1/models` and marks unpulled entries
+/// with `"installed": false`; those are excluded so Keel only picks ready models.
+pub fn parse_openai_model_ids(json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .map(|val| parse_openai_model_ids_value(&val))
+        .unwrap_or_default()
+}
+
+fn parse_openai_model_ids_value(val: &serde_json::Value) -> Vec<String> {
+    val.get("data")
         .and_then(|d| d.as_array())
         .map(|arr| {
             arr.iter()
+                .filter(|m| m.get("installed").and_then(|v| v.as_bool()) != Some(false))
                 .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
                 .collect()
         })
-        .unwrap_or_default();
-    Ok(ids)
+        .unwrap_or_default()
+}
+
+/// Returns `true` when a `/v1/models` response comes from FastFlowLM (`flm serve`).
+pub fn is_fastflowlm_models_response(json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    val.get("data")
+        .and_then(|d| d.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|m| {
+                m.get("owned_by").and_then(|v| v.as_str()) == Some("FastFlowLM")
+                    || m.get("backend").and_then(|v| v.as_str()) == Some("flm")
+            })
+        })
+}
+
+/// FastFlowLM `/v1/models`: returns the `context_length` reported for the chosen
+/// model (or for the sole installed model when none is named).
+pub fn parse_fastflowlm_models_ctx(json: &str, model: Option<&str>) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let models = val.get("data")?.as_array()?;
+    let is_flm = models.iter().any(|m| {
+        m.get("owned_by").and_then(|v| v.as_str()) == Some("FastFlowLM")
+            || m.get("backend").and_then(|v| v.as_str()) == Some("flm")
+    });
+    if !is_flm {
+        return None;
+    }
+    let entry = match model {
+        Some(name) => models
+            .iter()
+            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(name))?,
+        None => {
+            let installed: Vec<&serde_json::Value> = models
+                .iter()
+                .filter(|m| m.get("installed").and_then(|v| v.as_bool()) == Some(true))
+                .collect();
+            if installed.len() == 1 {
+                installed[0]
+            } else {
+                return None;
+            }
+        }
+    };
+    positive_ctx(entry.get("context_length"))
 }
 
 /// The context window an external server is really running the model with,
@@ -687,9 +789,15 @@ pub async fn probe_external_context_size(
     {
         return Some(ctx);
     }
-    get("/api/v1/models")
+    if let Some(ctx) = get("/api/v1/models")
         .await
         .and_then(|b| parse_lmstudio_loaded_ctx(&b, model))
+    {
+        return Some(ctx);
+    }
+    get("/v1/models")
+        .await
+        .and_then(|b| parse_fastflowlm_models_ctx(&b, model))
 }
 
 /// A path at the server root (not under `/v1`). Keeping the parsed URL rather
@@ -909,6 +1017,81 @@ mod tests {
         assert_eq!(runtime.base_url, "http://127.0.0.1:8080/v1");
         runtime.stop_sync();
         assert_eq!(runtime.status().state, "stopped");
+    }
+
+    #[test]
+    fn fastflowlm_filters_uninstalled_models_and_reads_context_length() {
+        let payload = r#"{
+            "data": [
+                {"id": "deepseek-r1:8b", "owned_by": "FastFlowLM", "backend": "flm", "device": "npu", "context_length": 16384, "installed": false},
+                {"id": "qwen3.5:4b", "owned_by": "FastFlowLM", "backend": "flm", "device": "npu", "context_length": 32768, "installed": true}
+            ]
+        }"#;
+        assert!(is_fastflowlm_models_response(payload));
+        assert_eq!(parse_openai_model_ids(payload), vec!["qwen3.5:4b"]);
+        assert_eq!(
+            parse_fastflowlm_models_ctx(payload, Some("qwen3.5:4b")),
+            Some(32768)
+        );
+        assert_eq!(parse_fastflowlm_models_ctx(payload, None), Some(32768));
+        assert_eq!(
+            parse_fastflowlm_models_ctx(payload, Some("missing:1b")),
+            None
+        );
+
+        let generic = r#"{"data":[{"id":"gpt-4o","context_length":128000}]}"#;
+        assert!(!is_fastflowlm_models_response(generic));
+        assert_eq!(parse_openai_model_ids(generic), vec!["gpt-4o"]);
+        assert_eq!(parse_fastflowlm_models_ctx(generic, Some("gpt-4o")), None);
+    }
+
+    #[tokio::test]
+    async fn probe_external_context_size_reads_fastflowlm_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"qwen3.5:4b","owned_by":"FastFlowLM","backend":"flm","device":"npu","context_length":32768,"installed":true}]}"#,
+                    )
+                } else if req.starts_with("GET /api/ps ") {
+                    (
+                        "200 OK",
+                        r#"{"models":[{"name":"qwen3.5:4b","details":{"backend":"flm","device":"npu"}}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/v1");
+        let details = probe_openai_models_details_with_auth(&url, None)
+            .await
+            .unwrap();
+        assert_eq!(details.ids, vec!["qwen3.5:4b"]);
+        assert_eq!(details.backend.as_deref(), Some("fastflowlm"));
+
+        let ctx = probe_external_context_size(&url, None, Some("qwen3.5:4b")).await;
+        assert_eq!(ctx, Some(32768));
+
+        server.abort();
     }
 
     #[test]
