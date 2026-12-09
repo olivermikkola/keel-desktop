@@ -184,13 +184,13 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   if (next) { next.status='downloading'; dlQueue.active_model_id=next.model_id; }
   result=dlQueueSnap(); emit('keel://download-queue', result); break;
  }
- case 'prioritize_download_queue': {
+ case 'prioritize_model_download': {
   const idx = dlQueue.items.findIndex(i=>i.model_id===args.modelId);
   const target = dlQueue.active_model_id ? 1 : 0;
   if (idx > target) { const [item] = dlQueue.items.splice(idx, 1); dlQueue.items.splice(target, 0, item); }
   result=dlQueueSnap(); emit('keel://download-queue', result); break;
  }
- case 'cancel_download_queue': {
+ case 'cancel_model_download': {
   dlQueue.items = dlQueue.items.filter(i=>i.model_id!==args.modelId);
   if (dlQueue.active_model_id === args.modelId) dlQueue.active_model_id = null;
   result=dlQueueSnap(); emit('keel://download-queue', result); break;
@@ -1011,13 +1011,13 @@ async def download_queue_flow(browser, port):
     await queue_card.get_by_text('Alpha 2B', exact=True).wait_for()
     await queue_card.get_by_text('Gamma 9B', exact=True).wait_for()
     await queue_card.locator('[data-queue-up="q-gamma"]').click()
-    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='prioritize_download_queue'&&c.args.modelId==='q-gamma')")
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='prioritize_model_download'&&c.args.modelId==='q-gamma')")
     await page.locator('#dl-queue-toggle-pause').click()
     await page.locator('#dl-queue-toggle-pause').get_by_text('Resume queue', exact=True).wait_for()
     await page.locator('#dl-queue-toggle-pause').click()
     await page.locator('#dl-queue-toggle-pause').get_by_text('Pause queue', exact=True).wait_for()
     await queue_card.locator('[data-queue-cancel="q-beta"]').click()
-    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='cancel_download_queue'&&c.args.modelId==='q-beta')")
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='cancel_model_download'&&c.args.modelId==='q-beta')")
     assert 'Beta 4B' not in await queue_card.inner_text()
     assert not page.errors, page.errors
     await page.close()
