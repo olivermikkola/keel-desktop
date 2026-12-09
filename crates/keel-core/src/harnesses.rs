@@ -405,12 +405,20 @@ pub fn export_keel_session_log(source: &Path, session_id: &str, title: &str) -> 
     Ok(dest)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeelTurnOutcome {
+    pub answer: String,
+    pub context_tokens: u64,
+}
+
 pub struct KeelCliTurn<'a> {
     pub root: &'a Path,
     pub log: &'a Path,
     pub prompt: &'a str,
     pub base_url: &'a str,
     pub model: &'a str,
+    /// Optional context window budget (`--max-context-tokens`).
+    pub max_context_tokens: Option<usize>,
 }
 
 const MAX_EVENT_BYTES: u64 = 1024 * 1024;
@@ -429,14 +437,14 @@ fn keel_cli_stop_sends_sigint() -> bool {
 /// After the turn future settles (including stop → [`Ok(None)`]), optionally
 /// SIGINT, then grace-wait / kill the child. `send_sigint = false` is the
 /// Windows path: no libc SIGINT, just drop stdin → grace → `child.kill()`.
-async fn reap_keel_cli_after_turn(
+async fn reap_keel_cli_after_turn<T>(
     mut child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     drain: tokio::task::JoinHandle<std::io::Result<u64>>,
-    result: Result<Option<String>>,
+    result: Result<Option<T>>,
     send_sigint: bool,
     grace: Duration,
-) -> Result<Option<String>> {
+) -> Result<Option<T>> {
     if send_sigint && !matches!(result, Ok(Some(_))) {
         #[cfg(unix)]
         if let Some(pid) = child.id() {
@@ -867,6 +875,12 @@ fn staged_edit_from_cli_file_edit(
     }
 }
 
+fn turn_summary_tokens(summary: &Value) -> Option<u64> {
+    ["estimated_tokens", "tokens", "total_tokens"]
+        .iter()
+        .find_map(|key| summary.get(*key).and_then(Value::as_u64))
+}
+
 fn turn_summary_note(summary: &Value) -> String {
     // Current CLI fields first (`tool_calls`, `modified_files`,
     // `estimated_tokens`); older short names stay readable.
@@ -956,7 +970,7 @@ pub async fn run_keel_cli_turn<E, A, F>(
     mut stop: watch::Receiver<bool>,
     emit: E,
     approve: A,
-) -> Result<Option<String>>
+) -> Result<Option<KeelTurnOutcome>>
 where
     E: FnMut(AgentEvent),
     A: FnMut(String, String, String, Value) -> F,
@@ -973,7 +987,11 @@ where
         .arg("--log")
         .arg(turn.log)
         .args(["--base-url", turn.base_url, "--model", turn.model])
-        .args(["--steps", &CODE_TURN_MAX_STEPS.to_string()])
+        .args(["--steps", &CODE_TURN_MAX_STEPS.to_string()]);
+    if let Some(tokens) = turn.max_context_tokens.filter(|&n| n > 0) {
+        command.args(["--max-context-tokens", &tokens.to_string()]);
+    }
+    command
         .env_remove("KEEL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
         .stdin(Stdio::piped())
@@ -1061,6 +1079,8 @@ pub struct KeelAcpTurn<'a> {
     pub model: &'a str,
     /// `minimal`, `standard` or `full`; `None` keeps the CLI's own default.
     pub profile: Option<&'a str>,
+    /// Optional context window budget (`--max-context-tokens`).
+    pub max_context_tokens: Option<usize>,
 }
 
 /// The CLI's stdout closed before it answered `initialize` (old CLI, bad flag).
@@ -1095,7 +1115,7 @@ pub async fn run_keel_acp_turn<E, A, F>(
     stop: watch::Receiver<bool>,
     emit: E,
     approve: A,
-) -> Result<Option<String>>
+) -> Result<Option<KeelTurnOutcome>>
 where
     E: FnMut(AgentEvent),
     A: FnMut(String, String, String, Value) -> F,
@@ -1124,6 +1144,9 @@ where
         .args(["--steps", &CODE_TURN_MAX_STEPS.to_string()]);
     if let Some(profile) = turn.profile {
         command.args(["--profile", profile]);
+    }
+    if let Some(tokens) = turn.max_context_tokens.filter(|&n| n > 0) {
+        command.args(["--max-context-tokens", &tokens.to_string()]);
     }
     command
         .env_remove("KEEL_API_KEY")
@@ -1184,7 +1207,7 @@ where
 /// An old CLI can exit before Desktop finishes writing `initialize`; the write
 /// then fails with a broken pipe instead of a clean close. Read its stderr
 /// either way, so "unknown option --acp" still falls back to `keel run --json`.
-fn classify_acp_exit(result: Result<Option<String>>, stderr: &str) -> Result<Option<String>> {
+fn classify_acp_exit<T>(result: Result<Option<T>>, stderr: &str) -> Result<Option<T>> {
     match result {
         Err(error)
             if error.downcast_ref::<AcpClosedEarly>().is_some() || is_broken_pipe(&error) =>
@@ -1231,6 +1254,7 @@ fn project_acp_update(
     update: &Value,
     tools: &mut HashMap<String, String>,
     text: &mut String,
+    context_tokens: &mut u64,
     emit: &mut impl FnMut(AgentEvent),
 ) {
     let chunk = || {
@@ -1308,6 +1332,34 @@ fn project_acp_update(
                 });
             }
         }
+        "turn_summary" => {
+            if let Some(summary) = update.get("summary") {
+                if let Some(tokens) = turn_summary_tokens(summary) {
+                    *context_tokens = tokens;
+                }
+                emit(AgentEvent::Compacted {
+                    note: turn_summary_note(summary),
+                });
+            }
+        }
+        "subagent_start" => {
+            let label = update["label"].as_str().unwrap_or_default().trim();
+            let note = if label.is_empty() {
+                "Subagent started.".to_string()
+            } else {
+                format!("Subagent started: {label}")
+            };
+            emit(AgentEvent::Compacted { note });
+        }
+        "subagent_end" => {
+            let label = update["label"].as_str().unwrap_or_default().trim();
+            let note = if label.is_empty() {
+                "Subagent finished.".to_string()
+            } else {
+                format!("Subagent finished: {label}")
+            };
+            emit(AgentEvent::Compacted { note });
+        }
         _ => {}
     }
 }
@@ -1321,7 +1373,7 @@ async fn drive_acp_turn<R, W, E, A, F>(
     mut stop: watch::Receiver<bool>,
     mut emit: E,
     mut approve: A,
-) -> Result<Option<String>>
+) -> Result<Option<KeelTurnOutcome>>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
@@ -1432,6 +1484,7 @@ where
 
     let mut tools = HashMap::<String, String>::new();
     let mut text = String::new();
+    let mut context_tokens = 0u64;
     let mut cancelling = false;
     loop {
         let wait = if cancelling {
@@ -1466,6 +1519,7 @@ where
                     &message["params"]["update"],
                     &mut tools,
                     &mut text,
+                    &mut context_tokens,
                     &mut emit,
                 );
             }
@@ -1521,7 +1575,10 @@ where
                 }
                 return Ok(
                     match (cancelling, message["result"]["stopReason"].as_str()) {
-                        (false, Some("end_turn")) | (false, None) => Some(text),
+                        (false, Some("end_turn")) | (false, None) => Some(KeelTurnOutcome {
+                            answer: text,
+                            context_tokens,
+                        }),
                         _ => None,
                     },
                 );
@@ -1540,7 +1597,7 @@ async fn read_keel_turn<R, W, E, A, F>(
     idle_timeout: Duration,
     mut emit: E,
     mut approve: A,
-) -> Result<String>
+) -> Result<KeelTurnOutcome>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1554,6 +1611,7 @@ where
     let mut ready = false;
     let mut tools = HashMap::<String, String>::new();
     let mut approved_requests = HashSet::new();
+    let mut context_tokens = 0u64;
     loop {
         line.clear();
         // The clock only runs while Desktop waits for the CLI, never while the
@@ -1616,6 +1674,9 @@ where
                 });
             }
             KeelEvent::TurnSummary { summary } => {
+                if let Some(tokens) = turn_summary_tokens(&summary) {
+                    context_tokens = tokens;
+                }
                 emit(AgentEvent::Compacted {
                     note: turn_summary_note(&summary),
                 });
@@ -1659,7 +1720,11 @@ where
                 error,
             } => {
                 if status == "ok" {
-                    return answer.context("Keel CLI finished without a result");
+                    let answer = answer.context("Keel CLI finished without a result")?;
+                    return Ok(KeelTurnOutcome {
+                        answer,
+                        context_tokens,
+                    });
                 }
                 bail!(
                     "{}",
@@ -2369,7 +2434,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(answer, "listed");
+        assert_eq!(answer.answer, "listed");
         fake.await.unwrap();
     }
 
@@ -2518,7 +2583,7 @@ mod tests {
         .expect("fake CLI turn should succeed");
 
         fake.await.expect("fake CLI task");
-        assert_eq!(answer, "Listed the workspace.");
+        assert_eq!(answer.answer, "Listed the workspace.");
         assert!(
             events.iter().any(
                 |e| matches!(e, AgentEvent::ContentDelta { text } if text == "I'll list files.")
@@ -2610,7 +2675,7 @@ mod tests {
         .expect("denied turn should still finish");
 
         fake.await.expect("fake CLI task");
-        assert_eq!(answer, "Stopped.");
+        assert_eq!(answer.answer, "Stopped.");
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -2663,7 +2728,7 @@ mod tests {
             );
         } else {
             assert_eq!(
-                answer.expect("non-mac accepts sandbox none"),
+                answer.expect("non-mac accepts sandbox none").answer,
                 "windows-shaped ok"
             );
         }
@@ -2782,7 +2847,7 @@ mod tests {
         .expect("fake CLI turn should succeed");
 
         fake.await.expect("fake CLI task");
-        assert_eq!(answer, "vetoed");
+        assert_eq!(answer.answer, "vetoed");
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -2888,7 +2953,7 @@ mod tests {
         .expect("file_edit turn completes");
 
         fake.await.expect("fake CLI task");
-        assert_eq!(answer, "edited under shadow");
+        assert_eq!(answer.answer, "edited under shadow");
         let Some(AgentEvent::StagedEditAdded { edit }) = events
             .iter()
             .find(|e| matches!(e, AgentEvent::StagedEditAdded { .. }))
@@ -2993,7 +3058,10 @@ mod tests {
         .await
         .unwrap();
         fake.await.unwrap();
-        assert_eq!(answer.as_deref(), Some("Fixed calc.py."));
+        assert_eq!(
+            answer.as_ref().map(|o| o.answer.as_str()),
+            Some("Fixed calc.py.")
+        );
         assert_eq!(
             asked,
             vec![(
@@ -3159,7 +3227,7 @@ mod tests {
         .await
         .unwrap();
         fake.await.unwrap();
-        assert_eq!(answer.as_deref(), Some(""));
+        assert_eq!(answer.as_ref().map(|o| o.answer.as_str()), Some(""));
     }
 
     #[tokio::test]
@@ -3251,6 +3319,7 @@ mod tests {
                     base_url: "http://127.0.0.1:9/v1",
                     model: "m",
                     profile: Some("minimal"),
+                    max_context_tokens: Some(16384),
                 },
                 stop_rx,
                 |_| {},
@@ -3272,6 +3341,7 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("--profile minimal"), "{args}");
+        assert!(args.contains("--max-context-tokens 16384"), "{args}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3281,24 +3351,26 @@ mod tests {
         // landed, so the turn failed with "Broken pipe" instead of falling back.
         let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             .context("Writing to the Keel CLI");
-        let error = classify_acp_exit(Err(pipe), "error: unknown option --acp").unwrap_err();
+        let error =
+            classify_acp_exit::<String>(Err(pipe), "error: unknown option --acp").unwrap_err();
         assert!(
             error.downcast_ref::<KeelAcpUnsupported>().is_some(),
             "{error:#}"
         );
 
         let quiet = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        let error = classify_acp_exit(Err(quiet), "").unwrap_err();
+        let error = classify_acp_exit::<String>(Err(quiet), "").unwrap_err();
         assert!(error.downcast_ref::<KeelAcpUnsupported>().is_none());
 
         let other =
-            classify_acp_exit(Err(anyhow::anyhow!("model said no")), "unknown option").unwrap_err();
+            classify_acp_exit::<String>(Err(anyhow::anyhow!("model said no")), "unknown option")
+                .unwrap_err();
         assert!(
             other.downcast_ref::<KeelAcpUnsupported>().is_none(),
             "{other:#}"
         );
         assert_eq!(
-            classify_acp_exit(Ok(Some("done".into())), "")
+            classify_acp_exit(Ok(Some(String::from("done"))), "")
                 .unwrap()
                 .as_deref(),
             Some("done")
@@ -3317,6 +3389,7 @@ mod tests {
                 base_url: "http://127.0.0.1:9/v1",
                 model: "m",
                 profile: Some("everything"),
+                max_context_tokens: None,
             },
             stop_rx,
             |_| {},
@@ -3330,6 +3403,66 @@ mod tests {
                 || error.contains("Install the current Keel CLI"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn acp_projects_turn_summary_context_tokens_and_subagent_updates() {
+        let mut tools = HashMap::new();
+        let mut text = String::new();
+        let mut context_tokens = 0u64;
+        let mut events = Vec::new();
+        let mut emit = |event: AgentEvent| events.push(event);
+
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_start",
+                "label": "researcher: inspect auth"
+            }),
+            &mut tools,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "subagent_end",
+                "label": "researcher: inspect auth"
+            }),
+            &mut tools,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "turn_summary",
+                "summary": {
+                    "tool_calls": 2,
+                    "modified_files": ["src/lib.rs"],
+                    "lines_added": 4,
+                    "lines_deleted": 1,
+                    "estimated_tokens": 1420
+                }
+            }),
+            &mut tools,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+
+        assert_eq!(context_tokens, 1420);
+        let notes: Vec<String> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Compacted { note } => Some(note),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0], "Subagent started: researcher: inspect auth");
+        assert_eq!(notes[1], "Subagent finished: researcher: inspect auth");
+        assert!(notes[2].contains("2 tool calls"), "{}", notes[2]);
+        assert!(notes[2].contains("about 1420 tokens"), "{}", notes[2]);
     }
 
     #[test]
