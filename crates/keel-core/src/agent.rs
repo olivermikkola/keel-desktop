@@ -203,6 +203,12 @@ pub enum AgentEvent {
     Compacted {
         note: String,
     },
+    SubagentStart {
+        label: String,
+    },
+    SubagentEnd {
+        label: String,
+    },
     TurnFinished {
         content: String,
         thinking: Option<String>,

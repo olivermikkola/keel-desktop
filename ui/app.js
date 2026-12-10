@@ -41,8 +41,10 @@ import {
   pickInitialSession,
   formatRelativeTime,
   formatTokenCount,
+  formatActiveSubagentsSummary,
   modelFitBadge,
   modelFitLabel,
+  reduceSubagentEvent,
   normalizeAppearance,
   normalizeDownloadQueue,
   shortPath,
@@ -84,6 +86,7 @@ const appState = {
   streamingText: "",
   streamingThinking: "",
   streamingTools: [],
+  streamingSubagents: [],
   downloadProgress: {},
   downloadQueue: { active_model_id: null, paused: false, items: [] },
   busyModelId: null,
@@ -1289,9 +1292,9 @@ function renderContextMeter() {
   const pill = els.contextMeterPill;
   const b = appState.bootstrap;
   if (!pill || !b) return;
-  // Keel Code (CLI) keeps and compacts its own context and doesn't report usage,
-  // so summing the saved transcript (whole files from tool results) here gave
-  // numbers like "145K / 8.2K" for a turn whose real prompt was ~40K.
+  // Keel Code (CLI) reports its real context usage via `turn_summary` at turn end;
+  // until then avoid summing raw saved transcripts (whole files from tool results)
+  // which can wildly overcount compared to the CLI's compacted window.
   const cliCode = appState.session?.app_preset === "code" && b.config?.harness_mode === "keel-cli";
   const used = appState.lastContextTokens || (cliCode ? 0 : estimateSessionTokens(appState.session?.messages || []));
   const meter = formatContextMeter(used, activeContextBudget(b));
@@ -1757,6 +1760,15 @@ let streamingRafId = null;
 let streamingStartedAt = 0;
 
 function renderStreamingInnerHtml() {
+  const subagents = appState.streamingSubagents || [];
+  const subagentHtml = subagents.length
+    ? `<div class="subagent-strip" role="status" aria-live="polite">${subagents
+        .map(
+          (label) =>
+            `<span class="subagent-pill"><span class="subagent-dot" aria-hidden="true"></span>${escapeHtml(label)}</span>`
+        )
+        .join("")}</div>`
+    : "";
   const toolsHtml = appState.streamingTools.map(renderToolOrEditHtml).join("");
   const elapsed = streamingStartedAt ? Math.max(1, Math.round((Date.now() - streamingStartedAt) / 1000)) : 0;
   const thinkingSummary = appState.streamingText
@@ -1770,7 +1782,7 @@ function renderStreamingInnerHtml() {
     : appState.streamingThinking
       ? `<p class="muted">Reasoning locally…</p>`
       : renderMarkdown("Working...");
-  return `${thinkingHtml}${toolsHtml}<div class="bubble markdown-body">${bodyContent}</div>`;
+  return `${thinkingHtml}${subagentHtml}${toolsHtml}<div class="bubble markdown-body">${bodyContent}</div>`;
 }
 
 function updateStreamingNode() {
@@ -2041,6 +2053,12 @@ function handleAgentEvent(ev) {
   } else if (ev.type === "compacted") {
     if (ev.note) showToast(ev.note);
     return;
+  } else if (ev.type === "subagent_start" || ev.type === "subagent_end") {
+    appState.streamingSubagents = reduceSubagentEvent(appState.streamingSubagents, ev);
+    if (appState.streaming && els.telemetryLeft) {
+      const summary = formatActiveSubagentsSummary(appState.streamingSubagents);
+      els.telemetryLeft.textContent = summary ? `Working · ${summary}` : "Working";
+    }
   } else if (ev.type === "tool_call_start") {
     appState.streamingAfterTool = true;
     appState.streamingTools.push({
@@ -2072,6 +2090,7 @@ function handleAgentEvent(ev) {
     notifyApprovalNeeded(ev);
     if (appState.activeView === "home") renderHomeView();
   } else if (ev.type === "turn_finished") {
+    appState.streamingSubagents = [];
     const fromServer = Number(ev.elapsed_secs);
     const fromClock = streamingStartedAt ? (Date.now() - streamingStartedAt) / 1000 : 0;
     appState.lastAnswerSeconds = fromServer > 0 ? fromServer : fromClock;
@@ -2178,6 +2197,7 @@ async function sendCurrentPrompt() {
   appState.streamingAfterTool = false;
   appState.streamingThinking = "";
   appState.streamingTools = [];
+  appState.streamingSubagents = [];
   els.sendBtn.classList.add("hidden");
   els.stopBtn.classList.remove("hidden");
   renderChat();
@@ -2218,6 +2238,7 @@ async function sendCurrentPrompt() {
     });
   } finally {
     appState.streaming = false;
+    appState.streamingSubagents = [];
     updateJumpLatest();
     streamingStartedAt = 0;
     if (streamingRafId !== null && typeof cancelAnimationFrame === "function") {

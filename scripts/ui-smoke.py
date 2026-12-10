@@ -257,7 +257,8 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
    const edit={id:'acp-edit-1',kind:'edit',path:'calc.py',summary:'Keel CLI edit · calc.py',diff:'--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n',added_lines:1,removed_lines:1,status:'applied'};
    window.__test.acp.session.staged_edits.push(edit);
    emit('keel://agent-event',{type:'staged_edit_added',edit});
-   emit('keel://agent-event',{type:'tool_call_result',name:'edit_file',result:'edited calc.py',is_error:false,edit_id:null});
+   emit('keel://agent-event',{type:'tool_call_result',name:'edit_file',result:'edited calc.py',is_error:false,edit_id:'acp-edit-1'});
+   emit('keel://agent-event',{type:'subagent_start',label:'researcher: verify calc.py'});
    emit('keel://agent-event',{type:'content_delta',text:'Fixed add(). Now running'});
   }
   result=null;break;
@@ -572,6 +573,9 @@ async def acp_code_mode(browser, port):
     await page.wait_for_function("window.__test.acpDecision === 'allow_once'")
     await page.locator('.approval-card').wait_for(state='detached')
     assert await page.locator('#telemetry-left').inner_text() != 'Waiting for approval'
+    await page.locator('.subagent-pill').get_by_text('researcher: verify calc.py', exact=False).wait_for()
+    assert '1 worker' in await page.locator('#telemetry-left').inner_text()
+    await page.locator('.inline-edit-card').get_by_text('Keel CLI edit · calc.py', exact=False).wait_for()
     await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
     await page.locator('[data-viewer-tab=diff]').wait_for()
     await page.get_by_text('return a + b', exact=False).first.wait_for(state='attached')
@@ -582,6 +586,7 @@ async def acp_code_mode(browser, port):
     assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='stop_generation').length===1")
     await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
     await page.locator('#send-btn').wait_for()
+    assert await page.locator('.subagent-pill').count() == 0
     # The CLI already wrote this edit: no second Approve, but it can be undone.
     assert await page.locator('#diff-pane-approve').count() == 0
     await page.locator('#diff-pane-undo').click()
