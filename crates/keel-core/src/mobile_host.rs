@@ -81,6 +81,9 @@ pub struct MobileHostStatus {
     pub pending_approvals: usize,
     pub schedule_count: usize,
     pub error: Option<String>,
+    /// Whether the computer's firewall is likely to keep phones out.
+    #[serde(default = "crate::firewall::FirewallStatus::clear")]
+    pub firewall: crate::firewall::FirewallStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +344,7 @@ impl MobileHostHandle {
             pending_approvals,
             schedule_count,
             error: None,
+            firewall: crate::firewall::status(&self.runtime.data_dir, self.port),
         }
     }
 
@@ -374,6 +378,7 @@ pub fn stopped_status(port: u16, error: Option<String>) -> MobileHostStatus {
         pending_approvals: 0,
         schedule_count: 0,
         error,
+        firewall: crate::firewall::FirewallStatus::clear(),
     }
 }
 
@@ -1766,11 +1771,16 @@ pub async fn start_mobile_host(
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { continue };
+                    let Ok((stream, peer)) = accepted else { continue };
                     let acceptor = acceptor.clone();
                     let rt = Arc::clone(&server_runtime);
                     tokio::spawn(async move {
                         if let Ok(tls) = acceptor.accept(stream).await {
+                            // A completed TLS handshake from another machine proves the
+                            // firewall lets phones in on this port.
+                            if !peer.ip().is_loopback() {
+                                crate::firewall::remember_port_reachable(&rt.data_dir, actual_port);
+                            }
                             let _ = handle_http_connection(tls, rt).await;
                         }
                     });

@@ -586,6 +586,7 @@ fn main() {
             commands::set_run_in_background,
             commands::notify_turn_finished,
             commands::rotate_mobile_host_token,
+            commands::allow_mobile_host_firewall,
             commands::list_host_schedules,
             commands::create_host_schedule,
             commands::delete_host_schedule,

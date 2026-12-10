@@ -3935,6 +3935,27 @@ pub async fn get_mobile_host_status(
     }
 }
 
+/// Opens the Keel Mobile port in the computer's firewall (ufw or firewalld)
+/// behind one system password prompt, then returns the refreshed status.
+#[tauri::command]
+pub async fn allow_mobile_host_firewall(
+    state: State<'_, AppState>,
+) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+    let port = {
+        let guard = state.mobile_host.lock().await;
+        match *guard {
+            Some(ref handle) => handle.port,
+            None => state.config.lock().await.mobile_host_port,
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || keel_core::firewall::allow_port(&data_dir, port))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    get_mobile_host_status(state).await
+}
+
 #[tauri::command]
 pub async fn set_mobile_host_enabled(
     app: AppHandle,
