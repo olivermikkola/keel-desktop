@@ -15,6 +15,7 @@ import {
   findReusableEmptySession,
   formatBytes,
   formatContextMeter,
+  formatActiveSubagentsSummary,
   formatLiveTelemetry,
   formatRelativeTime,
   modelFitBadge,
@@ -22,6 +23,7 @@ import {
   normalizeAppearance,
   parseDiffLines,
   pickInitialSession,
+  reduceSubagentEvent,
   shortPath,
 } from "../state.js";
 
@@ -254,4 +256,23 @@ test("narration after a tool step starts a new paragraph", () => {
   assert.equal(withParagraphBreak("Done.\n"), "Done.\n\n");
   assert.equal(withParagraphBreak("Done.\n\n"), "Done.\n\n");
   assert.equal(withParagraphBreak(""), "");
+});
+
+test("subagent lifecycle reducer tracks parallel workers cleanly", () => {
+  let active = [];
+  active = reduceSubagentEvent(active, { type: "subagent_start", label: "researcher: inspect auth" });
+  assert.deepEqual(active, ["researcher: inspect auth"]);
+  assert.equal(formatActiveSubagentsSummary(active), "1 worker · researcher: inspect auth");
+
+  active = reduceSubagentEvent(active, { type: "subagent_start", label: "auditor: check permissions" });
+  assert.deepEqual(active, ["researcher: inspect auth", "auditor: check permissions"]);
+  assert.equal(formatActiveSubagentsSummary(active), "2 workers running");
+
+  active = reduceSubagentEvent(active, { type: "subagent_end", label: "researcher: inspect auth" });
+  assert.deepEqual(active, ["auditor: check permissions"]);
+  assert.equal(formatActiveSubagentsSummary(active), "1 worker · auditor: check permissions");
+
+  active = reduceSubagentEvent(active, { type: "subagent_end", label: "auditor: check permissions" });
+  assert.deepEqual(active, []);
+  assert.equal(formatActiveSubagentsSummary(active), "");
 });

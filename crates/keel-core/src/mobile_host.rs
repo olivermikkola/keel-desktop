@@ -1210,6 +1210,8 @@ impl MobileHostRuntime {
                         }
                         AgentEvent::ApprovalRequired { .. }
                         | AgentEvent::Compacted { .. }
+                        | AgentEvent::SubagentStart { .. }
+                        | AgentEvent::SubagentEnd { .. }
                         | AgentEvent::TurnFinished { .. } => {}
                     }
                 },

@@ -361,3 +361,30 @@ export function downloadQueueSummary(queue) {
   }
   return "";
 }
+
+export function reduceSubagentEvent(active = [], event) {
+  const list = Array.isArray(active) ? [...active] : [];
+  if (!event || !event.type) return list;
+  const label = String(event.label || "").trim() || "Subagent";
+  if (event.type === "subagent_start") {
+    list.push(label);
+    return list;
+  }
+  if (event.type === "subagent_end") {
+    const idx = list.indexOf(label);
+    if (idx !== -1) {
+      list.splice(idx, 1);
+    } else if (list.length > 0) {
+      list.shift();
+    }
+    return list;
+  }
+  return list;
+}
+
+export function formatActiveSubagentsSummary(active = []) {
+  const list = Array.isArray(active) ? active.filter(Boolean) : [];
+  if (!list.length) return "";
+  if (list.length === 1) return `1 worker · ${list[0]}`;
+  return `${list.length} workers running`;
+}

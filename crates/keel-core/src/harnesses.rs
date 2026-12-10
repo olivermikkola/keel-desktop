@@ -808,6 +808,14 @@ enum KeelEvent {
     TurnSummary {
         summary: Value,
     },
+    SubagentStart {
+        #[serde(default)]
+        label: String,
+    },
+    SubagentEnd {
+        #[serde(default)]
+        label: String,
+    },
     Done {
         status: String,
         answer: Option<String>,
@@ -1253,6 +1261,7 @@ fn acp_response_error(message: &Value) -> Option<String> {
 fn project_acp_update(
     update: &Value,
     tools: &mut HashMap<String, String>,
+    edit_ids: &mut HashMap<String, String>,
     text: &mut String,
     context_tokens: &mut u64,
     emit: &mut impl FnMut(AgentEvent),
@@ -1302,6 +1311,9 @@ fn project_acp_update(
                         diff,
                         (!id.is_empty()).then(|| id.to_string()),
                     );
+                    if !id.is_empty() {
+                        edit_ids.insert(id.to_string(), edit.id.clone());
+                    }
                     emit(AgentEvent::StagedEditAdded { edit });
                 }
             }
@@ -1324,11 +1336,12 @@ fn project_acp_update(
                 _ => return,
             };
             if let Some(name) = tools.remove(id) {
+                let edit_id = edit_ids.remove(id);
                 emit(AgentEvent::ToolCallResult {
                     name,
                     result,
                     is_error,
-                    edit_id: None,
+                    edit_id,
                 });
             }
         }
@@ -1344,21 +1357,21 @@ fn project_acp_update(
         }
         "subagent_start" => {
             let label = update["label"].as_str().unwrap_or_default().trim();
-            let note = if label.is_empty() {
-                "Subagent started.".to_string()
+            let label = if label.is_empty() {
+                "Subagent".to_string()
             } else {
-                format!("Subagent started: {label}")
+                label.to_string()
             };
-            emit(AgentEvent::Compacted { note });
+            emit(AgentEvent::SubagentStart { label });
         }
         "subagent_end" => {
             let label = update["label"].as_str().unwrap_or_default().trim();
-            let note = if label.is_empty() {
-                "Subagent finished.".to_string()
+            let label = if label.is_empty() {
+                "Subagent".to_string()
             } else {
-                format!("Subagent finished: {label}")
+                label.to_string()
             };
-            emit(AgentEvent::Compacted { note });
+            emit(AgentEvent::SubagentEnd { label });
         }
         _ => {}
     }
@@ -1483,6 +1496,7 @@ where
     .await?;
 
     let mut tools = HashMap::<String, String>::new();
+    let mut edit_ids = HashMap::<String, String>::new();
     let mut text = String::new();
     let mut context_tokens = 0u64;
     let mut cancelling = false;
@@ -1518,6 +1532,7 @@ where
                 project_acp_update(
                     &message["params"]["update"],
                     &mut tools,
+                    &mut edit_ids,
                     &mut text,
                     &mut context_tokens,
                     &mut emit,
@@ -1610,6 +1625,7 @@ where
     let mut line = Vec::new();
     let mut ready = false;
     let mut tools = HashMap::<String, String>::new();
+    let mut edit_ids = HashMap::<String, String>::new();
     let mut approved_requests = HashSet::new();
     let mut context_tokens = 0u64;
     loop {
@@ -1656,11 +1672,12 @@ where
             KeelEvent::ToolResult { id, output } => {
                 if let Some(name) = tools.remove(&id) {
                     let failed = output.starts_with("error:") || output.starts_with("[Denied");
+                    let edit_id = edit_ids.remove(&id);
                     emit(AgentEvent::ToolCallResult {
                         name,
                         result: output,
                         is_error: failed,
-                        edit_id: None,
+                        edit_id,
                     });
                 }
             }
@@ -1679,6 +1696,26 @@ where
                 }
                 emit(AgentEvent::Compacted {
                     note: turn_summary_note(&summary),
+                });
+            }
+            KeelEvent::SubagentStart { label } => {
+                let label = label.trim();
+                emit(AgentEvent::SubagentStart {
+                    label: if label.is_empty() {
+                        "Subagent".to_string()
+                    } else {
+                        label.to_string()
+                    },
+                });
+            }
+            KeelEvent::SubagentEnd { label } => {
+                let label = label.trim();
+                emit(AgentEvent::SubagentEnd {
+                    label: if label.is_empty() {
+                        "Subagent".to_string()
+                    } else {
+                        label.to_string()
+                    },
                 });
             }
             KeelEvent::ApprovalRequest {
@@ -1742,7 +1779,10 @@ where
                 if path.is_empty() || diff.trim().is_empty() {
                     continue;
                 }
-                let edit = staged_edit_from_cli_file_edit(path, diff, tool_call_id);
+                let edit = staged_edit_from_cli_file_edit(path, diff, tool_call_id.clone());
+                if let Some(tc_id) = tool_call_id.filter(|id| !id.trim().is_empty()) {
+                    edit_ids.insert(tc_id, edit.id.clone());
+                }
                 emit(AgentEvent::StagedEditAdded { edit });
             }
             _ => {}
@@ -3408,6 +3448,7 @@ mod tests {
     #[test]
     fn acp_projects_turn_summary_context_tokens_and_subagent_updates() {
         let mut tools = HashMap::new();
+        let mut edit_ids = HashMap::new();
         let mut text = String::new();
         let mut context_tokens = 0u64;
         let mut events = Vec::new();
@@ -3419,6 +3460,7 @@ mod tests {
                 "label": "researcher: inspect auth"
             }),
             &mut tools,
+            &mut edit_ids,
             &mut text,
             &mut context_tokens,
             &mut emit,
@@ -3429,6 +3471,50 @@ mod tests {
                 "label": "researcher: inspect auth"
             }),
             &mut tools,
+            &mut edit_ids,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-edit-1",
+                "title": "edit_file",
+                "rawInput": {"path": "src/lib.rs"}
+            }),
+            &mut tools,
+            &mut edit_ids,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-edit-1",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/lib.rs",
+                    "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                }]
+            }),
+            &mut tools,
+            &mut edit_ids,
+            &mut text,
+            &mut context_tokens,
+            &mut emit,
+        );
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-edit-1",
+                "status": "completed",
+                "rawOutput": "edited src/lib.rs"
+            }),
+            &mut tools,
+            &mut edit_ids,
             &mut text,
             &mut context_tokens,
             &mut emit,
@@ -3445,12 +3531,27 @@ mod tests {
                 }
             }),
             &mut tools,
+            &mut edit_ids,
             &mut text,
             &mut context_tokens,
             &mut emit,
         );
 
         assert_eq!(context_tokens, 1420);
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::SubagentStart { label } if label == "researcher: inspect auth")
+        ));
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::SubagentEnd { label } if label == "researcher: inspect auth")
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallResult {
+                name,
+                edit_id: Some(edit_id),
+                ..
+            } if name == "edit_file" && edit_id == "call-edit-1"
+        )));
         let notes: Vec<String> = events
             .into_iter()
             .filter_map(|e| match e {
@@ -3458,11 +3559,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(notes.len(), 3);
-        assert_eq!(notes[0], "Subagent started: researcher: inspect auth");
-        assert_eq!(notes[1], "Subagent finished: researcher: inspect auth");
-        assert!(notes[2].contains("2 tool calls"), "{}", notes[2]);
-        assert!(notes[2].contains("about 1420 tokens"), "{}", notes[2]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("2 tool calls"), "{}", notes[0]);
+        assert!(notes[0].contains("about 1420 tokens"), "{}", notes[0]);
     }
 
     #[test]
