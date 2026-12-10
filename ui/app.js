@@ -4373,7 +4373,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
         : info.available
           ? `<p class="muted">Keel Desktop <strong>v${escapeHtml(String(info.version || "").replace(/^v/i, ""))}</strong> is available (current: v${escapeHtml(info.current_version)}). ${
               info.can_install_in_place
-                ? "Updates download, verify, and restart right inside Keel."
+                ? "Updates download, verify their signature, and restart right inside Keel. On Linux packages Keel asks for your password once."
                 : "Installed via system package — open the release page to download the updated package."
             }</p>`
           : `<p class="muted">Keel Desktop v${escapeHtml(info.current_version)} is up to date.</p>`;

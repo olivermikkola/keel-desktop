@@ -1,7 +1,8 @@
 use crate::commands::AppState;
 use keel_core::updates::{
-    can_install_in_place_on_this_host, fetch_github_latest_release, is_newer_version,
-    AppUpdateInfo, RELEASES_PAGE_URL,
+    can_install_in_place_on_this_host, fetch_github_latest_release, install_method_on_this_host,
+    is_newer_version, linux_package_asset, release_asset_url, running_executable, AppUpdateInfo,
+    InstallMethod, RELEASES_PAGE_URL,
 };
 use serde::Serialize;
 use std::sync::{
@@ -66,18 +67,26 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateInfo, String> {
         }
     }
 
-    fetch_github_latest_release(&current)
+    let mut info = fetch_github_latest_release(&current)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    info.can_install_in_place = in_place;
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if !can_install_in_place_on_this_host() {
-        return Err(
-            "Automatic in-place updates are supported on macOS, Windows, and Linux AppImage. Use Download installer to update this package."
-                .to_string(),
-        );
+    match install_method_on_this_host() {
+        InstallMethod::InPlace => {}
+        method @ (InstallMethod::Deb | InstallMethod::Rpm) => {
+            return install_linux_package_update(app, state, method).await;
+        }
+        InstallMethod::Manual => {
+            return Err(
+                "This copy of Keel Desktop wasn't installed from a package, so it can't update itself. Use Download installer."
+                    .to_string(),
+            );
+        }
     }
 
     let updater = app
@@ -127,4 +136,197 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
         .map_err(|e| format!("Update installation failed: {e}"))?;
 
     app.restart();
+}
+
+/// The updater public key from `tauri.conf.json`, so package downloads are
+/// checked against the same signature as in-place updates.
+fn updater_pubkey(app: &AppHandle) -> Result<String, String> {
+    let plugins = &app.config().plugins.0;
+    plugins
+        .get("updater")
+        .and_then(|u| u.get("pubkey"))
+        .and_then(|k| k.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Updater public key is missing from the app config.".to_string())
+}
+
+fn decode_b64_text(raw: &str) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("Bad base64 in signature data: {e}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("Bad signature text: {e}"))
+}
+
+/// Verifies a release asset against its `.sig` (Tauri/minisign format).
+pub(crate) fn verify_release_signature(
+    pubkey_b64: &str,
+    sig_b64: &str,
+    data: &[u8],
+) -> Result<(), String> {
+    let public_key = minisign_verify::PublicKey::decode(&decode_b64_text(pubkey_b64)?)
+        .map_err(|e| format!("Bad updater public key: {e}"))?;
+    let signature = minisign_verify::Signature::decode(&decode_b64_text(sig_b64)?)
+        .map_err(|e| format!("Bad update signature: {e}"))?;
+    public_key.verify(data, &signature, true).map_err(|_| {
+        "The downloaded update failed its signature check, so it was not installed.".to_string()
+    })
+}
+
+async fn install_linux_package_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    method: InstallMethod,
+) -> Result<(), String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let info = fetch_github_latest_release(current)
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = match (info.available, info.version) {
+        (true, Some(v)) => v,
+        _ => return Err("Keel Desktop is already up to date.".to_string()),
+    };
+    let asset = linux_package_asset(method, &version, std::env::consts::ARCH).ok_or_else(|| {
+        format!(
+            "There is no {} package for this computer ({}). Use Download installer.",
+            if method == InstallMethod::Deb {
+                ".deb"
+            } else {
+                ".rpm"
+            },
+            std::env::consts::ARCH
+        )
+    })?;
+    let pubkey = updater_pubkey(&app)?;
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("keel-desktop/{current}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let sig = client
+        .get(release_asset_url(&version, &format!("{asset}.sig")))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not download the update signature: {e}"))?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut resp = client
+        .get(release_asset_url(&version, &asset))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not download the update: {e}"))?;
+    let total = resp.content_length();
+    let mut data: Vec<u8> = Vec::with_capacity(total.unwrap_or(0) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
+        data.extend_from_slice(&chunk);
+        let _ = app.emit(
+            "keel://app-update-progress",
+            AppUpdateProgress {
+                downloaded_bytes: data.len() as u64,
+                total_bytes: total,
+                done: false,
+            },
+        );
+    }
+    verify_release_signature(&pubkey, &sig, &data)?;
+
+    let dir = state.data_dir.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&asset);
+    std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "keel://app-update-progress",
+        AppUpdateProgress {
+            downloaded_bytes: data.len() as u64,
+            total_bytes: Some(data.len() as u64),
+            done: true,
+        },
+    );
+
+    let relaunch = running_executable().unwrap_or_else(|| "/usr/bin/keel-desktop".into());
+    let pkg = path.to_string_lossy().to_string();
+    let args: Vec<String> = match method {
+        InstallMethod::Deb => vec!["apt-get".into(), "install".into(), "-y".into(), pkg],
+        _ if std::path::Path::new("/usr/bin/dnf").exists() => {
+            vec!["dnf".into(), "install".into(), "-y".into(), pkg]
+        }
+        _ => vec!["rpm".into(), "-U".into(), pkg],
+    };
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("pkexec").args(&args).output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("Could not start the password prompt: {e}"))?;
+    let _ = std::fs::remove_file(&path);
+    match out.status.code() {
+        Some(0) => {}
+        Some(126) | Some(127) => {
+            return Err(
+                "The password prompt was cancelled, so the update wasn't installed.".to_string(),
+            )
+        }
+        _ => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            return Err(format!("The update couldn't be installed: {last}"));
+        }
+    }
+
+    // Stop the local model, then start the new version once this one has exited.
+    state.runtime.lock().await.stop().await;
+    let _ = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("sleep 2; exec \"$0\"")
+        .arg(&relaunch)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_release_signature;
+
+    // Updater public key from tauri.conf.json.
+    const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2QkY0OEI4MzBGRTlCRDcKUldUWG0vNHd1RWkvOWtSWFlUemVvb0xOV3J0R3MrRG5ZZjl3c2M2MlNibW1hVjhaNi9JQ3NxTzYK";
+
+    #[test]
+    fn rejects_garbage_signature() {
+        assert!(verify_release_signature(PUBKEY, "bm90IGEgc2lnbmF0dXJl", b"data").is_err());
+    }
+
+    /// Real v0.8.3 release assets. Run with
+    /// `KEEL_UPDATE_DEB=path/to/Keel.Desktop_0.8.3_amd64.deb KEEL_UPDATE_SIG=path/to/.deb.sig cargo test -p keel-desktop real_release`.
+    #[test]
+    fn real_release_deb_signature() {
+        let (Ok(deb), Ok(sig)) = (
+            std::env::var("KEEL_UPDATE_DEB"),
+            std::env::var("KEEL_UPDATE_SIG"),
+        ) else {
+            return;
+        };
+        let data = std::fs::read(deb).unwrap();
+        let sig = std::fs::read_to_string(sig).unwrap();
+        verify_release_signature(PUBKEY, &sig, &data).expect("real release must verify");
+        let mut tampered = data.clone();
+        tampered[100] ^= 1;
+        assert!(verify_release_signature(PUBKEY, &sig, &tampered).is_err());
+        println!("verified {} bytes; tampered copy rejected", data.len());
+    }
 }
