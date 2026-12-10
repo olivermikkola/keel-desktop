@@ -2388,6 +2388,8 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "keel-core",
+ "minisign-verify",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

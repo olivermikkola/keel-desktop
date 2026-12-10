@@ -28,16 +28,91 @@ struct GithubReleasePayload {
     html_url: Option<String>,
 }
 
-/// True when Tauri's in-place signed updater can replace the running executable on this OS.
-pub fn can_install_in_place_on_this_host() -> bool {
+/// How this copy of Keel Desktop can update itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMethod {
+    /// Tauri's signed updater replaces the app (macOS, Windows, Linux AppImage).
+    InPlace,
+    /// Installed from the `.deb`: download the signed `.deb` and install it with apt.
+    Deb,
+    /// Installed from the `.rpm`: download the signed `.rpm` and install it with dnf/rpm.
+    Rpm,
+    /// Dev build or unknown copy: only the release page can help.
+    Manual,
+}
+
+/// The running executable, without the " (deleted)" suffix Linux adds once a
+/// package upgrade has replaced the file on disk.
+pub fn running_executable() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let text = exe.to_string_lossy();
+    Some(match text.strip_suffix(" (deleted)") {
+        Some(stripped) => std::path::PathBuf::from(stripped),
+        None => exe,
+    })
+}
+
+fn package_owns(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn install_method_on_this_host() -> InstallMethod {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("APPIMAGE").is_some()
+        if std::env::var_os("APPIMAGE").is_some() {
+            return InstallMethod::InPlace;
+        }
+        match running_executable() {
+            Some(exe) => install_method_for_executable(&exe),
+            None => InstallMethod::Manual,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        InstallMethod::InPlace
     }
+}
+
+/// Which package manager owns `exe` (Linux). Copies outside `/usr` are never package-owned.
+pub fn install_method_for_executable(exe: &std::path::Path) -> InstallMethod {
+    if !exe.starts_with("/usr/") {
+        return InstallMethod::Manual;
+    }
+    let path = exe.to_string_lossy().to_string();
+    if package_owns("dpkg-query", &["-S", &path]) {
+        InstallMethod::Deb
+    } else if package_owns("rpm", &["-qf", &path]) {
+        InstallMethod::Rpm
+    } else {
+        InstallMethod::Manual
+    }
+}
+
+/// True when Keel can install an update itself (signed updater or system package).
+pub fn can_install_in_place_on_this_host() -> bool {
+    install_method_on_this_host() != InstallMethod::Manual
+}
+
+/// Release asset for a Linux package update, matching the names the release workflow publishes.
+pub fn linux_package_asset(method: InstallMethod, version: &str, arch: &str) -> Option<String> {
+    let v = version.trim().trim_start_matches(['v', 'V']);
+    match (method, arch) {
+        (InstallMethod::Deb, "x86_64") => Some(format!("Keel.Desktop_{v}_amd64.deb")),
+        (InstallMethod::Rpm, "x86_64") => Some(format!("Keel.Desktop-{v}-1.x86_64.rpm")),
+        _ => None,
+    }
+}
+
+pub fn release_asset_url(version: &str, asset: &str) -> String {
+    let v = version.trim().trim_start_matches(['v', 'V']);
+    format!("https://github.com/olivermikkola/keel-desktop/releases/download/v{v}/{asset}")
 }
 
 /// Compares semantic versions (`0.7.0`, `v0.7.1`, `0.8.0-rc.1`).
@@ -129,6 +204,57 @@ mod tests {
         assert!(!is_newer_version("0.7.1", "0.7.0"));
         assert!(!is_newer_version("0.7.1", "0.7.1-rc.1"));
         assert!(!is_newer_version("0.7.0", "not-a-version"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_package_owned_executable() {
+        // A hand-copied binary (how the Beelink ran 0.8.2) can't update itself.
+        assert_eq!(
+            install_method_for_executable(std::path::Path::new(
+                "/home/someone/.local/bin/keel-desktop"
+            )),
+            InstallMethod::Manual
+        );
+        assert_eq!(
+            install_method_for_executable(std::path::Path::new(
+                "/usr/bin/definitely-not-a-keel-binary"
+            )),
+            InstallMethod::Manual
+        );
+        // On a machine with the .deb installed, the real binary is apt-owned.
+        if std::path::Path::new("/usr/bin/keel-desktop").exists()
+            && std::path::Path::new("/usr/bin/dpkg-query").exists()
+        {
+            let m = install_method_for_executable(std::path::Path::new("/usr/bin/keel-desktop"));
+            println!("/usr/bin/keel-desktop -> {m:?}");
+            assert_eq!(m, InstallMethod::Deb);
+        }
+    }
+
+    #[test]
+    fn linux_package_assets_match_release_names() {
+        // Names published on the v0.8.3 release.
+        assert_eq!(
+            linux_package_asset(InstallMethod::Deb, "v0.8.3", "x86_64").as_deref(),
+            Some("Keel.Desktop_0.8.3_amd64.deb")
+        );
+        assert_eq!(
+            linux_package_asset(InstallMethod::Rpm, "0.8.3", "x86_64").as_deref(),
+            Some("Keel.Desktop-0.8.3-1.x86_64.rpm")
+        );
+        assert_eq!(
+            linux_package_asset(InstallMethod::Deb, "0.8.3", "aarch64"),
+            None
+        );
+        assert_eq!(
+            linux_package_asset(InstallMethod::Manual, "0.8.3", "x86_64"),
+            None
+        );
+        assert_eq!(
+            release_asset_url("0.8.3", "Keel.Desktop_0.8.3_amd64.deb"),
+            "https://github.com/olivermikkola/keel-desktop/releases/download/v0.8.3/Keel.Desktop_0.8.3_amd64.deb"
+        );
     }
 
     #[test]
