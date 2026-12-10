@@ -1920,16 +1920,12 @@ pub async fn send_message(
 
     if let Some(log) = cli_log {
         let profile = cfg.code_profile.clone();
-        return stream_keel_cli(
-            &app,
-            &state,
-            session,
-            &input.prompt,
-            &log,
-            &rt_status,
-            &profile,
-        )
-        .await;
+        let options = KeelCliOptions {
+            log: &log,
+            profile: &profile,
+            shadow: !cfg.auto_apply_edits,
+        };
+        return stream_keel_cli(&app, &state, session, &input.prompt, &rt_status, options).await;
     }
 
     // External harnesses are explicitly a Code capability; Chat never runs them.
@@ -2242,14 +2238,19 @@ pub async fn send_message(
     Ok(session)
 }
 
+struct KeelCliOptions<'a> {
+    log: &'a Path,
+    profile: &'a str,
+    shadow: bool,
+}
+
 async fn stream_keel_cli(
     app: &AppHandle,
     state: &AppState,
     session: ChatSession,
     prompt: &str,
-    log: &Path,
     runtime: &RuntimeStatus,
-    profile: &str,
+    options: KeelCliOptions<'_>,
 ) -> Result<ChatSession, String> {
     let root = session
         .active_workspace()
@@ -2329,12 +2330,13 @@ async fn stream_keel_cli(
     let result = match run_keel_acp_turn(
         KeelAcpTurn {
             root: &root,
-            log,
+            log: options.log,
             prompt,
             base_url: &runtime.base_url,
             model,
-            profile: Some(profile),
+            profile: Some(options.profile),
             max_context_tokens,
+            shadow: options.shadow,
         },
         receiver.clone(),
         &mut emit,
@@ -2349,11 +2351,12 @@ async fn stream_keel_cli(
             run_keel_cli_turn(
                 KeelCliTurn {
                     root: &root,
-                    log,
+                    log: options.log,
                     prompt,
                     base_url: &runtime.base_url,
                     model,
                     max_context_tokens,
+                    shadow: options.shadow,
                 },
                 receiver,
                 &mut emit,

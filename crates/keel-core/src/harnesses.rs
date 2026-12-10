@@ -419,6 +419,8 @@ pub struct KeelCliTurn<'a> {
     pub model: &'a str,
     /// Optional context window budget (`--max-context-tokens`).
     pub max_context_tokens: Option<usize>,
+    /// Stage file edits in Keel CLI's in-memory shadow VFS (`--shadow`) for Diff review.
+    pub shadow: bool,
 }
 
 const MAX_EVENT_BYTES: u64 = 1024 * 1024;
@@ -833,11 +835,15 @@ enum KeelEvent {
     Other,
 }
 
-/// Build a pending staged edit from a CLI `file_edit` NDJSON event.
+/// Build a staged edit from a CLI `file_edit` NDJSON/ACP event.
+/// When `shadow` is true, Keel CLI buffered the edit in memory (`--shadow`), so
+/// nothing touched disk yet and Desktop stages it as `Pending` for Approve/Reject.
+/// Otherwise the CLI already wrote it to disk (`Applied`, reversible via Undo).
 fn staged_edit_from_cli_file_edit(
     path: String,
     diff: String,
     tool_call_id: Option<String>,
+    shadow: bool,
 ) -> StagedEdit {
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -876,10 +882,11 @@ fn staged_edit_from_cli_file_edit(
         diff,
         added_lines: added,
         removed_lines: removed,
-        // The Keel CLI already wrote this change to disk. Recording it as
-        // pending offered "Approve" (which re-applied the diff) and "Reject"
-        // (which left the file changed). It is applied; Undo reverses it.
-        status: StagedEditStatus::Applied,
+        status: if shadow {
+            StagedEditStatus::Pending
+        } else {
+            StagedEditStatus::Applied
+        },
     }
 }
 
@@ -999,6 +1006,9 @@ where
     if let Some(tokens) = turn.max_context_tokens.filter(|&n| n > 0) {
         command.args(["--max-context-tokens", &tokens.to_string()]);
     }
+    if turn.shadow {
+        command.arg("--shadow");
+    }
     command
         .env_remove("KEEL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
@@ -1041,7 +1051,7 @@ where
     let result = tokio::select! {
         biased;
         _ = stop.wait_for(|stopped| *stopped) => Ok(None),
-        response = read_keel_turn(stdout, &mut stdin, IDLE_TIMEOUT, emit, approve) => response.map(Some),
+        response = read_keel_turn_with_shadow(stdout, &mut stdin, IDLE_TIMEOUT, turn.shadow, emit, approve) => response.map(Some),
     };
 
     reap_keel_cli_after_turn(
@@ -1089,6 +1099,8 @@ pub struct KeelAcpTurn<'a> {
     pub profile: Option<&'a str>,
     /// Optional context window budget (`--max-context-tokens`).
     pub max_context_tokens: Option<usize>,
+    /// Stage file edits in Keel CLI's in-memory shadow VFS (`--shadow`) for Diff review.
+    pub shadow: bool,
 }
 
 /// The CLI's stdout closed before it answered `initialize` (old CLI, bad flag).
@@ -1156,6 +1168,9 @@ where
     if let Some(tokens) = turn.max_context_tokens.filter(|&n| n > 0) {
         command.args(["--max-context-tokens", &tokens.to_string()]);
     }
+    if turn.shadow {
+        command.arg("--shadow");
+    }
     command
         .env_remove("KEEL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
@@ -1189,6 +1204,7 @@ where
             resume,
             idle_timeout: IDLE_TIMEOUT,
             os: std::env::consts::OS,
+            shadow: turn.shadow,
         },
         stop,
         emit,
@@ -1238,6 +1254,7 @@ struct AcpTurnPlan<'a> {
     resume: bool,
     idle_timeout: Duration,
     os: &'a str,
+    shadow: bool,
 }
 
 async fn send_acp<W: AsyncWrite + Unpin>(stdin: &mut W, message: Value) -> Result<()> {
@@ -1264,6 +1281,7 @@ fn project_acp_update(
     edit_ids: &mut HashMap<String, String>,
     text: &mut String,
     context_tokens: &mut u64,
+    shadow: bool,
     emit: &mut impl FnMut(AgentEvent),
 ) {
     let chunk = || {
@@ -1310,6 +1328,7 @@ fn project_acp_update(
                         path,
                         diff,
                         (!id.is_empty()).then(|| id.to_string()),
+                        shadow,
                     );
                     if !id.is_empty() {
                         edit_ids.insert(id.to_string(), edit.id.clone());
@@ -1535,6 +1554,7 @@ where
                     &mut edit_ids,
                     &mut text,
                     &mut context_tokens,
+                    plan.shadow,
                     &mut emit,
                 );
             }
@@ -1603,13 +1623,32 @@ where
     }
 }
 
-/// Drive a Keel-CLI-shaped NDJSON event stream through Desktop's projection
-/// (capabilities handshake → text/tool/approval → done). Production wires this
-/// to a spawned `keel` process; tests use a fake CLI over duplex pipes.
+#[cfg(test)]
 async fn read_keel_turn<R, W, E, A, F>(
     stdout: R,
     stdin: &mut W,
     idle_timeout: Duration,
+    emit: E,
+    approve: A,
+) -> Result<KeelTurnOutcome>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    E: FnMut(AgentEvent),
+    A: FnMut(String, String, String, Value) -> F,
+    F: std::future::Future<Output = ApprovalDecision>,
+{
+    read_keel_turn_with_shadow(stdout, stdin, idle_timeout, false, emit, approve).await
+}
+
+/// Drive a Keel-CLI-shaped NDJSON event stream through Desktop's projection
+/// (capabilities handshake → text/tool/approval → done). Production wires this
+/// to a spawned `keel` process; tests use a fake CLI over duplex pipes.
+async fn read_keel_turn_with_shadow<R, W, E, A, F>(
+    stdout: R,
+    stdin: &mut W,
+    idle_timeout: Duration,
+    shadow: bool,
     mut emit: E,
     mut approve: A,
 ) -> Result<KeelTurnOutcome>
@@ -1779,7 +1818,7 @@ where
                 if path.is_empty() || diff.trim().is_empty() {
                     continue;
                 }
-                let edit = staged_edit_from_cli_file_edit(path, diff, tool_call_id.clone());
+                let edit = staged_edit_from_cli_file_edit(path, diff, tool_call_id.clone(), shadow);
                 if let Some(tc_id) = tool_call_id.filter(|id| !id.trim().is_empty()) {
                     edit_ids.insert(tc_id, edit.id.clone());
                 }
@@ -3017,6 +3056,7 @@ mod tests {
             resume,
             idle_timeout: Duration::from_secs(30),
             os,
+            shadow: false,
         }
     }
 
@@ -3360,6 +3400,7 @@ mod tests {
                     model: "m",
                     profile: Some("minimal"),
                     max_context_tokens: Some(16384),
+                    shadow: true,
                 },
                 stop_rx,
                 |_| {},
@@ -3382,6 +3423,7 @@ mod tests {
         );
         assert!(args.contains("--profile minimal"), "{args}");
         assert!(args.contains("--max-context-tokens 16384"), "{args}");
+        assert!(args.contains("--shadow"), "{args}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3430,6 +3472,7 @@ mod tests {
                 model: "m",
                 profile: Some("everything"),
                 max_context_tokens: None,
+                shadow: false,
             },
             stop_rx,
             |_| {},
@@ -3463,6 +3506,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
         project_acp_update(
@@ -3474,6 +3518,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
         project_acp_update(
@@ -3487,6 +3532,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
         project_acp_update(
@@ -3504,6 +3550,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
         project_acp_update(
@@ -3517,6 +3564,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
         project_acp_update(
@@ -3534,6 +3582,7 @@ mod tests {
             &mut edit_ids,
             &mut text,
             &mut context_tokens,
+            false,
             &mut emit,
         );
 
@@ -3562,6 +3611,69 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("2 tool calls"), "{}", notes[0]);
         assert!(notes[0].contains("about 1420 tokens"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn acp_shadow_stages_pending_edit_and_applies_via_unified_diff() {
+        let root = std::env::temp_dir().join(format!("keel_shadow_diff_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("calc.py");
+        std::fs::write(&file, "def add(a, b):\n    return a - b\n").unwrap();
+
+        let mut tools = HashMap::new();
+        let mut edit_ids = HashMap::new();
+        let mut text = String::new();
+        let mut context_tokens = 0u64;
+        let mut events = Vec::new();
+        let mut emit = |event: AgentEvent| events.push(event);
+
+        project_acp_update(
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "shadow-edit-1",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "calc.py",
+                    "diff": "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+                }]
+            }),
+            &mut tools,
+            &mut edit_ids,
+            &mut text,
+            &mut context_tokens,
+            true,
+            &mut emit,
+        );
+
+        let mut edit = events
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::StagedEditAdded { edit } => Some(edit),
+                _ => None,
+            })
+            .expect("expected StagedEditAdded");
+        assert_eq!(edit.id, "shadow-edit-1");
+        assert_eq!(edit.status, StagedEditStatus::Pending);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "def add(a, b):\n    return a - b\n"
+        );
+
+        crate::tools::apply_staged_edit(&root, &mut edit).expect("apply shadow diff");
+        assert_eq!(edit.status, StagedEditStatus::Applied);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "def add(a, b):\n    return a + b\n"
+        );
+
+        crate::tools::undo_applied_edit(&root, &mut edit).expect("undo shadow diff");
+        assert_eq!(edit.status, StagedEditStatus::Reverted);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "def add(a, b):\n    return a - b\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
