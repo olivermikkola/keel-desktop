@@ -101,6 +101,7 @@ async fn main() -> Result<()> {
                 prompt: &prompt,
                 base_url: &url,
                 model: &model,
+                max_context_tokens: None,
             },
             stop_rx,
             emit,
@@ -116,6 +117,7 @@ async fn main() -> Result<()> {
                 base_url: &url,
                 model: &model,
                 profile: profile.as_deref(),
+                max_context_tokens: None,
             },
             stop_rx,
             emit,
@@ -125,8 +127,10 @@ async fn main() -> Result<()> {
     };
     let seconds = started.elapsed().as_secs_f64();
     match result {
-        Ok(Some(answer)) => println!(
-            "PASS after {seconds:.1}s: {answer}\njournal: {}",
+        Ok(Some(outcome)) => println!(
+            "PASS after {seconds:.1}s ({} context tokens): {}\njournal: {}",
+            outcome.context_tokens,
+            outcome.answer,
             log.display()
         ),
         Ok(None) => println!(

@@ -2325,6 +2325,7 @@ async fn stream_keel_cli(
     // Code mode speaks ACP to the CLI (`keel --acp`): live updates, permission
     // requests and a real session/cancel. A CLI from before ACP gets the older
     // `keel run --json` path for this turn.
+    let max_context_tokens = runtime.active_context_size.map(|n| n as usize);
     let result = match run_keel_acp_turn(
         KeelAcpTurn {
             root: &root,
@@ -2333,6 +2334,7 @@ async fn stream_keel_cli(
             base_url: &runtime.base_url,
             model,
             profile: Some(profile),
+            max_context_tokens,
         },
         receiver.clone(),
         &mut emit,
@@ -2351,6 +2353,7 @@ async fn stream_keel_cli(
                     prompt,
                     base_url: &runtime.base_url,
                     model,
+                    max_context_tokens,
                 },
                 receiver,
                 &mut emit,
@@ -2374,9 +2377,9 @@ async fn stream_keel_cli(
         recorder.fail(&format!("Could not save part of this reply: {error}"))
     } else {
         match result {
-            Ok(Some(answer)) => {
+            Ok(Some(outcome)) => {
                 let content = keel_cli_final_content(
-                    answer,
+                    outcome.answer,
                     recorder
                         .session
                         .messages
@@ -2393,7 +2396,7 @@ async fn stream_keel_cli(
                         .and_then(|message| message.thinking.clone()),
                     prompt_tokens: 0,
                     completion_tokens: 0,
-                    context_tokens: 0,
+                    context_tokens: outcome.context_tokens,
                     tokens_per_sec: 0.0,
                     elapsed_secs: started.elapsed().as_secs_f64(),
                 };
