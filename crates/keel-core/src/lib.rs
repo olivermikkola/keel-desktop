@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod decide;
 pub mod download_queue;
 pub mod eval_cases;
+pub mod firewall;
 pub mod guard;
 pub mod hardware;
 pub mod harnesses;

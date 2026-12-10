@@ -4419,6 +4419,19 @@ function openCustomizeModal({ codeSettings = false } = {}) {
         const urlsHtml = (st.urls || [])
           .map((u) => `<code style="display:inline-block;margin-right:6px">${escapeHtml(u)}</code>`)
           .join("");
+        const fw = st.firewall || {};
+        const firewallNeedsAttention = st.running && fw.kind && fw.port_open !== true;
+        const firewallBlock = firewallNeedsAttention
+          ? `<div id="mobile-firewall-warning" role="alert" style="margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(240,180,60,0.45);background:rgba(240,180,60,0.10);font-size:12.5px">
+              <p style="margin:0 0 8px"><strong>Phones may not be able to connect.</strong> ${escapeHtml(fw.message || "")}</p>
+              ${
+                fw.can_allow
+                  ? `<button id="allow-mobile-firewall-btn" type="button" class="btn btn-primary btn-sm">Allow phones to connect</button>
+                     <span class="muted" style="margin-left:6px">Asks for your computer password once. Opens only your home network and Tailscale.</span>`
+                  : `<span class="muted">Open port ${escapeHtml(String(st.port))}/tcp in your firewall settings.</span>`
+              }
+            </div>`
+          : "";
         const qrBlock =
           st.running && st.qr_svg
             ? `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:10px 0">
@@ -4429,7 +4442,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
                   <div style="margin:6px 0">${urlsHtml}</div>
                   <div class="muted">Active tasks: ${st.active_turns || 0} · Waiting approval: ${st.pending_approvals || 0} · 24/7 schedules: ${st.schedule_count || 0}</div>
                 </div>
-              </div>`
+              </div>${firewallBlock}`
             : `<p class="muted">Turn this on to pair your iPhone with a single QR scan. Uses pinned HTTPS on your home Wi-Fi (and Tailscale automatically if installed). Nothing goes through a third-party server.</p>`;
         mobileHostCard.innerHTML = `
           <div class="row" style="gap:8px;align-items:center">
@@ -4457,6 +4470,22 @@ function openCustomizeModal({ codeSettings = false } = {}) {
             ev.target.disabled = false;
           }
         };
+        const allowFwBtn = mobileHostCard.querySelector("#allow-mobile-firewall-btn");
+        if (allowFwBtn) {
+          allowFwBtn.onclick = async () => {
+            allowFwBtn.disabled = true;
+            allowFwBtn.textContent = "Waiting for password…";
+            try {
+              await invoke("allow_mobile_host_firewall");
+              await renderMobileHostCard();
+              showToast("Phones can now connect. Scan the QR code from Keel Mobile.");
+            } catch (err) {
+              showToast(String(err));
+              allowFwBtn.disabled = false;
+              allowFwBtn.textContent = "Allow phones to connect";
+            }
+          };
+        }
         const copyBtn = mobileHostCard.querySelector("#copy-mobile-pair-btn");
         if (copyBtn && st.pairing_uri) {
           copyBtn.onclick = async () => {
