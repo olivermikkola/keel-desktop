@@ -252,14 +252,13 @@ async fn install_linux_package_update(
     );
 
     let relaunch = running_executable().unwrap_or_else(|| "/usr/bin/keel-desktop".into());
-    let pkg = path.to_string_lossy().to_string();
-    let args: Vec<String> = match method {
-        InstallMethod::Deb => vec!["apt-get".into(), "install".into(), "-y".into(), pkg],
-        _ if std::path::Path::new("/usr/bin/dnf").exists() => {
-            vec!["dnf".into(), "install".into(), "-y".into(), pkg]
-        }
-        _ => vec!["rpm".into(), "-U".into(), pkg],
+    let installer: &[&str] = match method {
+        InstallMethod::Deb => &["apt-get", "install", "-y"],
+        _ if std::path::Path::new("/usr/bin/dnf").exists() => &["dnf", "install", "-y"],
+        _ => &["rpm", "-U"],
     };
+    // Root installs a private copy, and only if it is still the verified file.
+    let args = keel_core::updates::verified_install_args(&path, &data, installer);
     let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new("pkexec").args(&args).output()
     })
@@ -272,6 +271,12 @@ async fn install_linux_package_update(
         Some(126) | Some(127) => {
             return Err(
                 "The password prompt was cancelled, so the update wasn't installed.".to_string(),
+            )
+        }
+        Some(keel_core::updates::VERIFIED_INSTALL_CHANGED) => {
+            return Err(
+                "The downloaded update changed after it was checked, so it wasn't installed."
+                    .to_string(),
             )
         }
         _ => {
