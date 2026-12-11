@@ -218,19 +218,40 @@ fn find_named_in_dir(dir: &Path, names: &[String], bin: &str) -> Option<PathBuf>
 }
 
 fn find_on_path(bin: &str) -> Option<PathBuf> {
+    find_in_places(
+        bin,
+        &SearchPlaces {
+            path: std::env::var_os("PATH"),
+            home: dirs::home_dir(),
+            desktop_cli: desktop_cli_dir(),
+            local_appdata: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        },
+    )
+}
+
+/// Where [`find_on_path`] looks, so tests can pass their own places instead
+/// of changing the process-wide `PATH` and `HOME` that other tests rely on.
+struct SearchPlaces {
+    path: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    desktop_cli: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+}
+
+fn find_in_places(bin: &str, places: &SearchPlaces) -> Option<PathBuf> {
     let names = if cfg!(target_os = "windows") {
         windows_exe_names(bin)
     } else {
         vec![bin.to_string()]
     };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = &places.path {
+        for dir in std::env::split_paths(path_var) {
             if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                 return Some(found);
             }
         }
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = &places.home {
         for extra in [".local/bin", ".cargo/bin", ".bun/bin"] {
             if let Some(found) = find_named_in_dir(&home.join(extra), &names, bin) {
                 return Some(found);
@@ -238,7 +259,7 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
         }
         // Typical Windows install / package-manager shim locations outside PATH.
         if cfg!(target_os = "windows") {
-            for dir in windows_home_shim_dirs(&home) {
+            for dir in windows_home_shim_dirs(home) {
                 if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                     return Some(found);
                 }
@@ -247,14 +268,14 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     }
     // A copy installed for Desktop, so a Hermes profile named `keel` on PATH
     // does not hide the real Keel Code CLI.
-    if let Some(dir) = desktop_cli_dir() {
-        if let Some(found) = find_named_in_dir(&dir, &names, bin) {
+    if let Some(dir) = &places.desktop_cli {
+        if let Some(found) = find_named_in_dir(dir, &names, bin) {
             return Some(found);
         }
     }
     if cfg!(target_os = "windows") {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            for dir in windows_local_appdata_shim_dirs(&PathBuf::from(local)) {
+        if let Some(local) = &places.local_appdata {
+            for dir in windows_local_appdata_shim_dirs(local) {
                 if let Some(found) = find_named_in_dir(&dir, &names, bin) {
                     return Some(found);
                 }
@@ -2110,9 +2131,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Search only `path`: no home folder, Desktop copy or Windows shims.
+    fn only_path(path: std::ffi::OsString) -> SearchPlaces {
+        SearchPlaces {
+            path: Some(path),
+            home: None,
+            desktop_cli: None,
+            local_appdata: None,
+        }
+    }
+
     #[test]
     fn find_on_path_discovers_binary_from_path_env() {
-        let _guard = env_lock();
         let dir = std::env::temp_dir().join(format!("keel_path_bin_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin_name = if cfg!(windows) { "keel.exe" } else { "keel" };
@@ -2126,21 +2156,14 @@ mod tests {
             std::fs::set_permissions(&bin, perms).unwrap();
         }
 
-        let prev_path = std::env::var_os("PATH");
-        std::env::set_var("PATH", &dir);
-        let found = find_on_path("keel");
-        match prev_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-        let found = found.expect("PATH should surface fake keel");
+        let found = find_in_places("keel", &only_path(dir.clone().into_os_string()))
+            .expect("PATH should surface fake keel");
         assert_eq!(found, bin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn find_on_path_skips_a_hermes_profile_named_keel() {
-        let _guard = env_lock();
         let root = std::env::temp_dir().join(format!("keel_path_hermes_{}", uuid::Uuid::new_v4()));
         let shim_dir = root.join("shim");
         let real_dir = root.join("real");
@@ -2155,26 +2178,14 @@ mod tests {
         .unwrap();
         let real = real_dir.join(real_name);
         std::fs::write(&real, b"\x7fELF").unwrap();
-        let prev_path = std::env::var_os("PATH");
-        std::env::set_var(
-            "PATH",
-            std::env::join_paths([&shim_dir, &real_dir]).unwrap(),
-        );
-        let found = find_on_path("keel");
-        match prev_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
+        let path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
+        let found = find_in_places("keel", &only_path(path));
         assert_eq!(found.as_deref(), Some(real.as_path()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The Desktop-cli lookup honours `XDG_DATA_HOME`, which only Linux reads;
-    /// macOS resolves the same directory from `~/Library/Application Support`.
-    #[cfg(target_os = "linux")]
     #[test]
     fn find_on_path_uses_a_desktop_cli_when_path_only_has_hermes() {
-        let _guard = env_lock();
         let root = std::env::temp_dir().join(format!("keel_desktop_cli_{}", uuid::Uuid::new_v4()));
         let shim_dir = root.join("shim");
         let data = root.join("data");
@@ -2190,25 +2201,15 @@ mod tests {
         .unwrap();
         let real = cli_dir.join(real_name);
         std::fs::write(&real, b"\x7fELF").unwrap();
-        let prev_path = std::env::var_os("PATH");
-        let prev_home = std::env::var_os("HOME");
-        let prev_data = std::env::var_os("XDG_DATA_HOME");
-        std::env::set_var("PATH", &shim_dir);
-        std::env::set_var("HOME", &root);
-        std::env::set_var("XDG_DATA_HOME", &data);
-        let found = find_on_path("keel");
-        match prev_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-        match prev_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match prev_data {
-            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-            None => std::env::remove_var("XDG_DATA_HOME"),
-        }
+        let found = find_in_places(
+            "keel",
+            &SearchPlaces {
+                path: Some(shim_dir.clone().into_os_string()),
+                home: Some(root.clone()),
+                desktop_cli: Some(cli_dir.clone()),
+                local_appdata: None,
+            },
+        );
         assert_eq!(found.as_deref(), Some(real.as_path()));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2823,19 +2824,14 @@ mod tests {
     #[tokio::test]
     async fn fake_cli_windows_stop_grace_wait_then_kill_returns_ok_none() {
         // Process ignores stdin close and outlives a short grace window so kill runs.
-        // `python3` is found through PATH, which other tests point at a temp
-        // folder while holding `env_lock`; hold it too while spawning.
-        let mut child = {
-            let _guard = env_lock();
-            Command::new("python3")
-                .args(["-c", "import time; time.sleep(30)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .expect("spawn long-lived fake CLI stand-in")
-        };
+        let mut child = Command::new("python3")
+            .args(["-c", "import time; time.sleep(30)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn long-lived fake CLI stand-in");
         let stdin = child.stdin.take().expect("stdin");
         let mut stderr = child.stderr.take().expect("stderr");
         let drain =
@@ -3390,7 +3386,11 @@ mod tests {
         let error = {
             let _guard = env_lock();
             let previous = std::env::var_os("PATH");
-            std::env::set_var("PATH", &dir);
+            // Put the fake `keel` first but keep the rest of PATH, so tests
+            // running at the same time can still start `python3`, `git`, ...
+            let mut dirs = vec![dir.clone()];
+            dirs.extend(previous.iter().flat_map(std::env::split_paths));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
