@@ -73,6 +73,17 @@ pub fn is_choosable(candidate: &Path, recents: &[String], fallback: Option<&Path
         .any(|p| canonical_or_same(p) == key)
 }
 
+/// True when `candidate` exists and is one of the choosable folders or lies
+/// inside one (used for folders a schedule watches for changes).
+pub fn is_inside_choosable(candidate: &Path, recents: &[String], fallback: Option<&Path>) -> bool {
+    let Ok(real) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    choosable_folders(recents, fallback)
+        .iter()
+        .any(|p| real.starts_with(canonical_or_same(p)))
+}
+
 /// Create the folder if it's missing (only ever needed for the fallback).
 pub fn ensure_folder(path: &Path) -> Result<()> {
     if !path.is_dir() {
@@ -187,6 +198,31 @@ mod tests {
         recents.push(s(&project));
         assert_eq!(default_folder(&recents, Some(&fb)), Some(project.clone()));
         assert_eq!(choosable_folders(&recents, Some(&fb)), vec![project, fb]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watched_folder_must_be_inside_a_known_folder() {
+        let root = temp_dir("inside");
+        let project = root.join("project");
+        let notes = project.join("notes");
+        let secret = root.join("secret");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        let recents = vec![s(&project)];
+        assert!(is_inside_choosable(&project, &recents, None));
+        assert!(is_inside_choosable(&notes, &recents, None));
+        assert!(!is_inside_choosable(&secret, &recents, None));
+        assert!(!is_inside_choosable(
+            &notes.join("..").join("..").join("secret"),
+            &recents,
+            None
+        ));
+        assert!(!is_inside_choosable(
+            &project.join("missing"),
+            &recents,
+            None
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

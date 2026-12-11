@@ -49,6 +49,12 @@ use crate::tools::{apply_staged_edit, StagedEdit, StagedEditStatus};
 pub const DEFAULT_MOBILE_HOST_PORT: u16 = 11488;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Everything before the token check is open to any device on the network,
+/// so it is bounded in size, time and number of connections.
+const MAX_OPEN_CONNECTIONS: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_EVENTS: usize = 2000;
 const MAX_WATCH_ENTRIES: usize = 500;
 const MAX_SCHEDULE_RUNS: usize = 20;
@@ -993,6 +999,29 @@ impl MobileHostRuntime {
             .collect()
     }
 
+    /// Folders a phone names when creating a chat or schedule must be ones it
+    /// could also pick from [`Self::list_folders`]; a watched folder must lie
+    /// inside one. The Desktop window itself is not limited by this.
+    pub async fn check_phone_paths(
+        &self,
+        workspace_path: Option<&str>,
+        watch_path: Option<&str>,
+    ) -> Result<()> {
+        let recents = self.config.lock().await.recent_workspaces.clone();
+        let fallback = self.fallback_folder();
+        if let Some(path) = workspace_path.map(str::trim).filter(|p| !p.is_empty()) {
+            if !thread_folder::is_choosable(Path::new(path), &recents, fallback.as_deref()) {
+                bail!("That folder isn't one of this computer's Keel folders");
+            }
+        }
+        if let Some(path) = watch_path.map(str::trim).filter(|p| !p.is_empty()) {
+            if !thread_folder::is_inside_choosable(Path::new(path), &recents, fallback.as_deref()) {
+                bail!("Only folders inside this computer's Keel folders can be watched");
+            }
+        }
+        Ok(())
+    }
+
     /// Move a chat to another folder. Only folders from [`Self::list_folders`]
     /// are accepted, and not while the chat is running a turn.
     pub async fn set_thread_folder(&self, id: &str, path: &str) -> Result<HostThreadDetail> {
@@ -1863,15 +1892,24 @@ pub async fn start_mobile_host(
 
     // TLS accept loop
     let server_runtime = Arc::clone(&host_runtime);
+    let open_connections = Arc::new(tokio::sync::Semaphore::new(MAX_OPEN_CONNECTIONS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((stream, peer)) = accepted else { continue };
+                    // Full: close this one now rather than queue it.
+                    let Ok(slot) = Arc::clone(&open_connections).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let acceptor = acceptor.clone();
                     let rt = Arc::clone(&server_runtime);
                     tokio::spawn(async move {
-                        if let Ok(tls) = acceptor.accept(stream).await {
+                        let _slot = slot;
+                        let handshake =
+                            tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                        if let Ok(Ok(tls)) = handshake {
                             // A completed TLS handshake from another machine proves the
                             // firewall lets phones in on this port.
                             if !peer.ip().is_loopback() {
@@ -1904,19 +1942,45 @@ struct ParsedHttpRequest {
     path: String,
     query: String,
     headers: HashMap<String, String>,
+    content_len: usize,
     body: Vec<u8>,
 }
 
-async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+/// Reads one line, but never more than `budget` bytes: a line with no newline
+/// must not grow in memory until the client stops sending.
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    line: &mut String,
+    budget: usize,
+) -> Result<usize> {
+    let read = (&mut *reader)
+        .take(budget as u64 + 1)
+        .read_line(line)
+        .await?;
+    if read > budget {
+        bail!("HTTP headers too large");
+    }
+    Ok(read)
+}
+
+/// Request line and headers, within [`MAX_HTTP_HEADER_BYTES`] and `timeout`.
+/// The body is read separately, only after the token has been checked.
+async fn read_request_head<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<Option<ParsedHttpRequest>> {
+    tokio::time::timeout(timeout, read_request_head_inner(reader))
+        .await
+        .context("Timed out reading the request")?
+}
+
+async fn read_request_head_inner<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<Option<ParsedHttpRequest>> {
     let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).await?;
+    let n = read_line_bounded(reader, &mut req_line, MAX_HTTP_HEADER_BYTES).await?;
     if n == 0 {
         return Ok(None);
-    }
-    if req_line.len() > MAX_HTTP_HEADER_BYTES {
-        bail!("HTTP request line too large");
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -1933,7 +1997,8 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     let mut total_hdr = req_line.len();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let budget = MAX_HTTP_HEADER_BYTES.saturating_sub(total_hdr);
+        let read = read_line_bounded(reader, &mut line, budget).await?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -1953,18 +2018,29 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if content_len > MAX_HTTP_BODY_BYTES {
         bail!("HTTP body exceeds 4 MB limit");
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).await?;
-    }
 
     Ok(Some(ParsedHttpRequest {
         method,
         path,
         query,
         headers,
-        body,
+        content_len,
+        body: Vec::new(),
     }))
+}
+
+async fn read_request_body<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    req: &mut ParsedHttpRequest,
+) -> Result<()> {
+    let mut body = vec![0u8; req.content_len];
+    if req.content_len > 0 {
+        tokio::time::timeout(REQUEST_BODY_TIMEOUT, reader.read_exact(&mut body))
+            .await
+            .context("Timed out reading the request body")??;
+    }
+    req.body = body;
+    Ok(())
 }
 
 async fn write_json_response<W: AsyncWriteExt + Unpin>(
@@ -2001,7 +2077,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
 ) -> Result<()> {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    let Some(req) = read_http_request(&mut reader).await? else {
+    let Some(mut req) = read_request_head(&mut reader, REQUEST_HEAD_TIMEOUT).await? else {
         return Ok(());
     };
 
@@ -2026,6 +2102,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         let _ = write_half.shutdown().await;
         return Ok(());
     }
+    read_request_body(&mut reader, &mut req).await?;
 
     let segments: Vec<&str> = req
         .path
@@ -2057,7 +2134,11 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 .get("workspace_path")
                 .and_then(Value::as_str)
                 .map(String::from);
-            match rt.create_thread(title, preset, workspace_path).await {
+            let created = match rt.check_phone_paths(workspace_path.as_deref(), None).await {
+                Ok(()) => rt.create_thread(title, preset, workspace_path).await,
+                Err(err) => Err(err),
+            };
+            match created {
                 Ok(detail) => {
                     write_json_response(
                         &mut write_half,
@@ -2306,19 +2387,26 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 .get("watch_path")
                 .and_then(Value::as_str)
                 .map(String::from);
-            match rt
-                .create_schedule(
-                    name,
-                    prompt,
-                    preset,
-                    workspace_path,
-                    interval_minutes,
-                    repeat,
-                    next_run_at,
-                    watch_path,
-                )
+            let created = match rt
+                .check_phone_paths(workspace_path.as_deref(), watch_path.as_deref())
                 .await
             {
+                Ok(()) => {
+                    rt.create_schedule(
+                        name,
+                        prompt,
+                        preset,
+                        workspace_path,
+                        interval_minutes,
+                        repeat,
+                        next_run_at,
+                        watch_path,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            match created {
                 Ok(sched) => {
                     write_json_response(
                         &mut write_half,
@@ -2502,7 +2590,11 @@ mod tests {
         });
 
         let dir = temp_dir("live");
-        let cfg = Arc::new(Mutex::new(DesktopConfig::default()));
+        // The folder the schedule below watches is one of the Desktop's folders.
+        let cfg = Arc::new(Mutex::new(DesktopConfig {
+            recent_workspaces: vec![dir.join("watched").display().to_string()],
+            ..DesktopConfig::default()
+        }));
         let rt = Arc::new(Mutex::new(RuntimeManager::default()));
         let handle = start_mobile_host(
             "127.0.0.1:0".parse().unwrap(),
@@ -2651,6 +2743,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sched.name, "Watch folder");
+
+        // A phone can't point a schedule or chat at arbitrary folders.
+        for (path, body) in [
+            (
+                "schedules",
+                json!({ "name": "x", "prompt": "x", "watch_path": "/etc" }),
+            ),
+            (
+                "schedules",
+                json!({ "name": "x", "prompt": "x", "app_preset": "general", "workspace_path": "/" }),
+            ),
+            (
+                "threads",
+                json!({ "app_preset": "general", "workspace_path": dir.display().to_string() }),
+            ),
+        ] {
+            let refused = client
+                .post(format!("{base}/api/v1/{path}"))
+                .bearer_auth(&bundle.token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 400, "{path} accepted {body}");
+        }
         let routine_thread = handle
             .runtime
             .trigger_schedule(&sched.id, false)
@@ -2986,6 +3103,118 @@ mod tests {
         assert_eq!(saved.workspace_path.as_deref(), Some(project_s.as_str()));
         assert_eq!(saved.messages.last().unwrap().content, "You're in project.");
         mock.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Hardening: everything below is reachable before the pairing token is checked.
+
+    fn hardening_host(dir: &Path) -> Arc<MobileHostRuntime> {
+        MobileHostRuntime::new(
+            dir.to_path_buf(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            "the-real-token-0123456789abcdef".to_string(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn endless_header_line_is_cut_off_before_auth() {
+        let dir = temp_dir("hdr_flood");
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let rt = hardening_host(&dir);
+        let serve = tokio::spawn(handle_http_connection(server, rt));
+        // 64 MB "request line" with no newline. The host must stop reading
+        // long before that instead of buffering it all in memory.
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut sent = 0usize;
+        let _ = client.write_all(b"GET /").await;
+        while sent < 64 * 1024 * 1024 {
+            match tokio::time::timeout(Duration::from_secs(2), client.write_all(&chunk)).await {
+                Ok(Ok(())) => sent += chunk.len(),
+                _ => break,
+            }
+        }
+        assert!(
+            sent <= 2 * MAX_HTTP_HEADER_BYTES + chunk.len(),
+            "host kept reading a header line: {sent} bytes accepted"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_body_is_never_read() {
+        let dir = temp_dir("body_preauth");
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let rt = hardening_host(&dir);
+        let serve = tokio::spawn(handle_http_connection(server, rt));
+        // Announce a 4 MB body but send none, with a wrong token.
+        client
+            .write_all(
+                b"POST /api/v1/threads HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 4000000\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+            .await
+            .expect("host waited for the body of an unauthenticated request")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 401"));
+        let _ = serve.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silent_client_times_out() {
+        let (_client, server) = tokio::io::duplex(1024);
+        let mut reader = BufReader::new(server);
+        let started = std::time::Instant::now();
+        let result = read_request_head(&mut reader, Duration::from_millis(100)).await;
+        assert!(result.is_err(), "a client that sends nothing must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_cap_are_dropped() {
+        use tokio::net::TcpStream;
+        let dir = temp_dir("conn_cap");
+        let handle = start_mobile_host(
+            "127.0.0.1:0".parse().unwrap(),
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Hold the maximum number of connections open without a TLS handshake.
+        let mut held = Vec::new();
+        for _ in 0..MAX_OPEN_CONNECTIONS {
+            held.push(
+                TcpStream::connect(("127.0.0.1", handle.port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // One more is closed right away instead of waiting for a slot.
+        let mut extra = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+            "connection past the cap was kept open"
+        );
+        drop(held);
+        handle.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
