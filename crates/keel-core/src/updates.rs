@@ -190,6 +190,54 @@ pub async fn fetch_github_latest_release(current_version: &str) -> Result<AppUpd
     parse_github_latest_release(current_version, &bytes)
 }
 
+/// Root half of a `.deb`/`.rpm` update, run once under `pkexec /bin/sh -c`.
+///
+/// Keel checks the download's signature as the user, but the root installer
+/// must not read that file from a folder the user (or anything running as the
+/// user) can still change. So, as root: copy it into a fresh root-only folder,
+/// check the copy is byte-for-byte what was verified (SHA-256), install the
+/// copy, and clean up. Exit 3 means the file changed after it was checked.
+///
+/// Arguments: `<file> <sha256> <package-name> <installer command...>`.
+pub const VERIFIED_INSTALL_SCRIPT: &str = r#"set -eu
+src=$1; sha=$2; name=$3; shift 3
+dir=$(mktemp -d "${TMPDIR:-/var/tmp}/keel-update.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+cp -- "$src" "$dir/$name"
+if ! printf '%s  %s\n' "$sha" "$dir/$name" | sha256sum -c --status; then
+  echo "The update file changed after it was checked; nothing was installed." >&2
+  exit 3
+fi
+"$@" "$dir/$name"
+"#;
+
+/// Exit code of [`VERIFIED_INSTALL_SCRIPT`] when the file was swapped.
+pub const VERIFIED_INSTALL_CHANGED: i32 = 3;
+
+/// `pkexec` arguments that install `package` only if it still matches `data`.
+pub fn verified_install_args(
+    package: &std::path::Path,
+    data: &[u8],
+    installer: &[&str],
+) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let name = package
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "update.pkg".to_string());
+    let mut args = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        VERIFIED_INSTALL_SCRIPT.to_string(),
+        "keel-update".to_string(),
+        package.to_string_lossy().into_owned(),
+        hex::encode(Sha256::digest(data)),
+        name,
+    ];
+    args.extend(installer.iter().map(|s| s.to_string()));
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +322,56 @@ mod tests {
         let same = parse_github_latest_release("0.8.0", json).unwrap();
         assert!(!same.available);
         assert!(same.version.is_none());
+    }
+
+    /// Runs the real script (as this user, without pkexec) with a stand-in
+    /// installer that records what it was asked to install.
+    #[cfg(target_os = "linux")]
+    fn run_install(
+        package: &std::path::Path,
+        verified: &[u8],
+        tmp: &std::path::Path,
+    ) -> (i32, String) {
+        let record = tmp.join("installed");
+        let installer = format!("cp \"$0\" '{}'", record.display());
+        let args = verified_install_args(package, verified, &["/bin/sh", "-c", &installer]);
+        let out = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .env("TMPDIR", tmp)
+            .output()
+            .unwrap();
+        let installed = std::fs::read_to_string(&record).unwrap_or_default();
+        let _ = std::fs::remove_file(&record);
+        (out.status.code().unwrap_or(-1), installed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_install_installs_a_private_copy_and_refuses_a_swapped_file() {
+        let tmp = std::env::temp_dir().join(format!("keel_upd_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pkg = tmp.join("Keel.Desktop_9.9.9_amd64.deb");
+        std::fs::write(&pkg, b"signed package bytes").unwrap();
+
+        // Unchanged: installed, from a copy (not the user-writable original), then cleaned up.
+        let (code, installed) = run_install(&pkg, b"signed package bytes", &tmp);
+        assert_eq!(code, 0);
+        assert_eq!(installed, "signed package bytes");
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("keel-update."))
+            .collect();
+        assert!(leftovers.is_empty(), "private copy folder was not removed");
+
+        // Swapped after the signature check: refused, installer never runs.
+        std::fs::write(&pkg, b"something else entirely").unwrap();
+        let (code, installed) = run_install(&pkg, b"signed package bytes", &tmp);
+        assert_eq!(code, VERIFIED_INSTALL_CHANGED);
+        assert!(
+            installed.is_empty(),
+            "swapped package reached the installer"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
