@@ -2823,14 +2823,19 @@ mod tests {
     #[tokio::test]
     async fn fake_cli_windows_stop_grace_wait_then_kill_returns_ok_none() {
         // Process ignores stdin close and outlives a short grace window so kill runs.
-        let mut child = Command::new("python3")
-            .args(["-c", "import time; time.sleep(30)"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn long-lived fake CLI stand-in");
+        // `python3` is found through PATH, which other tests point at a temp
+        // folder while holding `env_lock`; hold it too while spawning.
+        let mut child = {
+            let _guard = env_lock();
+            Command::new("python3")
+                .args(["-c", "import time; time.sleep(30)"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn long-lived fake CLI stand-in")
+        };
         let stdin = child.stdin.take().expect("stdin");
         let mut stderr = child.stderr.take().expect("stderr");
         let drain =
