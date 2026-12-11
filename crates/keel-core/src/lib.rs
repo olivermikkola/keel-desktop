@@ -20,6 +20,7 @@ pub mod remote;
 pub mod runtime;
 pub mod sessions;
 pub mod sql_sandbox;
+pub mod thread_folder;
 pub mod tools;
 pub mod web_search;
 

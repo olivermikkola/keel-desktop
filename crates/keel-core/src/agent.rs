@@ -1288,7 +1288,10 @@ fn build_system_prompt(
         parts.push(format!("Workspace root: `{}`. All tool paths must be relative to this folder; never pass absolute paths. {mode_note}", ws.display()));
     } else {
         parts.push(
-            "No workspace folder is currently selected. You can still answer directly or run SQL queries via `run_sql`."
+            "This chat has no folder, so there are no files to read or change. Answer directly \
+             (you can still run SQL via `run_sql`). Don't list your capabilities or ask the user \
+             to set anything up; if the request really needs files, say in one short sentence \
+             that this chat has no folder."
                 .to_string(),
         );
     }
