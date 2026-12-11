@@ -43,6 +43,7 @@ use crate::sessions::{
     list_sessions, load_session, save_session, tidy_chat_title, ChatSession, DesktopConfig,
     UiMessage,
 };
+use crate::thread_folder;
 use crate::tools::{apply_staged_edit, StagedEdit, StagedEditStatus};
 
 pub const DEFAULT_MOBILE_HOST_PORT: u16 = 11488;
@@ -125,6 +126,12 @@ pub struct HostApprovalInfo {
     pub tool: String,
     pub summary: String,
     pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostFolder {
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +317,8 @@ pub struct MobileHostRuntime {
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
     schedule_dispatch: Mutex<()>,
+    /// `~/Keel`: where phone Work/Code chats go when the Desktop has no recent folder.
+    fallback_folder: std::sync::Mutex<Option<PathBuf>>,
 }
 
 pub struct MobileHostHandle {
@@ -845,7 +854,25 @@ impl MobileHostRuntime {
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
             schedule_dispatch: Mutex::new(()),
+            fallback_folder: std::sync::Mutex::new(
+                dirs::home_dir().map(|home| thread_folder::fallback_folder(&home)),
+            ),
         })
+    }
+
+    fn fallback_folder(&self) -> Option<PathBuf> {
+        self.fallback_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn set_fallback_folder(&self, path: Option<PathBuf>) {
+        *self
+            .fallback_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = path;
     }
 
     fn lock_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, ThreadRunState>> {
@@ -942,6 +969,57 @@ impl MobileHostRuntime {
             .collect()
     }
 
+    /// The folder a phone Work/Code chat works in when it didn't name one:
+    /// the Desktop's current folder, else `~/Keel` (created on first use).
+    async fn default_thread_folder(&self) -> Option<String> {
+        let recents = self.config.lock().await.recent_workspaces.clone();
+        let folder = thread_folder::default_folder(&recents, self.fallback_folder().as_deref())?;
+        if let Err(error) = thread_folder::ensure_folder(&folder) {
+            eprintln!("Phone chat has no folder: {error:#}");
+            return None;
+        }
+        Some(folder.display().to_string())
+    }
+
+    /// Folders a phone may switch a chat to, best first.
+    pub async fn list_folders(&self) -> Vec<HostFolder> {
+        let recents = self.config.lock().await.recent_workspaces.clone();
+        thread_folder::choosable_folders(&recents, self.fallback_folder().as_deref())
+            .into_iter()
+            .map(|path| HostFolder {
+                name: thread_folder::display_name(&path),
+                path: path.display().to_string(),
+            })
+            .collect()
+    }
+
+    /// Move a chat to another folder. Only folders from [`Self::list_folders`]
+    /// are accepted, and not while the chat is running a turn.
+    pub async fn set_thread_folder(&self, id: &str, path: &str) -> Result<HostThreadDetail> {
+        let recents = self.config.lock().await.recent_workspaces.clone();
+        let wanted = PathBuf::from(path.trim());
+        if !thread_folder::is_choosable(&wanted, &recents, self.fallback_folder().as_deref()) {
+            bail!("That folder isn't one of this computer's Keel folders");
+        }
+        {
+            let turns = self.lock_turns();
+            if turns.get(id).is_some_and(|t| t.turn_id.is_some()) {
+                bail!("This chat is still working; stop it before switching folders");
+            }
+        }
+        let mut session = load_session(&self.data_dir, id)?;
+        if !thread_folder::needs_folder(session.app_preset) {
+            bail!("Chat mode doesn't use a folder");
+        }
+        thread_folder::ensure_folder(&wanted)?;
+        session.workspace_path = Some(wanted.display().to_string());
+        // A Code checkout belongs to the old folder.
+        session.code_checkout = None;
+        session.updated_at = now_epoch();
+        save_session(&self.data_dir, &session)?;
+        self.thread_detail(id).await
+    }
+
     pub async fn create_thread(
         &self,
         title: Option<String>,
@@ -952,6 +1030,11 @@ impl MobileHostRuntime {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "New chat".to_string());
+        let workspace_path = match workspace_path.filter(|p| !p.trim().is_empty()) {
+            Some(path) => Some(path),
+            None if thread_folder::needs_folder(app_preset) => self.default_thread_folder().await,
+            None => None,
+        };
         let session = ChatSession {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title,
@@ -1084,6 +1167,14 @@ impl MobileHostRuntime {
         let (base_url, model_name, context_size, api_key) = self.resolve_endpoint().await?;
         let cfg = self.config.lock().await.clone();
         let turn_id = uuid::Uuid::new_v4().to_string();
+        // Resolved before taking the turn lock (it may create ~/Keel), and only
+        // for a Work/Code chat that has no folder yet.
+        let default_folder = match load_session(&self.data_dir, thread_id) {
+            Ok(s) if s.workspace_path.is_none() && thread_folder::needs_folder(s.app_preset) => {
+                self.default_thread_folder().await
+            }
+            _ => None,
+        };
 
         let (session, after_seq) = {
             let mut turns = self.lock_turns();
@@ -1094,6 +1185,11 @@ impl MobileHostRuntime {
                 bail!("This thread is already running a turn");
             }
             let mut session = load_session(&self.data_dir, thread_id)?;
+            if session.workspace_path.is_none() && default_folder.is_some() {
+                // Chats made before phone chats got a folder (or when ~/Keel
+                // couldn't be created) pick one up on their next message.
+                session.workspace_path = default_folder.clone();
+            }
             if session.messages.is_empty()
                 && (session.title == "New chat" || session.title.trim().is_empty())
             {
@@ -2092,6 +2188,29 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 }
             }
         }
+        ("GET", ["api", "v1", "folders"]) => {
+            let folders = rt.list_folders().await;
+            write_json_response(&mut write_half, 200, "OK", &json!({ "folders": folders })).await?;
+        }
+        ("POST", ["api", "v1", "threads", thread_id, "folder"]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+            match rt.set_thread_folder(thread_id, path).await {
+                Ok(detail) => {
+                    write_json_response(&mut write_half, 200, "OK", &serde_json::to_value(detail)?)
+                        .await?;
+                }
+                Err(err) => {
+                    write_json_response(
+                        &mut write_half,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": err.to_string() }),
+                    )
+                    .await?;
+                }
+            }
+        }
         ("POST", ["api", "v1", "threads", thread_id, "cancel"]) => {
             let cancelled = rt.cancel_thread(thread_id).await;
             write_json_response(
@@ -2450,6 +2569,25 @@ mod tests {
             .await
             .unwrap();
 
+        // Folder list is served, and an arbitrary path is refused.
+        let folders = client
+            .get(format!("{base}/api/v1/folders"))
+            .bearer_auth(&bundle.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(folders.status(), 200);
+        let folders: Value = folders.json().await.unwrap();
+        assert!(folders["folders"].is_array());
+        let bad_folder = client
+            .post(format!("{base}/api/v1/threads/{}/folder", thread.id))
+            .bearer_auth(&bundle.token)
+            .json(&json!({ "path": "/" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_folder.status(), 400);
+
         // Dispatch async message
         let send_resp = client
             .post(format!("{base}/api/v1/threads/{}/messages", thread.id))
@@ -2657,6 +2795,197 @@ mod tests {
         assert_eq!(model, "local-test");
         let _ = host.resolve_endpoint().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn folder_test_host(
+        dir: &Path,
+        recents: Vec<String>,
+        cfg_extra: impl FnOnce(&mut DesktopConfig),
+    ) -> Arc<MobileHostRuntime> {
+        let mut cfg = DesktopConfig {
+            recent_workspaces: recents,
+            ..DesktopConfig::default()
+        };
+        cfg_extra(&mut cfg);
+        let host = MobileHostRuntime::new(
+            dir.to_path_buf(),
+            Arc::new(Mutex::new(cfg)),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            "token".to_string(),
+            None,
+            None,
+        );
+        host.set_fallback_folder(Some(dir.join("Keel")));
+        host
+    }
+
+    #[tokio::test]
+    async fn phone_work_chats_open_in_the_desktop_folder() {
+        let dir = temp_dir("folders");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_s = project.display().to_string();
+        let host = folder_test_host(&dir, vec![project_s.clone()], |_| {});
+
+        let work = host
+            .create_thread(None, AppPreset::General, None)
+            .await
+            .unwrap();
+        assert_eq!(work.workspace_path.as_deref(), Some(project_s.as_str()));
+        let code = host
+            .create_thread(None, AppPreset::Code, None)
+            .await
+            .unwrap();
+        assert_eq!(code.workspace_path.as_deref(), Some(project_s.as_str()));
+        let chat = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        assert_eq!(chat.workspace_path, None);
+        assert!(!dir.join("Keel").exists(), "fallback made without need");
+
+        let folders = host.list_folders().await;
+        let names: Vec<_> = folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["project", "Keel"]);
+
+        // Unknown folders and Chat threads are refused; nothing changes.
+        assert!(host.set_thread_folder(&work.id, "/").await.is_err());
+        assert!(host
+            .set_thread_folder(&work.id, &dir.display().to_string())
+            .await
+            .is_err());
+        assert!(host.set_thread_folder(&chat.id, &project_s).await.is_err());
+        assert_eq!(
+            load_session(&dir, &work.id)
+                .unwrap()
+                .workspace_path
+                .as_deref(),
+            Some(project_s.as_str())
+        );
+
+        // Switching to the fallback creates it.
+        let keel = dir.join("Keel").display().to_string();
+        let moved = host.set_thread_folder(&work.id, &keel).await.unwrap();
+        assert_eq!(moved.workspace_path.as_deref(), Some(keel.as_str()));
+        assert!(dir.join("Keel").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn no_recent_folder_falls_back_to_keel_folder() {
+        let dir = temp_dir("fallback");
+        let host = folder_test_host(&dir, vec![dir.join("gone").display().to_string()], |_| {});
+        let work = host
+            .create_thread(None, AppPreset::General, None)
+            .await
+            .unwrap();
+        let keel = dir.join("Keel");
+        assert_eq!(work.workspace_path, Some(keel.display().to_string()));
+        assert!(keel.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn folderless_work_chat_gets_a_folder_and_the_model_is_told() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock model that records the request it receives.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (body_tx, body_rx) = oneshot::channel::<String>();
+        let mock = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let len = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + len || n == 0 {
+                        let _ = body_tx.send(text[head_end + 4..].to_string());
+                        break;
+                    }
+                }
+            }
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"You're in project.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = s.write_all(sse.as_bytes()).await;
+        });
+
+        let dir = temp_dir("upgrade");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_s = project.display().to_string();
+        let host = folder_test_host(&dir, vec![project_s.clone()], |cfg| {
+            cfg.external_base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            cfg.external_model_name = Some("mock".into());
+        });
+
+        // A Work chat saved before this change: no folder.
+        let mut old = load_session(
+            &dir,
+            &host
+                .create_thread(None, AppPreset::Chat, None)
+                .await
+                .unwrap()
+                .id,
+        )
+        .unwrap();
+        old.app_preset = AppPreset::General;
+        old.workspace_path = None;
+        save_session(&dir, &old).unwrap();
+
+        host.start_thread_turn(&old.id, "what project are you in?".into(), false)
+            .await
+            .unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), body_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // The agent shows the model the resolved path (/private/var/... on
+        // macOS, \\?\C:\... on Windows), escaped once more inside JSON.
+        let shown = crate::tools::validate_workspace_root(&project)
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        assert!(
+            body.contains(&format!("Workspace root: `{shown}`")),
+            "model was not told the folder: {body}"
+        );
+        assert!(!body.contains("This chat has no folder"));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if host.thread_detail(&old.id).await.unwrap().status != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = load_session(&dir, &old.id).unwrap();
+        assert_eq!(saved.workspace_path.as_deref(), Some(project_s.as_str()));
+        assert_eq!(saved.messages.last().unwrap().content, "You're in project.");
+        mock.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
