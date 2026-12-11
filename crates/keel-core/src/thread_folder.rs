@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::apps::AppPreset;
+use crate::tools::validate_workspace_root;
 
 /// Name of the folder Keel creates in the home folder when nothing else is known.
 pub const FALLBACK_FOLDER_NAME: &str = "Keel";
@@ -36,7 +37,9 @@ pub fn choosable_folders(recents: &[String], fallback: Option<&Path>) -> Vec<Pat
             continue;
         }
         let path = PathBuf::from(trimmed);
-        if !path.is_dir() {
+        // Same rule the agent applies when a turn starts: a folder that is
+        // missing, `/`, or the home folder itself would fail every turn.
+        if validate_workspace_root(&path).is_err() {
             continue;
         }
         let key = canonical_or_same(&path);
@@ -168,6 +171,22 @@ mod tests {
             Some(&fb)
         ));
         assert!(!is_choosable(Path::new("/"), &recents, Some(&fb)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_the_agent_would_refuse_are_never_offered() {
+        let root = temp_dir("refused");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let fb = root.join("Keel");
+        let mut recents = vec!["/".to_string()];
+        if let Some(home) = dirs::home_dir() {
+            recents.push(s(&home));
+        }
+        recents.push(s(&project));
+        assert_eq!(default_folder(&recents, Some(&fb)), Some(project.clone()));
+        assert_eq!(choosable_folders(&recents, Some(&fb)), vec![project, fb]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

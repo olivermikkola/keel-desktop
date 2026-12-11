@@ -2959,11 +2959,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The agent shows the model the resolved path (/private/var/... on
+        // macOS, \\?\C:\... on Windows), escaped once more inside JSON.
+        let shown = crate::tools::validate_workspace_root(&project)
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
         assert!(
-            body.contains(&format!(
-                "Workspace root: `{}`",
-                project_s.replace('\\', "\\\\")
-            )),
+            body.contains(&format!("Workspace root: `{shown}`")),
             "model was not told the folder: {body}"
         );
         assert!(!body.contains("This chat has no folder"));
