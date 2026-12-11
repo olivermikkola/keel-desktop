@@ -1017,6 +1017,12 @@ where
     });
     if !enable_thinking {
         body["reasoning_effort"] = json!("none");
+    } else if crate::runtime::is_loopback_url(endpoint) {
+        // Local models can think for many minutes before they act or answer.
+        // llama.cpp closes the thought at this many tokens and the model goes
+        // on; cloud APIs may reject the unknown field, so local only.
+        body["thinking_budget_tokens"] = json!(THINKING_BUDGET_TOKENS);
+        body["reasoning_budget_message"] = json!("\n\nI have thought enough. Now I act on it.\n");
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
@@ -1264,6 +1270,11 @@ fn combine_thinking(reasoning_field: &str, inline_think: &str) -> String {
         (a, b) => format!("{a}\n{b}"),
     }
 }
+
+/// Cap on hidden reasoning per reply when thinking is on (local models only).
+/// Measured 2026-12-11 with Keel Code + Bonsai 2.5 27B on Keel Arena: unlimited
+/// thinking spent 12+ minutes before acting on hard tasks and timed out.
+const THINKING_BUDGET_TOKENS: u32 = 1024;
 
 fn build_system_prompt(
     preset: AppPreset,
