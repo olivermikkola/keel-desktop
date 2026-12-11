@@ -3217,4 +3217,76 @@ mod tests {
         handle.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Mock model: records one request body, replies with a short answer.
+    async fn capture_one_request() -> (u16, oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + len || n == 0 {
+                        let _ = tx.send(text[end + 4..].to_string());
+                        break;
+                    }
+                }
+            }
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = s.write_all(sse.as_bytes()).await;
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn thinking_turns_cap_hidden_reasoning_on_local_models() {
+        for thinking in [true, false] {
+            let dir = temp_dir("budget");
+            let (port, body_rx) = capture_one_request().await;
+            let host = folder_test_host(&dir, vec![], |cfg| {
+                cfg.external_base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+                cfg.external_model_name = Some("mock".into());
+            });
+            let thread = host
+                .create_thread(None, AppPreset::Chat, None)
+                .await
+                .unwrap();
+            host.start_thread_turn(&thread.id, "hi".into(), thinking)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_str(
+                &tokio::time::timeout(Duration::from_secs(10), body_rx)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            if thinking {
+                assert_eq!(body["thinking_budget_tokens"], 1024, "{body}");
+            } else {
+                assert!(body.get("thinking_budget_tokens").is_none(), "{body}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
