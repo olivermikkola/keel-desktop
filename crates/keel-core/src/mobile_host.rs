@@ -25,7 +25,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
@@ -124,6 +124,14 @@ pub struct HostThreadSummary {
     pub pending_approvals: usize,
     pub message_count: usize,
     pub updated_at: u64,
+    /// Git branch of `workspace_path`, when that directory is a checkout. The
+    /// phone shows it beside the session so two worktrees are distinguishable.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Files staged for review in this session. Lets a session list say "2 to
+    /// review" without opening the thread.
+    #[serde(default)]
+    pub pending_edits: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +279,9 @@ struct ThreadRunState {
     abort: Option<AbortHandle>,
     schedule_run_id: Option<String>,
     turn_id: Option<String>,
+    /// When the current tool call began, for `tool_result.duration_ms`.
+    /// Tools run one at a time inside a turn, so one slot is enough.
+    tool_started: Option<Instant>,
 }
 
 impl ThreadRunState {
@@ -287,6 +298,7 @@ impl ThreadRunState {
             abort: None,
             schedule_run_id: None,
             turn_id: None,
+            tool_started: None,
         }
     }
 
@@ -309,6 +321,83 @@ impl ThreadRunState {
 
 /// Starts the local model when a phone message or a due schedule needs it.
 /// Opening the desktop does not load the model; this callback does, on demand.
+/// One line describing a tool call, for a phone's activity row. Arguments
+/// arrive as JSON and the interesting field differs per tool; a raw JSON blob
+/// reads as noise on a phone-width screen.
+fn tool_call_summary(name: &str, arguments: &Value) -> String {
+    fn text<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+        arguments.get(key).and_then(Value::as_str)
+    }
+    fn clipped(value: &str) -> String {
+        let one_line = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one_line.chars().count() > 64 {
+            let cut: String = one_line.chars().take(61).collect();
+            format!("{cut}…")
+        } else {
+            one_line
+        }
+    }
+
+    let line = match name {
+        "search_files" => text(arguments, "pattern"),
+        "read_file" | "list_files" | "propose_edit" | "create_file" | "delete_file" => {
+            text(arguments, "path")
+        }
+        "rename_file" => {
+            return match (text(arguments, "path"), text(arguments, "new_path")) {
+                (Some(from), Some(to)) => format!("{name} {} → {}", clipped(from), clipped(to)),
+                (Some(from), None) => format!("{name} {}", clipped(from)),
+                _ => name.to_string(),
+            };
+        }
+        "run_shell" => text(arguments, "command"),
+        "run_sql" => text(arguments, "sql").or_else(|| text(arguments, "query")),
+        "web_search" => text(arguments, "query"),
+        "read_url" => text(arguments, "url"),
+        _ => None,
+    };
+
+    match line.map(str::trim) {
+        Some(detail) if !detail.is_empty() => format!("{name} {}", clipped(detail)),
+        _ => name.to_string(),
+    }
+}
+
+/// The branch a workspace is on, read from `.git/HEAD`. Worktrees point at a
+/// separate git dir through a `.git` file, so both layouts are followed. Any
+/// failure (no checkout, unreadable file, detached head) is `None` rather than
+/// an error: this only decorates a session row.
+fn workspace_branch(path: &str) -> Option<String> {
+    let git = Path::new(path).join(".git");
+    let head = if git.is_file() {
+        let text = std::fs::read_to_string(&git).ok()?;
+        let dir = text.trim().strip_prefix("gitdir:")?.trim();
+        let dir_path = if Path::new(dir).is_absolute() {
+            PathBuf::from(dir)
+        } else {
+            Path::new(path).join(dir)
+        };
+        dir_path.join("HEAD")
+    } else {
+        git.join("HEAD")
+    };
+    let head = std::fs::read_to_string(head).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let name = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    } else if head.len() >= 7 {
+        Some(head.chars().take(12).collect())
+    } else {
+        None
+    }
+}
+
 pub type EnsureModel =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
@@ -961,6 +1050,7 @@ impl MobileHostRuntime {
                     .get(&s.id)
                     .map(|t| (t.status.clone(), t.pending_approvals.len()))
                     .unwrap_or_else(|| ("idle".to_string(), 0));
+                let branch = s.workspace_path.as_deref().and_then(workspace_branch);
                 HostThreadSummary {
                     id: s.id,
                     title: s.title,
@@ -970,6 +1060,8 @@ impl MobileHostRuntime {
                     pending_approvals,
                     message_count: s.message_count,
                     updated_at: s.updated_at,
+                    branch,
+                    pending_edits: s.pending_edits,
                 }
             })
             .collect()
@@ -1319,8 +1411,16 @@ impl MobileHostRuntime {
                             st.emit("thinking", json!({ "text": text }));
                         }
                         AgentEvent::ToolCallStart { name, arguments } => {
-                            let summary = serde_json::to_string(&arguments).unwrap_or_default();
-                            st.emit("tool_start", json!({ "name": name, "summary": summary }));
+                            st.tool_started = Some(Instant::now());
+                            st.emit(
+                                "tool_start",
+                                json!({
+                                    "name": name,
+                                    "summary": tool_call_summary(&name, &arguments),
+                                    "arguments_json": serde_json::to_string(&arguments)
+                                        .unwrap_or_default()
+                                }),
+                            );
                         }
                         AgentEvent::ToolCallResult {
                             name,
@@ -1328,9 +1428,18 @@ impl MobileHostRuntime {
                             is_error,
                             ..
                         } => {
+                            let duration_ms = st
+                                .tool_started
+                                .take()
+                                .map(|started| started.elapsed().as_millis() as u64);
                             st.emit(
                                 "tool_result",
-                                json!({ "name": name, "result": result, "is_error": is_error }),
+                                json!({
+                                    "name": name,
+                                    "result": result,
+                                    "is_error": is_error,
+                                    "duration_ms": duration_ms
+                                }),
                             );
                         }
                         AgentEvent::StagedEditAdded { edit } => {
@@ -1385,6 +1494,12 @@ impl MobileHostRuntime {
                                 st.emit(
                                     "status",
                                     json!({ "status": "waiting_approval", "error": Value::Null }),
+                                );
+                                // One event a phone can badge on without polling
+                                // the thread list.
+                                st.emit(
+                                    "needs_you",
+                                    json!({ "kind": "approval", "id": aid, "tool": tool }),
                                 );
                             }
                         }
@@ -2481,6 +2596,111 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_summary_names_the_interesting_argument() {
+        assert_eq!(
+            tool_call_summary("read_file", &json!({ "path": "src/charge.rs" })),
+            "read_file src/charge.rs"
+        );
+        assert_eq!(
+            tool_call_summary(
+                "search_files",
+                &json!({ "pattern": "idempotency", "path": "src" })
+            ),
+            "search_files idempotency"
+        );
+        assert_eq!(
+            tool_call_summary(
+                "run_shell",
+                &json!({ "command": "cargo test charge::retry" })
+            ),
+            "run_shell cargo test charge::retry"
+        );
+        assert_eq!(
+            tool_call_summary(
+                "rename_file",
+                &json!({ "path": "a.rs", "new_path": "b.rs" })
+            ),
+            "rename_file a.rs → b.rs"
+        );
+    }
+
+    #[test]
+    fn tool_summary_clips_and_flattens_long_arguments() {
+        let long = "x".repeat(200);
+        let summary = tool_call_summary(
+            "run_shell",
+            &json!({ "command": format!("echo {long}\nrm -rf /") }),
+        );
+        assert!(summary.chars().count() < 80, "{summary}");
+        assert!(summary.ends_with('…'));
+        assert!(!summary.contains('\n'));
+    }
+
+    #[test]
+    fn tool_summary_falls_back_to_the_tool_name() {
+        assert_eq!(tool_call_summary("list_files", &json!({})), "list_files");
+        assert_eq!(
+            tool_call_summary("something_new", &json!({ "path": "x" })),
+            "something_new"
+        );
+        assert_eq!(
+            tool_call_summary("read_file", &json!({ "path": "   " })),
+            "read_file"
+        );
+    }
+
+    #[test]
+    fn branch_reads_a_normal_checkout() {
+        let dir = temp_dir("branch");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/retry\n").unwrap();
+        assert_eq!(
+            workspace_branch(dir.to_str().unwrap()).as_deref(),
+            Some("feat/retry")
+        );
+    }
+
+    #[test]
+    fn branch_reads_a_worktree_pointer() {
+        let dir = temp_dir("worktree");
+        let git_dir = dir.join("checkout/.git/worktrees/api");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix/charge\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/.git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_branch(dir.join("src").to_str().unwrap()).as_deref(),
+            Some("fix/charge")
+        );
+    }
+
+    #[test]
+    fn branch_is_none_when_there_is_no_checkout() {
+        let dir = temp_dir("nogit");
+        assert_eq!(workspace_branch(dir.to_str().unwrap()), None);
+        assert_eq!(workspace_branch("/definitely/not/here"), None);
+    }
+
+    #[test]
+    fn detached_head_reports_a_short_sha() {
+        let dir = temp_dir("detached");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_branch(dir.to_str().unwrap()).as_deref(),
+            Some("0123456789ab")
+        );
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("keel_mhost_{label}_{}", uuid::Uuid::new_v4()));
