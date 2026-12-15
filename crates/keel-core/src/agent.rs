@@ -200,6 +200,11 @@ pub enum AgentEvent {
         summary: String,
         arguments: Value,
     },
+    /// The model replaced its session checklist (`todo_write`). The host keeps
+    /// the newest list per thread and forwards it to connected phones.
+    PlanUpdated {
+        steps: Vec<crate::plan::TodoItem>,
+    },
     Compacted {
         note: String,
     },
@@ -465,6 +470,19 @@ where
                     "Tool `{}` is not available in this mode",
                     tc.name
                 ))
+            } else if tc.name == "todo_write" {
+                // A plan edit, not a side effect: nothing on disk changes and
+                // nothing needs approval. The host keeps the newest list.
+                match crate::plan::parse(&tc.arguments) {
+                    Ok(steps) => {
+                        let text = crate::plan::summary(&steps);
+                        emit(AgentEvent::PlanUpdated {
+                            steps: steps.clone(),
+                        });
+                        Ok((text, None))
+                    }
+                    Err(err) => Err(err),
+                }
             } else {
                 execute_tool_call(
                     &tc.name,
