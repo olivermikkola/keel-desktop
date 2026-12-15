@@ -161,6 +161,9 @@ pub struct HostThreadDetail {
     pub latest_seq: u64,
     pub error: Option<String>,
     pub updated_at: u64,
+    /// The model's checklist for this session, newest first call wins.
+    #[serde(default)]
+    pub plan: Vec<crate::plan::TodoItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +285,8 @@ struct ThreadRunState {
     /// When the current tool call began, for `tool_result.duration_ms`.
     /// Tools run one at a time inside a turn, so one slot is enough.
     tool_started: Option<Instant>,
+    /// Newest `todo_write` list for this session.
+    plan: Vec<crate::plan::TodoItem>,
 }
 
 impl ThreadRunState {
@@ -299,6 +304,7 @@ impl ThreadRunState {
             schedule_run_id: None,
             turn_id: None,
             tool_started: None,
+            plan: Vec::new(),
         }
     }
 
@@ -1197,6 +1203,7 @@ impl MobileHostRuntime {
                 )
             })
             .unwrap_or_else(|| ("idle".to_string(), Vec::new(), 0, None));
+        let plan = turns.get(id).map(|t| t.plan.clone()).unwrap_or_default();
 
         Ok(HostThreadDetail {
             id: session.id,
@@ -1210,6 +1217,7 @@ impl MobileHostRuntime {
             latest_seq,
             error,
             updated_at: session.updated_at,
+            plan,
         })
     }
 
@@ -1446,6 +1454,10 @@ impl MobileHostRuntime {
                             if let Ok(v) = serde_json::to_value(&edit) {
                                 st.emit("staged_edit", v);
                             }
+                        }
+                        AgentEvent::PlanUpdated { steps } => {
+                            st.plan = steps.clone();
+                            st.emit("plan", json!({ "steps": steps }));
                         }
                         AgentEvent::ApprovalRequired { .. }
                         | AgentEvent::Compacted { .. }

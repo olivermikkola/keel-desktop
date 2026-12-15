@@ -1086,6 +1086,7 @@ pub fn openai_tool_schemas(
                 }
             }
         }),
+        crate::plan::spec(),
         serde_json::json!({
             "type": "function",
             "function": {
