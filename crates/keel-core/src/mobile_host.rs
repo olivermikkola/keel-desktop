@@ -56,6 +56,9 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_EVENTS: usize = 2000;
+/// Recent accepted phone sends remembered so a retried POST cannot start a
+/// second turn or add the user message twice.
+const MAX_ACCEPTED_REQUESTS: usize = 32;
 const MAX_WATCH_ENTRIES: usize = 500;
 const MAX_SCHEDULE_RUNS: usize = 20;
 
@@ -164,6 +167,19 @@ pub struct HostThreadDetail {
     /// The model's checklist for this session, newest first call wins.
     #[serde(default)]
     pub plan: Vec<crate::plan::TodoItem>,
+    /// The turn currently running in this thread, when there is one. A phone
+    /// uses this to ignore frames from a different turn and to resume only the
+    /// current turn's event stream.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// Sequence number just before the current turn's first event. Passing it
+    /// as `after` replays the current turn, never earlier turns.
+    #[serde(default)]
+    pub turn_start_seq: Option<u64>,
+    /// `starting_model` while the desktop is loading/waking the model for the
+    /// current turn; absent once the turn is actually running.
+    #[serde(default)]
+    pub phase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,10 +287,20 @@ struct PendingHostApproval {
     responder: oneshot::Sender<ApprovalDecision>,
 }
 
+#[derive(Debug, Clone)]
+struct AcceptedPhoneTurn {
+    request_id: String,
+    prompt: String,
+    turn_id: String,
+    after_seq: u64,
+}
+
 struct ThreadRunState {
     status: String,
     error: Option<String>,
     next_seq: u64,
+    /// Events for the current turn only. Cleared when a new turn starts so a
+    /// phone reconnecting can never replay prose from an earlier turn.
     events: VecDeque<HostSseEvent>,
     tx: broadcast::Sender<HostSseEvent>,
     pending_approvals: HashMap<String, PendingHostApproval>,
@@ -282,6 +308,11 @@ struct ThreadRunState {
     abort: Option<AbortHandle>,
     schedule_run_id: Option<String>,
     turn_id: Option<String>,
+    turn_start_seq: Option<u64>,
+    /// `starting_model` while `ensure_model` is waking the local model.
+    phase: Option<String>,
+    /// Recently accepted sends keyed by the phone's request id.
+    accepted: VecDeque<AcceptedPhoneTurn>,
     /// When the current tool call began, for `tool_result.duration_ms`.
     /// Tools run one at a time inside a turn, so one slot is enough.
     tool_started: Option<Instant>,
@@ -303,12 +334,35 @@ impl ThreadRunState {
             abort: None,
             schedule_run_id: None,
             turn_id: None,
+            turn_start_seq: None,
+            phase: None,
+            accepted: VecDeque::new(),
             tool_started: None,
             plan: Vec::new(),
         }
     }
 
-    fn emit(&mut self, kind: &str, data: Value) -> u64 {
+    fn recall_request(&self, request_id: &str) -> Option<&AcceptedPhoneTurn> {
+        self.accepted
+            .iter()
+            .find(|accepted| accepted.request_id == request_id)
+    }
+
+    fn remember_request(&mut self, accepted: AcceptedPhoneTurn) {
+        while self.accepted.len() >= MAX_ACCEPTED_REQUESTS {
+            self.accepted.pop_front();
+        }
+        self.accepted.push_back(accepted);
+    }
+
+    fn emit(&mut self, kind: &str, mut data: Value) -> u64 {
+        if let Value::Object(ref mut map) = data {
+            if !map.contains_key("turn_id") {
+                if let Some(ref turn_id) = self.turn_id {
+                    map.insert("turn_id".to_string(), json!(turn_id));
+                }
+            }
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let ev = HostSseEvent {
@@ -1186,7 +1240,7 @@ impl MobileHostRuntime {
     pub async fn thread_detail(&self, id: &str) -> Result<HostThreadDetail> {
         let session = load_session(&self.data_dir, id)?;
         let turns = self.lock_turns();
-        let (status, pending_approvals, latest_seq, error) = turns
+        let (status, pending_approvals, latest_seq, error, turn_id, turn_start_seq, phase) = turns
             .get(id)
             .map(|t| {
                 let mut approvals: Vec<HostApprovalInfo> = t
@@ -1200,9 +1254,12 @@ impl MobileHostRuntime {
                     approvals,
                     t.next_seq.saturating_sub(1),
                     t.error.clone(),
+                    t.turn_id.clone(),
+                    t.turn_start_seq,
+                    t.phase.clone(),
                 )
             })
-            .unwrap_or_else(|| ("idle".to_string(), Vec::new(), 0, None));
+            .unwrap_or_else(|| ("idle".to_string(), Vec::new(), 0, None, None, None, None));
         let plan = turns.get(id).map(|t| t.plan.clone()).unwrap_or_default();
 
         Ok(HostThreadDetail {
@@ -1218,6 +1275,9 @@ impl MobileHostRuntime {
             error,
             updated_at: session.updated_at,
             plan,
+            turn_id,
+            turn_start_seq,
+            phase,
         })
     }
 
@@ -1277,8 +1337,29 @@ impl MobileHostRuntime {
         prompt: String,
         enable_thinking: bool,
     ) -> Result<(String, u64)> {
-        self.start_thread_turn_for_schedule(thread_id, prompt, enable_thinking, None, None)
+        self.start_thread_turn_with_request(thread_id, prompt, enable_thinking, None)
             .await
+    }
+
+    /// Accept a phone message immediately. The model is resolved and the
+    /// agent turn runs in the background, so a cold model load never holds the
+    /// HTTP request open (or makes the phone retry an already-accepted send).
+    pub async fn start_thread_turn_with_request(
+        self: &Arc<Self>,
+        thread_id: &str,
+        prompt: String,
+        enable_thinking: bool,
+        request_id: Option<String>,
+    ) -> Result<(String, u64)> {
+        self.start_thread_turn_for_schedule(
+            thread_id,
+            prompt,
+            enable_thinking,
+            None,
+            None,
+            request_id,
+        )
+        .await
     }
 
     async fn start_thread_turn_for_schedule(
@@ -1288,12 +1369,33 @@ impl MobileHostRuntime {
         enable_thinking: bool,
         schedule_run_id: Option<String>,
         watch_hash: Option<String>,
+        request_id: Option<String>,
     ) -> Result<(String, u64)> {
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
             bail!("Prompt must not be empty");
         }
-        let (base_url, model_name, context_size, api_key) = self.resolve_endpoint().await?;
+        let request_id = request_id.filter(|id| !id.trim().is_empty());
+        if let Some(rid) = request_id.as_deref() {
+            let turns = self.lock_turns();
+            if let Some(accepted) = turns.get(thread_id).and_then(|s| s.recall_request(rid)) {
+                if accepted.prompt != clean_prompt {
+                    bail!("This request id was already used for a different message");
+                }
+                return Ok((accepted.turn_id.clone(), accepted.after_seq));
+            }
+        }
+        // Fail before writing the user message when there is no way to reach a
+        // model at all. When `ensure_model` exists the turn is accepted now and
+        // reports `starting_model` until the model is ready.
+        let endpoint_ready =
+            self.override_endpoint.is_some() || self.endpoint_from_runtime().await.is_some();
+        if !endpoint_ready && self.ensure_model.is_none() {
+            bail!(
+                "No AI model is running on this computer yet. Start a model in Keel Desktop first."
+            );
+        }
+        let starting_phase = (!endpoint_ready).then(|| "starting_model".to_string());
         let cfg = self.config.lock().await.clone();
         let turn_id = uuid::Uuid::new_v4().to_string();
         // Resolved before taking the turn lock (it may create ~/Keel), and only
@@ -1310,6 +1412,14 @@ impl MobileHostRuntime {
             let state = turns
                 .entry(thread_id.to_string())
                 .or_insert_with(ThreadRunState::new);
+            if let Some(rid) = request_id.as_deref() {
+                if let Some(accepted) = state.recall_request(rid) {
+                    if accepted.prompt != clean_prompt {
+                        bail!("This request id was already used for a different message");
+                    }
+                    return Ok((accepted.turn_id.clone(), accepted.after_seq));
+                }
+            }
             if state.turn_id.is_some() {
                 bail!("This thread is already running a turn");
             }
@@ -1338,15 +1448,34 @@ impl MobileHostRuntime {
             });
             session.updated_at = now_epoch();
             save_session(&self.data_dir, &session)?;
+            // Only the current turn's timeline is replayable.
+            state.events.clear();
+            state.tool_started = None;
             state.turn_id = Some(turn_id.clone());
             state.status = "running".to_string();
             state.error = None;
+            state.phase = starting_phase.clone();
             state.schedule_run_id.clone_from(&schedule_run_id);
             let seq = state.emit(
                 "status",
-                json!({ "status": "running", "turn_id": turn_id, "error": Value::Null }),
+                json!({
+                    "status": "running",
+                    "turn_id": turn_id,
+                    "phase": starting_phase,
+                    "error": Value::Null
+                }),
             );
-            (session, seq)
+            let after_seq = seq.saturating_sub(1);
+            state.turn_start_seq = Some(after_seq);
+            if let Some(rid) = request_id.clone() {
+                state.remember_request(AcceptedPhoneTurn {
+                    request_id: rid,
+                    prompt: clean_prompt.clone(),
+                    turn_id: turn_id.clone(),
+                    after_seq,
+                });
+            }
+            (session, after_seq)
         };
 
         let history: Vec<ChatTurnMessage> = session
@@ -1378,170 +1507,186 @@ impl MobileHostRuntime {
                     .map(|s| s.always_allowed.clone())
                     .unwrap_or_default()
             };
-
-            let emit_host = Arc::clone(&host);
-            let emit_tid = tid.clone();
-            let emit_turn_id = active_turn.clone();
-            let approve_host = Arc::clone(&host);
-            let approve_tid = tid.clone();
-            let approve_turn_id = active_turn.clone();
-
-            let outcome = run_agent_turn(
-                TurnParams {
-                    base_url,
-                    model_name,
-                    context_size,
-                    app_preset,
-                    custom_instructions,
-                    workspace_root,
-                    auto_apply_edits,
-                    enable_thinking,
-                    history,
-                    mcp_config: McpConfigFile::default(),
-                    mcp_tools: Vec::new(),
-                    max_steps: 16,
-                    api_key,
-                },
-                &mut allowed,
-                move |ev| {
-                    let mut guard = emit_host.lock_turns();
-                    let Some(st) = guard
-                        .get_mut(&emit_tid)
-                        .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
-                    else {
-                        return;
-                    };
-                    match ev {
-                        AgentEvent::ContentDelta { text } => {
-                            st.emit("text", json!({ "text": text }));
-                        }
-                        AgentEvent::ThinkingDelta { text } => {
-                            st.emit("thinking", json!({ "text": text }));
-                        }
-                        AgentEvent::ToolCallStart { name, arguments } => {
-                            st.tool_started = Some(Instant::now());
-                            st.emit(
-                                "tool_start",
-                                json!({
-                                    "name": name,
-                                    "summary": tool_call_summary(&name, &arguments),
-                                    "arguments_json": serde_json::to_string(&arguments)
-                                        .unwrap_or_default()
-                                }),
-                            );
-                        }
-                        AgentEvent::ToolCallResult {
-                            name,
-                            result,
-                            is_error,
-                            ..
-                        } => {
-                            let duration_ms = st
-                                .tool_started
-                                .take()
-                                .map(|started| started.elapsed().as_millis() as u64);
-                            st.emit(
-                                "tool_result",
-                                json!({
-                                    "name": name,
-                                    "result": result,
-                                    "is_error": is_error,
-                                    "duration_ms": duration_ms
-                                }),
-                            );
-                        }
-                        AgentEvent::StagedEditAdded { edit } => {
-                            if let Ok(v) = serde_json::to_value(&edit) {
-                                st.emit("staged_edit", v);
-                            }
-                        }
-                        AgentEvent::PlanUpdated { steps } => {
-                            st.plan = steps.clone();
-                            st.emit("plan", json!({ "steps": steps }));
-                        }
-                        AgentEvent::ApprovalRequired { .. }
-                        | AgentEvent::Compacted { .. }
-                        | AgentEvent::SubagentStart { .. }
-                        | AgentEvent::SubagentEnd { .. }
-                        | AgentEvent::TurnFinished { .. } => {}
+            let resolved = host.resolve_endpoint().await;
+            if resolved.is_ok() {
+                let mut guard = host.lock_turns();
+                if let Some(st) = guard
+                    .get_mut(&tid)
+                    .filter(|state| state.turn_id.as_ref() == Some(&active_turn))
+                {
+                    if st.phase.is_some() {
+                        st.phase = None;
+                        st.emit("phase", json!({ "phase": "running" }));
                     }
-                },
-                move |aid, tool, summary, arguments| {
-                    let h = Arc::clone(&approve_host);
-                    let id = approve_tid.clone();
-                    let turn_id = approve_turn_id.clone();
-                    async move {
-                        let (tx, rx) = oneshot::channel();
-                        let args_json =
-                            serde_json::to_string_pretty(&arguments).unwrap_or_default();
-                        let info = HostApprovalInfo {
-                            id: aid.clone(),
-                            tool: tool.clone(),
-                            summary: summary.clone(),
-                            arguments_json: args_json.clone(),
-                        };
-                        {
-                            let mut guard = h.lock_turns();
-                            if let Some(st) = guard
-                                .get_mut(&id)
-                                .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
-                            {
-                                st.status = "waiting_approval".to_string();
-                                st.pending_approvals.insert(
-                                    aid.clone(),
-                                    PendingHostApproval {
-                                        info,
-                                        responder: tx,
-                                    },
-                                );
-                                st.emit(
-                                    "approval_request",
-                                    json!({
-                                        "id": aid,
-                                        "tool": tool,
-                                        "summary": summary,
-                                        "arguments_json": args_json
-                                    }),
-                                );
-                                st.emit(
+                }
+            }
+            let outcome =
+                match resolved {
+                    Ok((base_url, model_name, context_size, api_key)) => {
+                        let emit_host = Arc::clone(&host);
+                        let emit_tid = tid.clone();
+                        let emit_turn_id = active_turn.clone();
+                        let approve_host = Arc::clone(&host);
+                        let approve_tid = tid.clone();
+                        let approve_turn_id = active_turn.clone();
+
+                        run_agent_turn(
+                            TurnParams {
+                                base_url,
+                                model_name,
+                                context_size,
+                                app_preset,
+                                custom_instructions,
+                                workspace_root,
+                                auto_apply_edits,
+                                enable_thinking,
+                                history,
+                                mcp_config: McpConfigFile::default(),
+                                mcp_tools: Vec::new(),
+                                max_steps: 16,
+                                api_key,
+                            },
+                            &mut allowed,
+                            move |ev| {
+                                let mut guard = emit_host.lock_turns();
+                                let Some(st) = guard
+                                    .get_mut(&emit_tid)
+                                    .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
+                                else {
+                                    return;
+                                };
+                                match ev {
+                                    AgentEvent::ContentDelta { text } => {
+                                        st.emit("text", json!({ "text": text }));
+                                    }
+                                    AgentEvent::ThinkingDelta { text } => {
+                                        st.emit("thinking", json!({ "text": text }));
+                                    }
+                                    AgentEvent::ToolCallStart { name, arguments } => {
+                                        st.tool_started = Some(Instant::now());
+                                        st.emit(
+                                            "tool_start",
+                                            json!({
+                                                "name": name,
+                                                "summary": tool_call_summary(&name, &arguments),
+                                                "arguments_json": serde_json::to_string(&arguments)
+                                                    .unwrap_or_default()
+                                            }),
+                                        );
+                                    }
+                                    AgentEvent::ToolCallResult {
+                                        name,
+                                        result,
+                                        is_error,
+                                        ..
+                                    } => {
+                                        let duration_ms = st
+                                            .tool_started
+                                            .take()
+                                            .map(|started| started.elapsed().as_millis() as u64);
+                                        st.emit(
+                                            "tool_result",
+                                            json!({
+                                                "name": name,
+                                                "result": result,
+                                                "is_error": is_error,
+                                                "duration_ms": duration_ms
+                                            }),
+                                        );
+                                    }
+                                    AgentEvent::StagedEditAdded { edit } => {
+                                        if let Ok(v) = serde_json::to_value(&edit) {
+                                            st.emit("staged_edit", v);
+                                        }
+                                    }
+                                    AgentEvent::PlanUpdated { steps } => {
+                                        st.plan = steps.clone();
+                                        st.emit("plan", json!({ "steps": steps }));
+                                    }
+                                    AgentEvent::ApprovalRequired { .. }
+                                    | AgentEvent::Compacted { .. }
+                                    | AgentEvent::SubagentStart { .. }
+                                    | AgentEvent::SubagentEnd { .. }
+                                    | AgentEvent::TurnFinished { .. } => {}
+                                }
+                            },
+                            move |aid, tool, summary, arguments| {
+                                let h = Arc::clone(&approve_host);
+                                let id = approve_tid.clone();
+                                let turn_id = approve_turn_id.clone();
+                                async move {
+                                    let (tx, rx) = oneshot::channel();
+                                    let args_json = serde_json::to_string_pretty(&arguments)
+                                        .unwrap_or_default();
+                                    let info = HostApprovalInfo {
+                                        id: aid.clone(),
+                                        tool: tool.clone(),
+                                        summary: summary.clone(),
+                                        arguments_json: args_json.clone(),
+                                    };
+                                    {
+                                        let mut guard = h.lock_turns();
+                                        if let Some(st) = guard.get_mut(&id).filter(|state| {
+                                            state.turn_id.as_ref() == Some(&turn_id)
+                                        }) {
+                                            st.status = "waiting_approval".to_string();
+                                            st.pending_approvals.insert(
+                                                aid.clone(),
+                                                PendingHostApproval {
+                                                    info,
+                                                    responder: tx,
+                                                },
+                                            );
+                                            st.emit(
+                                                "approval_request",
+                                                json!({
+                                                    "id": aid,
+                                                    "tool": tool,
+                                                    "summary": summary,
+                                                    "arguments_json": args_json
+                                                }),
+                                            );
+                                            st.emit(
                                     "status",
                                     json!({ "status": "waiting_approval", "error": Value::Null }),
                                 );
-                                // One event a phone can badge on without polling
-                                // the thread list.
-                                st.emit(
+                                            // One event a phone can badge on without polling
+                                            // the thread list.
+                                            st.emit(
                                     "needs_you",
                                     json!({ "kind": "approval", "id": aid, "tool": tool }),
                                 );
-                            }
-                        }
-                        let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
-                        {
-                            let mut guard = h.lock_turns();
-                            if let Some(st) = guard
-                                .get_mut(&id)
-                                .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
-                            {
-                                st.pending_approvals.remove(&aid);
-                                if decision == ApprovalDecision::AllowAlways {
-                                    st.always_allowed.insert(tool.clone());
-                                }
-                                st.status = "running".to_string();
-                                st.emit(
-                                    "approval_resolved",
-                                    json!({ "id": aid, "decision": decision }),
-                                );
-                                st.emit(
+                                        }
+                                    }
+                                    let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
+                                    {
+                                        let mut guard = h.lock_turns();
+                                        if let Some(st) = guard.get_mut(&id).filter(|state| {
+                                            state.turn_id.as_ref() == Some(&turn_id)
+                                        }) {
+                                            st.pending_approvals.remove(&aid);
+                                            if decision == ApprovalDecision::AllowAlways {
+                                                st.always_allowed.insert(tool.clone());
+                                            }
+                                            st.status = "running".to_string();
+                                            st.emit(
+                                                "approval_resolved",
+                                                json!({ "id": aid, "decision": decision }),
+                                            );
+                                            st.emit(
                                     "status",
                                     json!({ "status": "running", "error": Value::Null }),
                                 );
-                            }
-                        }
-                        decision
+                                        }
+                                    }
+                                    decision
+                                }
+                            },
+                        )
+                        .await
                     }
-                },
-            )
-            .await;
+                    Err(error) => Err(error),
+                };
 
             let (status, error) = {
                 let mut guard = host.lock_turns();
@@ -1586,10 +1731,11 @@ impl MobileHostRuntime {
                 };
                 st.always_allowed = allowed;
                 st.abort = None;
-                st.turn_id = None;
                 st.schedule_run_id = None;
                 st.status = status.label().to_string();
                 st.error.clone_from(&error);
+                st.phase = None;
+                st.tool_started = None;
                 if let Some(stats) = stats.filter(|_| error.is_none()) {
                     st.emit("done", stats);
                 }
@@ -1597,6 +1743,10 @@ impl MobileHostRuntime {
                     "status",
                     json!({ "status": status.label(), "error": error }),
                 );
+                // Keep the turn id through the terminal frames (they carry it),
+                // then clear the active turn.
+                st.turn_id = None;
+                st.turn_start_seq = None;
                 (status, error)
             };
             if let Some(run_id) = schedule_run_id {
@@ -1631,10 +1781,16 @@ impl MobileHostRuntime {
                 return false;
             };
             abort.abort();
-            st.turn_id = None;
+            let active_turn = st.turn_id.take();
             st.pending_approvals.clear();
             st.status = "idle".to_string();
-            st.emit("status", json!({ "status": "idle", "error": "Stopped." }));
+            st.phase = None;
+            st.tool_started = None;
+            st.turn_start_seq = None;
+            st.emit(
+                "status",
+                json!({ "status": "idle", "turn_id": active_turn, "error": "Stopped." }),
+            );
             st.schedule_run_id.take()
         };
         if let Some(run_id) = schedule_run_id {
@@ -1930,6 +2086,7 @@ impl MobileHostRuntime {
             false,
             Some(run_id.to_string()),
             watch_hash,
+            None,
         )
         .await?;
         Ok(thread_id)
@@ -2312,8 +2469,12 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 .get("enable_thinking")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let request_id = payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(String::from);
             match rt
-                .start_thread_turn(thread_id, prompt, enable_thinking)
+                .start_thread_turn_with_request(thread_id, prompt, enable_thinking, request_id)
                 .await
             {
                 Ok((turn_id, after_seq)) => {
@@ -3520,5 +3681,292 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Mock model that answers successive turns with the given strings and
+    /// counts how many model requests it received.
+    async fn scripted_model(
+        answers: Vec<&'static str>,
+    ) -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_task = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let index = requests_for_task.fetch_add(1, Ordering::SeqCst);
+                let answer = answers
+                    .get(index)
+                    .or_else(|| answers.last())
+                    .copied()
+                    .unwrap_or("ok");
+                let sse = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let _ = s.write_all(sse.as_bytes()).await;
+            }
+        });
+        (port, requests, task)
+    }
+
+    async fn wait_for_turn_end(host: &Arc<MobileHostRuntime>, thread_id: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if host.thread_detail(thread_id).await.unwrap().status != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn did not finish");
+    }
+
+    #[tokio::test]
+    async fn accepted_send_is_idempotent_by_request_id() {
+        let dir = temp_dir("idempotent_send");
+        let (port, requests, mock) = scripted_model(vec!["only once"]).await;
+        let host = folder_test_host(&dir, vec![], |cfg| {
+            cfg.external_base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            cfg.external_model_name = Some("mock".into());
+        });
+        let thread = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        let (turn_id, after_seq) = host
+            .start_thread_turn_with_request(
+                &thread.id,
+                "hello".into(),
+                false,
+                Some("req-123".into()),
+            )
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread.id).await;
+
+        // A retried POST with the same request id returns the original turn,
+        // does not call the model again and does not add a second user message.
+        let (again_turn, again_after) = host
+            .start_thread_turn_with_request(
+                &thread.id,
+                "hello".into(),
+                false,
+                Some("req-123".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again_turn, turn_id);
+        assert_eq!(again_after, after_seq);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            load_session(&dir, &thread.id).unwrap().messages.len(),
+            2,
+            "one user message and one assistant message"
+        );
+
+        // Reusing the id for a different message is refused, not silently run.
+        assert!(host
+            .start_thread_turn_with_request(
+                &thread.id,
+                "something else".into(),
+                false,
+                Some("req-123".into()),
+            )
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_model_start_returns_at_once_and_reports_phase() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = temp_dir("cold_start");
+        let (port, _requests, mock) = scripted_model(vec!["woken"]).await;
+        let rt = Arc::new(Mutex::new(RuntimeManager::default()));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let rt_for_start = Arc::clone(&rt);
+        let started_for_ensure = Arc::clone(&started);
+        let release_for_ensure = Arc::clone(&release);
+        let ensure: EnsureModel = Arc::new(move || {
+            let rt = Arc::clone(&rt_for_start);
+            let started = Arc::clone(&started_for_ensure);
+            let release = Arc::clone(&release_for_ensure);
+            Box::pin(async move {
+                started.store(true, Ordering::SeqCst);
+                release.notified().await;
+                rt.lock()
+                    .await
+                    .set_external_url(&format!("http://127.0.0.1:{port}/v1"), Some("warm".into()));
+                Ok(())
+            })
+        });
+        let host = Arc::new(MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            rt,
+            "test-host".to_string(),
+            "token".to_string(),
+            None,
+            Some(ensure),
+        ));
+        let thread = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+
+        let accepted_at = Instant::now();
+        let (turn_id, after_seq) = host
+            .start_thread_turn_with_request(
+                &thread.id,
+                "wake up".into(),
+                false,
+                Some("req-wake".into()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            accepted_at.elapsed() < Duration::from_millis(250),
+            "POST handler waited for the model to load"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let detail = host.thread_detail(&thread.id).await.unwrap();
+        assert_eq!(detail.status, "running");
+        assert_eq!(detail.phase.as_deref(), Some("starting_model"));
+        assert_eq!(detail.turn_id.as_deref(), Some(turn_id.as_str()));
+        assert_eq!(detail.turn_start_seq, Some(after_seq));
+        let (replay, _rx, _status) = host.subscribe_events(&thread.id, after_seq).await;
+        assert!(replay.iter().any(|event| {
+            event.kind == "status"
+                && event.data["phase"] == "starting_model"
+                && event.data["turn_id"] == turn_id
+        }));
+
+        // A retry while the model is still loading is still the same turn and
+        // does not add another user message.
+        let (same_turn, same_after) = host
+            .start_thread_turn_with_request(
+                &thread.id,
+                "wake up".into(),
+                false,
+                Some("req-wake".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_turn, turn_id);
+        assert_eq!(same_after, after_seq);
+        assert_eq!(load_session(&dir, &thread.id).unwrap().messages.len(), 1);
+
+        release.notify_one();
+        wait_for_turn_end(&host, &thread.id).await;
+        let detail = host.thread_detail(&thread.id).await.unwrap();
+        assert_eq!(detail.status, "done");
+        assert_eq!(detail.phase, None);
+        let (events, _rx, _status) = host.subscribe_events(&thread.id, after_seq).await;
+        assert!(events
+            .iter()
+            .any(|event| { event.kind == "phase" && event.data["phase"] == "running" }));
+        assert!(events
+            .iter()
+            .any(|event| { event.kind == "text" && event.data["text"] == "woken" }));
+        assert!(load_session(&dir, &thread.id)
+            .unwrap()
+            .messages
+            .last()
+            .is_some_and(|message| message.content == "woken"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn event_replay_only_contains_the_current_turn() {
+        let dir = temp_dir("turn_scope");
+        let (port, _requests, mock) = scripted_model(vec!["first answer", "second answer"]).await;
+        let host = folder_test_host(&dir, vec![], |cfg| {
+            cfg.external_base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            cfg.external_model_name = Some("mock".into());
+        });
+        let thread = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        host.start_thread_turn(&thread.id, "first".into(), false)
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread.id).await;
+
+        let (turn2, after2) = host
+            .start_thread_turn_with_request(&thread.id, "second".into(), false, None)
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread.id).await;
+
+        // Replay from 0 after two turns must carry only the current turn.
+        let (replay, _rx, _status) = host.subscribe_events(&thread.id, 0).await;
+        assert!(!replay.is_empty());
+        assert!(replay.iter().all(|event| event.data["turn_id"] == turn2));
+        assert!(replay
+            .iter()
+            .any(|event| event.kind == "text" && event.data["text"] == "second answer"));
+        assert!(
+            !replay
+                .iter()
+                .any(|event| { event.data.to_string().contains("first answer") }),
+            "earlier turn leaked into replay"
+        );
+
+        // Resuming after a cursor returns only newer events of this turn.
+        let (tail, _rx, _status) = host.subscribe_events(&thread.id, after2).await;
+        assert!(tail.iter().all(|event| event.seq > after2));
+        assert!(tail.iter().all(|event| event.data["turn_id"] == turn2));
+        let last = tail.last().map(|event| event.seq).unwrap_or(after2);
+        let (empty, _rx, _status) = host.subscribe_events(&thread.id, last).await;
+        assert!(empty.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        mock.abort();
     }
 }
