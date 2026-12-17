@@ -2038,6 +2038,10 @@ function renderMessageHtml(msg) {
 function handleAgentEvent(ev) {
   if (!ev || !ev.type) return;
   if (ev.type === "thinking_delta") {
+    if (appState.thoughtAfterTool) {
+      appState.thoughtAfterTool = false;
+      appState.streamingThinking = withParagraphBreak(appState.streamingThinking);
+    }
     appState.streamingThinking += ev.text;
     scheduleStreamingUpdate();
     return;
@@ -2061,6 +2065,7 @@ function handleAgentEvent(ev) {
     }
   } else if (ev.type === "tool_call_start") {
     appState.streamingAfterTool = true;
+    appState.thoughtAfterTool = true;
     appState.streamingTools.push({
       name: ev.name,
       arguments: ev.arguments || {},
@@ -2195,6 +2200,7 @@ async function sendCurrentPrompt() {
   streamingStartedAt = Date.now();
   appState.streamingText = "";
   appState.streamingAfterTool = false;
+  appState.thoughtAfterTool = false;
   appState.streamingThinking = "";
   appState.streamingTools = [];
   appState.streamingSubagents = [];

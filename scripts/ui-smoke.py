@@ -579,6 +579,13 @@ async def acp_code_mode(browser, port):
     await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
     await page.locator('[data-viewer-tab=diff]').wait_for()
     await page.get_by_text('return a + b', exact=False).first.wait_for(state='attached')
+    await page.evaluate("""window.__test.emit('keel://agent-event', {type:'thinking_delta',text:'Verify result. '.repeat(400)})""")
+    thought = page.locator('[data-details-id="live-thought"]')
+    await thought.locator('summary').click()
+    await page.wait_for_function("""() => {
+        const pre = document.querySelector('[data-details-id="live-thought"] pre');
+        return pre && pre.textContent.includes('editing.\\n\\nVerify') && pre.clientHeight > 0 && pre.scrollHeight > pre.clientHeight;
+    }""")
     await page.screenshot(path=str(OUTPUT / 'code-acp-streaming.png'))
     # Stop is a real session/cancel: the turn ends and the partial answer stays.
     await page.locator('#stop-btn').click()
