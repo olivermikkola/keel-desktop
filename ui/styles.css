@@ -1127,6 +1127,9 @@ body {
 }
 
 .thinking-box pre {
+  max-height: 28vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
   margin: 6px 0 0;
   padding: 8px 10px;
   border-radius: 10px;

@@ -25,6 +25,7 @@ pub struct TurnRecorder {
     /// A tool step ran since the last text: the next text starts a new
     /// paragraph instead of running into the previous sentence.
     after_tool: bool,
+    thought_after_tool: bool,
 }
 impl TurnRecorder {
     pub fn new(data: &Path, mut session: ChatSession) -> anyhow::Result<Self> {
@@ -43,6 +44,7 @@ impl TurnRecorder {
             session,
             last_save: Instant::now(),
             after_tool: false,
+            thought_after_tool: false,
         })
     }
     pub fn record(&mut self, event: &AgentEvent) -> anyhow::Result<()> {
@@ -56,11 +58,16 @@ impl TurnRecorder {
                 false
             }
             AgentEvent::ThinkingDelta { text } => {
-                message.thinking.get_or_insert_default().push_str(text);
+                let thought = message.thinking.get_or_insert_default();
+                if std::mem::take(&mut self.thought_after_tool) {
+                    push_paragraph_break(thought);
+                }
+                thought.push_str(text);
                 false
             }
             AgentEvent::ToolCallStart { name, arguments } => {
                 self.after_tool = true;
+                self.thought_after_tool = true;
                 message.tool_calls.push(crate::sessions::UiToolLog {
                     name: name.clone(),
                     arguments: arguments.clone(),
@@ -153,12 +160,30 @@ mod tests {
         };
         say(&mut recorder, "Now I have the full ");
         say(&mut recorder, "picture.");
+        let think = |r: &mut TurnRecorder, t: &str| {
+            r.record(&AgentEvent::ThinkingDelta { text: t.into() })
+                .unwrap()
+        };
+        think(&mut recorder, "Read.");
+
         recorder
             .record(&AgentEvent::ToolCallStart {
                 name: "read_file".into(),
                 arguments: serde_json::json!({"path": "a.rs"}),
             })
             .unwrap();
+        think(&mut recorder, "Check");
+        think(&mut recorder, " result.");
+        assert_eq!(
+            recorder
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .thinking
+                .as_deref(),
+            Some("Read.\n\nCheck result.")
+        );
         say(&mut recorder, "Now implementing.");
         let content = &recorder.session.messages.last().unwrap().content;
         assert_eq!(content, "Now I have the full picture.\n\nNow implementing.");

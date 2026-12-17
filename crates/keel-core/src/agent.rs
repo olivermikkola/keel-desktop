@@ -412,9 +412,7 @@ where
         let (inline_think, clean_content) = split_thinking(&resp.content);
         let step_thinking = combine_thinking(&resp.reasoning_content, &inline_think);
         if !step_thinking.is_empty() {
-            if !total_thinking.is_empty() {
-                total_thinking.push('\n');
-            }
+            crate::recording::push_paragraph_break(&mut total_thinking);
             total_thinking.push_str(&step_thinking);
         }
 
@@ -619,9 +617,7 @@ where
                 let (inline_think, clean_content) = split_thinking(&resp.content);
                 let step_thinking = combine_thinking(&resp.reasoning_content, &inline_think);
                 if !step_thinking.is_empty() {
-                    if !total_thinking.is_empty() {
-                        total_thinking.push('\n');
-                    }
+                    crate::recording::push_paragraph_break(&mut total_thinking);
                     total_thinking.push_str(&step_thinking);
                 }
                 if !clean_content.trim().is_empty() {
