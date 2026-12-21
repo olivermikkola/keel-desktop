@@ -1840,7 +1840,7 @@ body {
 .textarea-field,
 .select-field {
   width: 100%;
-  background: var(--ink);
+  background-color: var(--ink);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2539,6 +2539,35 @@ button:focus:not(:focus-visible) {
 .settings-panel { display: flex; flex-direction: column; gap: 14px; }
 .settings-panel.hidden { display: none; }
 .settings-panel .muted { margin: 0; }
+.settings-panel .advanced-drawer { border-top: 0; padding-top: 0; }
+/* Drawn here so it looks the same in every system's web view. */
+.settings-panel input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--ink);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.settings-panel input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.15s ease;
+}
+.settings-panel input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.settings-panel input[type="checkbox"]:checked::before { transform: translateX(14px); background: var(--accent-ink); }
 @media (max-width: 640px) {
   .modal-settings .modal-body { flex-direction: column; }
   .settings-nav { flex: none; flex-direction: row; overflow-x: auto; }
