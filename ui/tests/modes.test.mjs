@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modeForPreset, promptBlockReason, isRuntimeLive } from "../modes.js";
+import { modeForPreset, promptBlockReason, isRuntimeLive, toolStepLabel, topbarControls } from "../modes.js";
 import { CAPABILITIES } from "../images.js";
 
 test("restores legacy and specialized work sessions to their correct modes", () => {
@@ -40,4 +40,25 @@ test("Code tool set options mirror keel --profile and default to full", async ()
   assert.match(codeProfileOptions("minimal"), /<option value="minimal" selected>/);
   assert.match(codeProfileOptions(undefined), /<option value="full" selected>/);
   assert.match(codeProfileOptions("everything"), /<option value="full" selected>/);
+});
+
+test("the top bar only offers what the open screen can use", () => {
+  const on = (options) => Object.entries(topbarControls(options)).filter(([, shown]) => shown).map(([name]) => name);
+  // A Code conversation is still loaded behind Home, Library and Models.
+  for (const view of ["home", "library", "tools", "arena", "models", "connectors"]) {
+    assert.deepEqual(on({ view, mode: "code", hasFolder: true, hasEdits: true }), []);
+  }
+  assert.deepEqual(on({ view: "chat", mode: "chat" }), ["threadSettings"]);
+  assert.deepEqual(on({ view: "code", mode: "code" }), ["folder", "engine", "threadSettings", "inspector"]);
+  assert.ok(topbarControls({ view: "code", mode: "code", hasFolder: true }).publish);
+  assert.ok(topbarControls({ view: "work", mode: "work", hasEdits: true }).edits);
+});
+
+test("tool steps read as plain words, for Keel's own tools and Keel Code's", () => {
+  const label = (name, args) => Object.values(toolStepLabel(name, args)).join(" ");
+  assert.equal(label("list_dir", { path: "." }), "Look in this folder");
+  assert.equal(label("grep", { path: "ui", pattern: "updated_at" }), "Search updated_at in ui");
+  assert.equal(label("edit_file", { path: "ui/home.js" }), "Edit ui/home.js");
+  assert.equal(label("run_shell", { command: "npm test" }), "Run npm test");
+  assert.equal(label("some_mcp_tool", {}), "some mcp tool ");
 });

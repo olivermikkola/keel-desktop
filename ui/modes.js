@@ -37,3 +37,54 @@ export function codeProfileOptions(selected) {
     .map((p) => `<option value="${p.id}"${p.id === current ? " selected" : ""}>${p.label}</option>`)
     .join("");
 }
+
+const CONVERSATION_VIEWS = ["chat", "work", "code"];
+
+/**
+ * Which top bar controls make sense right now. Folder, engine, inspector and
+ * publishing belong to an open conversation, not to Home, Library or Models.
+ */
+export function topbarControls({ view, mode, hasFolder = false, hasEdits = false }) {
+  const talking = CONVERSATION_VIEWS.includes(view);
+  return {
+    folder: talking && mode !== "chat",
+    engine: talking && mode === "code",
+    threadSettings: talking,
+    edits: talking && mode !== "chat" && hasEdits,
+    publish: talking && mode === "code" && hasFolder,
+    inspector: talking && mode !== "chat",
+  };
+}
+
+const TOOL_VERBS = {
+  read_file: "Read",
+  list_files: "Look in",
+  list_dir: "Look in",
+  glob: "Find files",
+  search_files: "Search",
+  grep: "Search",
+  run_sql: "Query",
+  run_shell: "Run",
+  shell: "Run",
+  propose_edit: "Edit",
+  edit_file: "Edit",
+  patch_file: "Edit",
+  create_file: "Create",
+  write_file: "Write",
+  delete_file: "Delete",
+  rename_file: "Rename",
+  web_search: "Search web",
+};
+
+/** Plain words for a tool step: "Search updated_at in ui", "Look in this folder". */
+export function toolStepLabel(name, args = {}) {
+  const verb = TOOL_VERBS[name] || String(name || "Tool").replaceAll("_", " ");
+  const place = args.path || args.rel_path || args.dir || "";
+  if (["grep", "search_files", "glob"].includes(name)) {
+    const what = args.pattern || args.query || "";
+    const where = place && place !== "." && what ? ` in ${place}` : "";
+    return { verb, target: what ? `${what}${where}` : place };
+  }
+  if (verb === "Look in" && (!place || place === ".")) return { verb, target: "this folder" };
+  return { verb, target: place || args.pattern || args.query || args.command || "" };
+}
