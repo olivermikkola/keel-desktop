@@ -140,9 +140,10 @@ use crate::guard::{
 };
 use crate::mcp::{invoke_mcp_tool, mcp_tools_to_openai_schemas, McpConfigFile, McpToolInfo};
 use crate::tools::{
-    apply_staged_edit, build_staged_edit, execute_sql_tool, list_workspace_files_for_agent,
-    openai_tool_schemas, read_workspace_file, run_shell_command, search_workspace_files_in,
-    validate_workspace_root, StagedEdit, StagedEditKind,
+    apply_staged_edit, build_staged_edit, build_staged_edit_on, execute_sql_tool,
+    list_workspace_files_for_agent, openai_tool_schemas, read_workspace_file_or_draft,
+    run_shell_command, search_workspace_files_in, validate_workspace_root, waiting_draft,
+    StagedEdit, StagedEditKind,
 };
 use crate::web_search::{read_url, validate_public_url, web_search};
 
@@ -237,6 +238,8 @@ pub struct TurnParams {
     pub auto_apply_edits: bool,
     pub enable_thinking: bool,
     pub history: Vec<ChatTurnMessage>,
+    /// Edits from earlier turns that still wait for review.
+    pub waiting_edits: Vec<StagedEdit>,
     pub mcp_config: McpConfigFile,
     pub mcp_tools: Vec<McpToolInfo>,
     pub max_steps: usize,
@@ -350,6 +353,7 @@ where
     let mut repeat_guard = RepeatToolGuard::default();
     let mut breaker = CircuitBreaker::default();
     let mut staged_edits = Vec::new();
+    let mut waiting_edits = params.waiting_edits;
     let mut tool_logs = Vec::new();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -486,6 +490,7 @@ where
                     &tc.name,
                     &tc.arguments,
                     validated_ws.as_deref(),
+                    &waiting_edits,
                     params.auto_apply_edits,
                     &params.mcp_config,
                     &mcp_lookup,
@@ -515,7 +520,8 @@ where
             let staged_id = staged.as_ref().map(|e| e.id.clone());
             if let Some(edit) = staged {
                 emit(AgentEvent::StagedEditAdded { edit: edit.clone() });
-                staged_edits.push(edit);
+                crate::tools::upsert_staged_edit(&mut waiting_edits, edit.clone());
+                crate::tools::upsert_staged_edit(&mut staged_edits, edit);
             }
 
             emit(AgentEvent::ToolCallResult {
@@ -660,6 +666,7 @@ async fn execute_tool_call<E, A, AFut>(
     name: &str,
     args: &Value,
     workspace: Option<&std::path::Path>,
+    waiting: &[StagedEdit],
     auto_apply: bool,
     mcp_config: &McpConfigFile,
     mcp_lookup: &HashMap<String, McpToolInfo>,
@@ -696,7 +703,11 @@ where
                 .get("end_line")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            Ok((read_workspace_file(root, path, start, end)?, None))
+            let draft = waiting_draft(root, waiting, path).and_then(|e| e.new_content.as_deref());
+            Ok((
+                read_workspace_file_or_draft(root, path, draft, start, end)?,
+                None,
+            ))
         }
         "search_files" => {
             let root = workspace.context("No workspace folder is selected")?;
@@ -715,8 +726,15 @@ where
                 .context("Missing `path`")?;
             let target = args.get("target").and_then(|v| v.as_str());
             let replacement = args.get("replacement").and_then(|v| v.as_str());
-            let mut edit =
-                build_staged_edit(root, StagedEditKind::Edit, path, target, replacement, None)?;
+            let mut edit = build_staged_edit_on(
+                root,
+                waiting_draft(root, waiting, path),
+                StagedEditKind::Edit,
+                path,
+                target,
+                replacement,
+                None,
+            )?;
             if auto_apply {
                 apply_staged_edit(root, &mut edit)?;
                 Ok((format!("Applied edit to {path}."), Some(edit)))
@@ -734,8 +752,9 @@ where
                 .and_then(|v| v.as_str())
                 .context("Missing `path`")?;
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let mut edit = build_staged_edit(
+            let mut edit = build_staged_edit_on(
                 root,
+                waiting_draft(root, waiting, path),
                 StagedEditKind::Create,
                 path,
                 None,
@@ -1371,6 +1390,7 @@ mod tests {
             auto_apply_edits: false,
             enable_thinking: false,
             history: vec![ChatTurnMessage::text("user", "Hello")],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 1,

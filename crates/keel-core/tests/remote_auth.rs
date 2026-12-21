@@ -64,6 +64,7 @@ async fn chat_completions_sends_authorization_bearer_when_key_set() {
             auto_apply_edits: false,
             enable_thinking: false,
             history: vec![ChatTurnMessage::text("user", "Hello")],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 1,

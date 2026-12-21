@@ -2097,6 +2097,7 @@ pub async fn send_message(
             auto_apply_edits: cfg.auto_apply_edits,
             enable_thinking: input.enable_thinking,
             history: history.clone(),
+            waiting_edits: session.staged_edits.clone(),
             mcp_config: mcp_cfg.clone(),
             mcp_tools: mcp_tools.clone(),
             max_steps: 20,
