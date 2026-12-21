@@ -98,7 +98,11 @@ function injectErrorReport(html) {
 /** One short line: the page wrote this text, and it ends up in the message box. */
 export function pageErrorPrompt(fileName, message) {
   const reason = String(message).replace(/\s+/g, " ").trim().slice(0, 160);
-  return `Something in ${fileName} does not work. When the page opens, its script stops with this error: "${reason}". Read the file, find the cause and fix it.`;
+  // WebKit (Linux and macOS) hides the real reason from us, so name the usual one.
+  const detail = !reason || /^script error\.?$/i.test(reason)
+    ? "a script stops with an error. Often the script runs before the button or element it uses exists"
+    : `a script stops with this error: "${reason}"`;
+  return `Something in ${fileName} does not work. When the page opens, ${detail}. Read the file, find the cause and fix it.`;
 }
 
 function watchPageErrors(frame, onError) {
