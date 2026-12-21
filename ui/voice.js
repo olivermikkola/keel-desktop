@@ -102,7 +102,7 @@ export function voiceSetupHint(error) {
   const text = String(error?.message || error || "").toLowerCase();
   if (!text) return null;
   if (text.includes("not installed") || text.includes("no runner") || text.includes("missing runner")) {
-    return "Speech is optional. Set up Whisper in Settings → Audio, then try the mic again.";
+    return "Speech is optional. Set up Whisper in Settings → Voice, then try the mic again.";
   }
   if (text.includes("permission") || text.includes("not allowed") || text.includes("denied")) {
     return "Keel needs microphone access for this recording. Check your system privacy settings for Keel Desktop.";

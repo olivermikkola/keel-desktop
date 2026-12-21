@@ -1,4 +1,5 @@
 import { renderHome } from "./home.js";
+import { createAutosave, mountSettingsSections } from "./settings.js";
 import { createEveryday } from "./everyday.js";
 import { createArenaCompare } from "./arena.js";
 import { createImageWorkspace } from "./images.js";
@@ -1872,7 +1873,7 @@ function paintMicAvailability() {
 
 /** Open Settings at the speech card instead of failing after a recording. */
 function openSpeechSetup() {
-  openCustomizeModal();
+  openCustomizeModal({ section: "voice" });
   requestAnimationFrame(() => {
     const card = document.getElementById("audio-settings-card");
     if (!card) return;
@@ -1999,7 +2000,7 @@ async function toggleReadAloud(message, button) {
   } catch (error) {
     stopReadAloud();
     showToast(
-      voiceSetupHint(error) || "Could not read this aloud. Set up a voice pack in Settings → Audio.",
+      voiceSetupHint(error) || "Could not read this aloud. Set up a voice pack in Settings → Voice.",
     );
   }
 }
@@ -3482,19 +3483,25 @@ function renderConnectorsWorkspace() {
   });
 }
 
+let modalOnClose = null;
 let modalReturnFocus;
 function openModal(title, builder) {
   if (els.modalBackdrop.classList.contains("hidden")) {
     modalReturnFocus = document.activeElement;
   }
+  modalOnClose?.();
+  modalOnClose = null;
   els.modalTitle.textContent = title;
   els.modalBody.innerHTML = "";
+  els.modalBody.parentElement.classList.remove("modal-settings");
   builder(els.modalBody);
   els.modalBackdrop.classList.remove("hidden");
   els.modalBody.querySelector("input, textarea, select, button")?.focus();
 }
 
 function closeModal() {
+  modalOnClose?.();
+  modalOnClose = null;
   els.modalBackdrop.classList.add("hidden");
   if (modalReturnFocus?.isConnected) modalReturnFocus.focus();
   modalReturnFocus = null;
@@ -3686,9 +3693,12 @@ function openDiffsModal() {
   });
 }
 
-function openCustomizeModal({ codeSettings = false } = {}) {
+function openCustomizeModal({ section = "general" } = {}) {
   const b = appState.bootstrap;
+  let autosave;
   openModal("Settings", (body) => {
+    body.parentElement.classList.add("modal-settings");
+    const { panels } = mountSettingsSections(body, section);
     const speedCopy = speedSettingsCopy();
     let runWhere = b.config.run_where || "auto";
     let graphicsShare = b.config.graphics_share || "auto";
@@ -3733,6 +3743,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       btn.onclick = () => {
         runWhere = btn.getAttribute("data-run-where");
         paintSpeed();
+        autosave.schedule();
       };
     });
     speedCard.querySelectorAll("[data-graphics-share]").forEach((btn) => {
@@ -3740,6 +3751,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
         if (runWhere === "processor") return;
         graphicsShare = btn.getAttribute("data-graphics-share");
         paintSpeed();
+        autosave.schedule();
       };
     });
     paintSpeed();
@@ -3749,10 +3761,9 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       speedCard.innerHTML = `
         <strong>Where your AI runs</strong>
         <p class="muted">${externalRunWhereNote(address)}</p>
-        <ul class="check-list" style="margin:6px 0">${guideHtml}</ul>
       `;
     }
-    body.appendChild(speedCard);
+    panels.ai.appendChild(speedCard);
 
     const checkCard = document.createElement("div");
     checkCard.className = "card";
@@ -3778,7 +3789,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
         button.disabled = false;
       }
     };
-    body.appendChild(checkCard);
+    panels.ai.appendChild(checkCard);
 
     const packsCard = document.createElement("div");
     packsCard.className = "card hidden";
@@ -3787,7 +3798,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       <p class="muted">Optional local packs. Downloads are checksummed and stored on this computer.</p>
       <div id="capability-packs-list"><p class="muted">Loading…</p></div>
     `;
-    body.appendChild(packsCard);
+    panels.ai.appendChild(packsCard);
     const renderPacksList = async () => {
       const slot = packsCard.querySelector("#capability-packs-list");
       try {
@@ -3873,25 +3884,29 @@ function openCustomizeModal({ codeSettings = false } = {}) {
     audioCard.className = "card";
     audioCard.id = "audio-settings-card";
     audioCard.innerHTML = `
-      <strong>Speech packs</strong>
-      <p class="muted">Download Whisper or Piper model files, then register the matching local runner. You can also register a runner for a model you already have.</p>
+      <strong>Talk to Keel, and have it read aloud</strong>
+      <p class="muted">Each voice needs two things on this computer: the voice model, and the program that runs it (Whisper for listening, Piper for speaking).</p>
       <div id="audio-packs-list"><p class="muted">Loading…</p></div>
-      <strong style="display:block;margin-top:14px">Try STT / TTS</strong>
+      <details class="advanced-drawer">
+      <summary class="import-gguf-toggle">Test voice, and saved recordings</summary>
+      <div class="advanced-drawer-body">
       <p class="muted">${escapeHtml(AUDIO_TRY_STT_INPUT_HELP)} ${escapeHtml(AUDIO_TRY_TTS_INPUT_HELP)} Register a local runner before trying speech to text or text to speech.</p>
       <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap">
-        <button type="button" class="btn btn-sm btn-ghost" id="audio-try-stt">Try STT</button>
-        <button type="button" class="btn btn-sm btn-ghost" id="audio-try-tts">Try TTS</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="audio-try-stt">Try listening…</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="audio-try-tts">Try speaking</button>
       </div>
       <p id="audio-try-status" class="muted" role="status" style="margin-top:8px"></p>
-      <strong style="display:block;margin-top:14px">Recent audio artifacts</strong>
-      <p class="muted">Local transcripts and WAV files from successful runs.</p>
+      <strong style="display:block;margin-top:14px">Saved recordings</strong>
+      
       <div id="audio-artifacts-list"><p class="muted">Loading…</p></div>
       <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap">
         <button type="button" class="btn btn-sm btn-ghost" id="audio-artifacts-refresh">Refresh</button>
         <button type="button" class="btn btn-sm btn-ghost" id="audio-artifacts-clear">Clear</button>
       </div>
+      </div>
+      </details>
     `;
-    body.appendChild(audioCard);
+    panels.voice.appendChild(audioCard);
 
     const audioTryStatus = audioCard.querySelector("#audio-try-status");
     const setAudioTryStatus = (message, { ok = false } = {}) => {
@@ -3952,7 +3967,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       try {
         const artifacts = await invoke("list_audio_artifacts");
         if (!artifacts?.length) {
-          slot.innerHTML = `<p class="muted">No audio artifacts yet. Run STT or TTS to create one.</p>`;
+          slot.innerHTML = `<p class="muted">Nothing saved yet.</p>`;
           return;
         }
         const recent = artifacts.slice(0, 12);
@@ -4015,8 +4030,10 @@ function openCustomizeModal({ codeSettings = false } = {}) {
                   ? "Text to speech"
                   : String(pack.capability || "Audio");
             const status = pack.runner_path
-              ? `Runner configured · ${pack.runner_path}`
-              : "Runner required";
+              ? `Ready · ${pack.runner_path}`
+              : pack.installed
+                ? "Model downloaded · choose the program that runs it"
+                : "Not set up";
             const downloadable = Boolean(
               pack.sha256 && pack.download_url && !String(pack.download_url).startsWith("keel-pack:unpinned/"),
             );
@@ -4035,14 +4052,14 @@ function openCustomizeModal({ codeSettings = false } = {}) {
                         ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-download="${id}">Download model</button>`
                         : ""
                   }
-                  <button type="button" class="btn btn-sm btn-ghost" data-audio-runner="${id}">Register runner…</button>
                   ${
                     pack.capability === "stt"
-                      ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-whisper="${id}">Whisper.cpp…</button><button type="button" class="btn btn-sm btn-ghost" data-audio-cpp="${id}">audio.cpp…</button>`
+                      ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-whisper="${id}">Choose Whisper…</button><button type="button" class="btn btn-sm btn-ghost" data-audio-cpp="${id}">audio.cpp…</button>`
                       : pack.capability === "tts"
-                        ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-piper="${id}">Piper…</button><button type="button" class="btn btn-sm btn-ghost" data-audio-cpp="${id}">audio.cpp…</button>`
+                        ? `<button type="button" class="btn btn-sm btn-ghost" data-audio-piper="${id}">Choose Piper…</button><button type="button" class="btn btn-sm btn-ghost" data-audio-cpp="${id}">audio.cpp…</button>`
                         : ""
                   }
+                  <button type="button" class="btn btn-sm btn-ghost" data-audio-runner="${id}">Other…</button>
                 </div>
               </div>
             `;
@@ -4309,7 +4326,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
         syncAppearanceButtons();
       };
     });
-    body.appendChild(appearanceCard);
+    panels.appearance.appendChild(appearanceCard);
 
     const harnessOptions = b.harnesses
       .map((h) => {
@@ -4321,16 +4338,25 @@ function openCustomizeModal({ codeSettings = false } = {}) {
     const harnessHint = b.config.harness_mode === "keel-cli"
       ? `<p class="muted">Code uses Keel Code (<code>keel</code>). Finish the current turn before resuming the same journal in a terminal.</p>`
       : `<p class="muted">Select Keel Code (CLI) to share Code journals with a current <code>keel</code> binary installed on PATH.</p>`;
-    const card = document.createElement("div");
-    card.className = "card";
-    card.innerHTML = `
-      <label><strong>Things Keel should always know</strong></label>
+    const makeCard = (panel, html) => {
+      const el = document.createElement("div");
+      el.className = "card";
+      el.innerHTML = html;
+      panel.appendChild(el);
+      return el;
+    };
+    const instructionsCard = makeCard(panels.ai, `
+      <label for="cust-inst"><strong>Things Keel should always know</strong></label>
+      <p class="muted">For example your name, your language, or how you like answers.</p>
       <textarea id="cust-inst" class="textarea-field" rows="3">${escapeHtml(b.config.custom_instructions)}</textarea>
-      <label class="row"><input id="cust-auto" type="checkbox" ${b.config.auto_apply_edits ? "checked" : ""} /> Apply file changes without asking me first</label>
+    `);
+    panels.ai.prepend(instructionsCard);
+    makeCard(panels.ai, `
       <details class="advanced-drawer">
-        <summary class="import-gguf-toggle">Developer options</summary>
+        <summary class="import-gguf-toggle">Advanced</summary>
         <div class="advanced-drawer-body">
-          <label><strong>Context window</strong></label>
+          <label for="cust-ctx"><strong>How much Keel keeps in mind</strong></label>
+          <p class="muted">Longer needs more memory and answers more slowly.</p>
           <select id="cust-ctx" class="select-field">
             <option value="0" ${!b.config.context_window ? "selected" : ""}>Auto (${b.system_ram_gb >= 48 ? "32K" : b.system_ram_gb >= 16 ? "16K" : "8K"} for this computer)</option>
             <option value="4096" ${b.config.context_window === 4096 ? "selected" : ""}>4,096 tokens (smallest RAM, coolest)</option>
@@ -4340,36 +4366,26 @@ function openCustomizeModal({ codeSettings = false } = {}) {
             <option value="65536" ${b.config.context_window === 65536 ? "selected" : ""}>65,536 tokens (64K · large repos)</option>
             <option value="131072" ${b.config.context_window === 131072 ? "selected" : ""}>131,072 tokens (128K · 64 GB+ RAM)</option>
           </select>
-          <label><strong>Engine for Code mode</strong></label>
-          <div class="row" style="gap:6px;align-items:center">
-            <select id="cust-harness" class="select-field grow">${harnessOptions}</select>
-            <button type="button" id="cust-find-keel" class="btn btn-sm btn-ghost" title="Pick the keel executable and keep a private copy">Find Keel Code…</button>
-          </div>
-          ${harnessHint}
-          <label for="cust-profile"><strong>Code tools</strong></label>
-          <select id="cust-profile" class="select-field">${codeProfileOptions(b.config.code_profile)}</select>
-          <p class="muted">Which Keel Code tools a Code run can use. Smaller sets leave more of a small model's memory for your code. Used when the engine is Keel Code (CLI).</p>
-          <label><strong>Custom local engine path</strong></label>
+          <label for="cust-llama"><strong>Custom local engine path</strong></label>
           <input id="cust-llama" class="input mono" value="${escapeHtml(b.config.llama_server_path || "")}" placeholder="Leave blank to use Keel's built-in engine" />
         </div>
       </details>
-      <details class="advanced-drawer">
-        <summary class="import-gguf-toggle">Keyboard shortcuts</summary>
-        <div class="shortcuts-grid">
-          <kbd>Ctrl/Cmd + N</kbd><span>New conversation</span>
-          <kbd>Ctrl/Cmd + K</kbd><span>Search conversations</span>
-          <kbd>Ctrl/Cmd + B</kbd><span>Toggle sidebar</span>
-          <kbd>Ctrl/Cmd + 1 / 2 / 3</kbd><span>Switch Chat / Work / Code</span>
-          <kbd>Ctrl/Cmd + ,</kbd><span>Open Settings</span>
-          <kbd>Esc</kbd><span>Stop streaming or close dialog</span>
-        </div>
-      </details>
-      <div class="row">
-        <button id="cust-reset-welcome" type="button" class="btn btn-ghost btn-sm">Show the welcome screen again</button>
-        <div class="spacer"></div>
-        <button id="cust-save" class="btn btn-primary btn-sm">Save settings</button>
+    `);
+    makeCard(panels.code, `
+      <label class="row"><input id="cust-auto" type="checkbox" ${b.config.auto_apply_edits ? "checked" : ""} /> <strong>Apply file changes without asking me first</strong></label>
+      <p class="muted">Off: Keel shows each change and waits for you.</p>
+    `);
+    makeCard(panels.code, `
+      <label for="cust-harness"><strong>Coding engine</strong></label>
+      <div class="row" style="gap:6px;align-items:center">
+        <select id="cust-harness" class="select-field grow">${harnessOptions}</select>
+        <button type="button" id="cust-find-keel" class="btn btn-sm btn-ghost" title="Pick the keel executable and keep a private copy">Find Keel Code…</button>
       </div>
-    `;
+      ${harnessHint}
+      <label for="cust-profile"><strong>Code tools</strong></label>
+      <select id="cust-profile" class="select-field">${codeProfileOptions(b.config.code_profile)}</select>
+      <p class="muted">Smaller sets leave more of a small model's memory for your code. Used with Keel Code (CLI).</p>
+    `);
     const updateCard = document.createElement("div");
     updateCard.className = "card";
     const renderSettingsUpdate = () => {
@@ -4413,12 +4429,12 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       });
     };
     renderSettingsUpdate();
-    body.appendChild(updateCard);
+    panels.general.appendChild(updateCard);
 
     const mobileHostCard = document.createElement("div");
     mobileHostCard.className = "card";
     mobileHostCard.innerHTML = `<strong>Connect Keel Mobile</strong><p class="muted">Loading pairing status…</p>`;
-    body.appendChild(mobileHostCard);
+    panels.devices.appendChild(mobileHostCard);
     const renderMobileHostCard = async () => {
       try {
         const st = await invoke("get_mobile_host_status");
@@ -4525,7 +4541,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
 
     const consoleHostCard = document.createElement("div");
     consoleHostCard.className = "card";
-    body.appendChild(consoleHostCard);
+    panels.devices.appendChild(consoleHostCard);
     const renderConsoleHostCard = async () => {
       try {
         const st = await invoke("get_lan_host_status");
@@ -4595,7 +4611,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       };
     };
     renderBackgroundCard();
-    body.appendChild(backgroundCard);
+    panels.general.appendChild(backgroundCard);
 
     const trashCard = document.createElement("div");
     trashCard.className = "card hidden";
@@ -4606,7 +4622,7 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       </div>
       <div id="trash-threads-list" style="margin-top:8px"></div>
     `;
-    body.appendChild(trashCard);
+    panels.general.appendChild(trashCard);
     const renderTrashList = async () => {
       try {
         const trashed = await invoke("list_trashed_threads");
@@ -4660,7 +4676,19 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       );
     };
     renderTrashList();
-    card.querySelector("#cust-reset-welcome").onclick = () => {
+    makeCard(panels.general, `
+      <strong>Keyboard shortcuts</strong>
+      <div class="shortcuts-grid">
+          <kbd>Ctrl/Cmd + N</kbd><span>New conversation</span>
+          <kbd>Ctrl/Cmd + K</kbd><span>Search conversations</span>
+          <kbd>Ctrl/Cmd + B</kbd><span>Toggle sidebar</span>
+          <kbd>Ctrl/Cmd + 1 / 2 / 3</kbd><span>Switch Chat / Work / Code</span>
+          <kbd>Ctrl/Cmd + ,</kbd><span>Open Settings</span>
+          <kbd>Esc</kbd><span>Stop streaming or close dialog</span>
+        </div>
+      <div class="row"><button id="cust-reset-welcome" type="button" class="btn btn-ghost btn-sm">Show the welcome screen again</button></div>
+    `);
+    body.querySelector("#cust-reset-welcome").onclick = () => {
       try {
         localStorage.removeItem(WELCOME_STORAGE_KEY);
       } catch {
@@ -4669,67 +4697,53 @@ function openCustomizeModal({ codeSettings = false } = {}) {
       closeModal();
       welcome.show();
     };
-    card.querySelector("#cust-find-keel").onclick = async (ev) => {
+    body.querySelector("#cust-find-keel").onclick = async (ev) => {
       ev.target.disabled = true;
       try {
         const list = await invoke("install_keel_cli");
         const installed = (list || []).find((h) => h.id === "keel-cli");
         if (!installed || !installed.available) return; // dialog cancelled
-        const select = card.querySelector("#cust-harness");
+        const select = body.querySelector("#cust-harness");
         const option = [...select.options].find((o) => o.value === "keel-cli");
         if (option) {
           option.textContent = installed.name;
           select.value = "keel-cli";
         }
-        showToast("Keel Code installed. Save to use it for Code.");
+        autosave.schedule();
+        showToast("Keel Code installed and selected for Code.");
       } catch (err) {
         showToast(String(err));
       } finally {
         ev.target.disabled = false;
       }
     };
-    card.querySelector("#cust-save").onclick = async () => {
-      const prevCtx = b.config.context_window || 0;
-      const nextCtx = Number(card.querySelector("#cust-ctx")?.value || 0);
-      const prevWhere = b.config.run_where || "auto";
-      const prevShare = b.config.graphics_share || "auto";
-      try {
-        await invoke("save_customize_settings", {
-          update: {
-            custom_instructions: card.querySelector("#cust-inst").value,
-            auto_apply_edits: card.querySelector("#cust-auto").checked,
-            harness_mode: card.querySelector("#cust-harness").value,
-            llama_server_path: card.querySelector("#cust-llama").value || null,
-            context_window: nextCtx,
-            run_where: runWhere,
-            graphics_share: graphicsShare,
-            code_profile: card.querySelector("#cust-profile").value,
-          },
-        });
-        await refreshBootstrap();
-        renderHeader();
-        closeModal();
-        const running = appState.bootstrap?.runtime?.state === "running";
-        const changed = prevCtx !== nextCtx || prevWhere !== runWhere || prevShare !== graphicsShare;
-        showToast(
-          running && changed
-            ? "Settings saved. The next message uses this."
-            : "Settings saved.",
-        );
-      } catch (err) {
-        showToast(friendlyRuntimeError(err));
-      }
-    };
-    body.appendChild(card);
+    const field = (id) => body.querySelector(id);
+    autosave = createAutosave(
+      () => ({
+        custom_instructions: field("#cust-inst").value,
+        auto_apply_edits: field("#cust-auto").checked,
+        harness_mode: field("#cust-harness").value,
+        llama_server_path: field("#cust-llama").value || null,
+        context_window: Number(field("#cust-ctx").value || 0),
+        run_where: runWhere,
+        graphics_share: graphicsShare,
+        code_profile: field("#cust-profile").value,
+      }),
+      async (update) => {
+        try {
+          const saved = await invoke("save_customize_settings", { update });
+          if (appState.bootstrap) appState.bootstrap.config = saved;
+          renderHeader();
+        } catch (err) {
+          showToast(friendlyRuntimeError(err));
+        }
+      },
+    );
+    for (const id of ["#cust-inst", "#cust-auto", "#cust-harness", "#cust-llama", "#cust-ctx", "#cust-profile"]) {
+      field(id).addEventListener("input", () => autosave.schedule());
+    }
   });
-  if (codeSettings) {
-    // Opened from the Code engine pill: show the Code engine and tools right
-    // away (after the modal is visible, so the first-field focus can't undo it).
-    const profile = els.modalBody.querySelector("#cust-profile");
-    profile.closest("details").open = true;
-    profile.focus();
-    profile.scrollIntoView({ block: "center" });
-  }
+  modalOnClose = () => autosave.flush();
 }
 
 let toastTimer;
@@ -4972,8 +4986,8 @@ function wireUi() {
     els.modelPillBtn.setAttribute("aria-expanded", String(appState.modelSwitcherOpen));
     renderModelSwitcher();
   };
-  document.getElementById("open-customize-btn").onclick = openCustomizeModal;
-  els.harnessPillBtn.onclick = () => openCustomizeModal({ codeSettings: true });
+  document.getElementById("open-customize-btn").onclick = () => openCustomizeModal();
+  els.harnessPillBtn.onclick = () => openCustomizeModal({ section: "code" });
   els.diffsPillBtn.onclick = openDiffsModal;
   els.publishPrBtn.onclick = openPublishModal;
   document.getElementById("modal-close-btn").onclick = closeModal;

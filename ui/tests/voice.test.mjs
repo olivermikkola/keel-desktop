@@ -66,8 +66,8 @@ test("wavToBase64 decodes back to the exact bytes", () => {
 });
 
 test("maps setup errors to actionable hints", () => {
-  assert.match(voiceSetupHint(new Error("Audio pack is not installed")), /Settings → Audio/);
-  assert.match(voiceSetupHint("no runner registered"), /Settings → Audio/);
+  assert.match(voiceSetupHint(new Error("Audio pack is not installed")), /Settings → Voice/);
+  assert.match(voiceSetupHint("no runner registered"), /Settings → Voice/);
   assert.match(voiceSetupHint(new Error("Permission denied")), /microphone access/);
   assert.match(voiceSetupHint(new Error("No audio device found")), /No microphone/);
   assert.equal(voiceSetupHint(new Error("something else")), null);

@@ -2480,7 +2480,7 @@ button:focus:not(:focus-visible) {
   animation: mic-pulse 1.4s ease-in-out infinite;
 }
 .mic-btn.busy { opacity: 0.55; }
-/* No speech pack yet: still clickable, but it opens Settings → Audio. */
+/* No speech pack yet: still clickable, but it opens Settings → Voice. */
 .mic-btn.needs-setup { opacity: 0.6; border-style: dashed; }
 /* A check that passed but would make every reply feel slow. */
 .check-slow { color: #e0a458; }
@@ -2526,4 +2526,20 @@ button:focus:not(:focus-visible) {
   font-size: 12.5px;
   cursor: pointer;
   box-shadow: 0 4px 14px rgb(0 0 0 / 0.25);
+}
+
+/* Settings: sections on the left, one topic at a time on the right. */
+.modal.modal-settings { width: min(860px, 100%); height: min(640px, 86vh); }
+.modal-settings .modal-body { flex: 1; min-height: 0; flex-direction: row; gap: 20px; overflow: hidden; }
+.settings-nav { flex: 0 0 150px; display: flex; flex-direction: column; gap: 2px; }
+.settings-tab { border: 0; border-radius: 9px; padding: 8px 12px; background: none; color: var(--muted); font: inherit; text-align: left; cursor: pointer; }
+.settings-tab:hover { color: var(--text); }
+.settings-tab.active { background: var(--surface-raised); color: var(--text); }
+.settings-panels { flex: 1; min-width: 0; overflow-y: auto; padding-right: 4px; }
+.settings-panel { display: flex; flex-direction: column; gap: 14px; }
+.settings-panel.hidden { display: none; }
+.settings-panel .muted { margin: 0; }
+@media (max-width: 640px) {
+  .modal-settings .modal-body { flex-direction: column; }
+  .settings-nav { flex: none; flex-direction: row; overflow-x: auto; }
 }
