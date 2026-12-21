@@ -313,12 +313,45 @@ fn migrate_selected_model(cfg: &mut DesktopConfig) {
 
 pub fn load_config(config_dir: &Path) -> DesktopConfig {
     let path = config_dir.join("config.json");
-    let mut cfg = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut cfg = match std::fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            let (cfg, lost_something) = salvage_config(&raw);
+            if lost_something {
+                // The next save replaces the file, so keep what could not be read.
+                let _ = std::fs::copy(&path, config_dir.join("config.unreadable.json"));
+            }
+            cfg
+        }),
+        Err(_) => DesktopConfig::default(),
+    };
     migrate_selected_model(&mut cfg);
     cfg
+}
+
+/// Read a settings file one setting at a time, so a missing or damaged setting
+/// only resets itself. The flag is true when something in the file was unusable.
+fn salvage_config(raw: &[u8]) -> (DesktopConfig, bool) {
+    let defaults = DesktopConfig::default();
+    let Ok(serde_json::Value::Object(saved)) = serde_json::from_slice(raw) else {
+        return (defaults, true);
+    };
+    let Ok(mut merged) = serde_json::to_value(&defaults) else {
+        return (defaults, true);
+    };
+    let mut cfg = defaults;
+    let mut lost_something = false;
+    for (key, value) in saved {
+        let previous = merged[&key].take();
+        merged[&key] = value;
+        match serde_json::from_value(merged.clone()) {
+            Ok(next) => cfg = next,
+            Err(_) => {
+                merged[&key] = previous;
+                lost_something = true;
+            }
+        }
+    }
+    (cfg, lost_something)
 }
 
 pub fn save_config(config_dir: &Path, cfg: &DesktopConfig) -> Result<()> {
@@ -908,6 +941,51 @@ mod tests {
         assert_eq!(
             loaded.llama_server_path.as_deref(),
             Some("/kept/llama-server")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_setting_only_resets_itself() {
+        let dir = std::env::temp_dir().join(format!("keel_cfg_salvage_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let copy = dir.join("config.unreadable.json");
+
+        // `custom_instructions` and `recent_workspaces` are missing: nothing is lost.
+        std::fs::write(
+            &path,
+            r#"{"selected_model_id":"lfm3-1.7b","external_base_url":"http://127.0.0.1:1/v1","run_where":"graphics","harness_mode":"keel-cli"}"#,
+        )
+        .unwrap();
+        let loaded = load_config(&dir);
+        assert_eq!(loaded.selected_model_id, "lfm3-1.7b");
+        assert_eq!(
+            loaded.external_base_url.as_deref(),
+            Some("http://127.0.0.1:1/v1")
+        );
+        assert_eq!(loaded.run_where, "graphics");
+        assert_eq!(loaded.harness_mode, "keel-cli");
+        assert!(!copy.exists());
+
+        // One setting has the wrong type: it resets, the rest stay, the file is kept.
+        let damaged = r#"{"selected_model_id":"lfm3-1.7b","mobile_host_port":"soon","personal_context":"Call me Sam"}"#;
+        std::fs::write(&path, damaged).unwrap();
+        let loaded = load_config(&dir);
+        assert_eq!(loaded.selected_model_id, "lfm3-1.7b");
+        assert_eq!(loaded.personal_context, "Call me Sam");
+        assert_eq!(
+            loaded.mobile_host_port,
+            DesktopConfig::default().mobile_host_port
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), damaged);
+
+        // Not JSON at all: defaults, and the file is kept.
+        std::fs::write(&path, "{\"selected_model_id\":\"lfm").unwrap();
+        assert_eq!(load_config(&dir).selected_model_id, "bonsai-4b");
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "{\"selected_model_id\":\"lfm"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
