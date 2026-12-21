@@ -916,8 +916,8 @@ fn staged_edit_from_cli_file_edit(
 struct TurnEdits {
     /// Tool call id -> the edit its card shows.
     by_tool: HashMap<String, String>,
-    /// Path -> id and latest diff of its buffered (`--shadow`) edit.
-    buffered: HashMap<String, (String, String)>,
+    /// Path -> its buffered (`--shadow`) edit, as last announced.
+    buffered: HashMap<String, StagedEdit>,
 }
 
 impl TurnEdits {
@@ -941,27 +941,57 @@ impl TurnEdits {
             }
             return Some(edit);
         }
-        if let Some((edit_id, latest)) = self.buffered.get_mut(&path) {
-            if *latest == diff {
+        if let Some(buffered) = self.buffered.get_mut(&path) {
+            if buffered.diff == diff {
                 return None;
             }
-            latest.clone_from(&diff);
-            let edit_id = edit_id.clone();
-            return Some(staged_edit_from_cli_file_edit(
-                path,
-                diff,
-                Some(edit_id),
-                true,
-            ));
+            let edit_id = Some(buffered.id.clone());
+            *buffered = staged_edit_from_cli_file_edit(path, diff, edit_id, true);
+            return Some(buffered.clone());
         }
-        let edit =
-            staged_edit_from_cli_file_edit(path.clone(), diff.clone(), tool_id.clone(), true);
-        self.buffered.insert(path, (edit.id.clone(), diff));
+        let edit = staged_edit_from_cli_file_edit(path.clone(), diff, tool_id.clone(), true);
+        self.buffered.insert(path, edit.clone());
         if let Some(tool_id) = tool_id {
             self.by_tool.insert(tool_id, edit.id.clone());
         }
         Some(edit)
     }
+
+    /// The buffered edits a finished step settled: `vfs_commit` wrote them to
+    /// disk and `vfs_rollback` dropped them, so neither waits for you any more.
+    fn settle(&mut self, tool: &str, is_error: bool) -> Vec<StagedEdit> {
+        let status = match tool {
+            "vfs_commit" => StagedEditStatus::Applied,
+            "vfs_rollback" => StagedEditStatus::Discarded,
+            _ => return Vec::new(),
+        };
+        if is_error {
+            return Vec::new();
+        }
+        self.buffered
+            .drain()
+            .map(|(_, edit)| StagedEdit { status, ..edit })
+            .collect()
+    }
+}
+
+/// What an approval card asks. The engine's own names for its edit buffer mean
+/// nothing to a person, and saying yes to them skips the per-file review.
+fn approval_summary(tool: &str, arguments: &Value) -> String {
+    match tool {
+        "vfs_commit" => {
+            return "Save all waiting file changes to your folder now, without reviewing each one"
+                .into()
+        }
+        "vfs_rollback" => return "Drop all waiting file changes".into(),
+        _ => {}
+    }
+    let detail = arguments
+        .get("command")
+        .or_else(|| arguments.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{tool} {detail}")
 }
 
 fn turn_summary_tokens(summary: &Value) -> Option<u64> {
@@ -1424,6 +1454,9 @@ fn project_acp_update(
             };
             if let Some(name) = tools.remove(id) {
                 let edit_id = edits.by_tool.remove(id);
+                for edit in edits.settle(&name, is_error) {
+                    emit(AgentEvent::StagedEditAdded { edit });
+                }
                 emit(AgentEvent::ToolCallResult {
                     name,
                     result,
@@ -1631,12 +1664,7 @@ where
                 let call = &message["params"]["toolCall"];
                 let tool = call["title"].as_str().unwrap_or("tool").to_string();
                 let arguments = call.get("rawInput").cloned().unwrap_or(Value::Null);
-                let detail = arguments
-                    .get("command")
-                    .or_else(|| arguments.get("path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let summary = format!("{tool} {detail}");
+                let summary = approval_summary(&tool, &arguments);
                 let id = request_id
                     .as_str()
                     .map(str::to_string)
@@ -1780,6 +1808,9 @@ where
                 if let Some(name) = tools.remove(&id) {
                     let failed = output.starts_with("error:") || output.starts_with("[Denied");
                     let edit_id = edits.by_tool.remove(&id);
+                    for edit in edits.settle(&name, failed) {
+                        emit(AgentEvent::StagedEditAdded { edit });
+                    }
                     emit(AgentEvent::ToolCallResult {
                         name,
                         result: output,
@@ -1838,12 +1869,7 @@ where
                 {
                     bail!("Unexpected approval request from the Keel CLI");
                 }
-                let detail = arguments
-                    .get("command")
-                    .or_else(|| arguments.get("path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let summary = format!("{tool} {detail}");
+                let summary = approval_summary(&tool, &arguments);
                 let decision = approve(id, tool, summary, arguments).await;
                 stdin.write_all(approval_stdin_line(decision)).await?;
                 stdin.flush().await?;
@@ -3756,6 +3782,64 @@ mod tests {
             "ONE\ntwo\nTHREE\n"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edits_the_engine_saves_or_drops_stop_waiting_for_review() {
+        let update = |v: Value, edits: &mut TurnEdits, saved: &mut Vec<StagedEdit>| {
+            let mut tools = HashMap::from([("t1".to_string(), v["name"].as_str().unwrap().into())]);
+            let (mut text, mut tokens) = (String::new(), 0);
+            project_acp_update(
+                &v["update"],
+                &mut tools,
+                edits,
+                &mut text,
+                &mut tokens,
+                true,
+                &mut |event| {
+                    if let AgentEvent::StagedEditAdded { edit } = event {
+                        crate::tools::upsert_staged_edit(saved, edit);
+                    }
+                },
+            );
+        };
+        let edit = |diff: &str| {
+            serde_json::json!({"name":"edit_file","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1",
+                "content":[{"type":"diff","path":"a.txt","diff":diff}]}})
+        };
+        let done = |name: &str, status: &str| {
+            serde_json::json!({"name":name,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1",
+                "status":status,"rawOutput":"committed 1 file(s): a.txt"}})
+        };
+        let statuses = |saved: &[StagedEdit]| saved.iter().map(|e| e.status).collect::<Vec<_>>();
+        let (mut edits, mut saved) = (TurnEdits::default(), Vec::new());
+
+        update(edit("@@ -1 +1 @@\n-one\n+ONE\n"), &mut edits, &mut saved);
+        update(done("shell", "completed"), &mut edits, &mut saved);
+        update(done("vfs_commit", "failed"), &mut edits, &mut saved);
+        assert_eq!(statuses(&saved), [StagedEditStatus::Pending]);
+        update(done("vfs_commit", "completed"), &mut edits, &mut saved);
+        assert_eq!(statuses(&saved), [StagedEditStatus::Applied]);
+
+        // A later change to the same file is a new edit that waits for review.
+        edits
+            .stage(
+                "a.txt".into(),
+                "@@ -1 +1 @@\n-ONE\n+two\n".into(),
+                Some("t2".into()),
+                true,
+            )
+            .into_iter()
+            .for_each(|edit| crate::tools::upsert_staged_edit(&mut saved, edit));
+        assert_eq!(
+            statuses(&saved),
+            [StagedEditStatus::Applied, StagedEditStatus::Pending]
+        );
+        update(done("vfs_rollback", "completed"), &mut edits, &mut saved);
+        assert_eq!(
+            statuses(&saved),
+            [StagedEditStatus::Applied, StagedEditStatus::Discarded]
+        );
     }
 
     #[test]
