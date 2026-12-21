@@ -17,6 +17,8 @@ pub struct AppUpdateProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub done: bool,
+    /// The system's password box opens next (Linux packages).
+    pub needs_password: bool,
 }
 
 #[tauri::command]
@@ -117,6 +119,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
                         downloaded_bytes: next,
                         total_bytes,
                         done: false,
+                        needs_password: false,
                     },
                 );
             },
@@ -128,6 +131,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
                         downloaded_bytes: final_bytes,
                         total_bytes: Some(final_bytes),
                         done: true,
+                        needs_password: false,
                     },
                 );
             },
@@ -233,6 +237,7 @@ async fn install_linux_package_update(
                 downloaded_bytes: data.len() as u64,
                 total_bytes: total,
                 done: false,
+                needs_password: false,
             },
         );
     }
@@ -248,6 +253,7 @@ async fn install_linux_package_update(
             downloaded_bytes: data.len() as u64,
             total_bytes: Some(data.len() as u64),
             done: true,
+            needs_password: true,
         },
     );
 

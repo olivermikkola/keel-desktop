@@ -1124,6 +1124,7 @@ function renderSidebar() {
 function updateProgressLabel() {
   const p = appState.appUpdateProgress;
   if (!p) return "Downloading update…";
+  if (p.needs_password) return "Waiting for your password…";
   if (p.done) return "Installing & restarting…";
   if (p.total_bytes > 0) {
     const pct = Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100));
@@ -1193,6 +1194,7 @@ function renderUpdateBanner() {
     <div class="update-banner-actions">
       <button type="button" id="update-banner-action" class="btn btn-primary btn-sm grow" ${appState.appUpdateBusy ? "disabled" : ""}>${escapeHtml(actionLabel)}</button>
     </div>
+    ${appState.appUpdateBusy && appState.appUpdateProgress?.needs_password ? `<p class="muted" role="status">Your computer asks for your password to install the update. The command in that box is Keel's installer; it only installs the file Keel just checked.</p>` : ""}
   `;
   banner.querySelector("#update-banner-action")?.addEventListener("click", installOrDownloadAppUpdate);
   banner.querySelector("#update-banner-dismiss")?.addEventListener("click", () => {
