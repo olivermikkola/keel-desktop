@@ -768,8 +768,14 @@ async def main(port):
         await page.locator('#code-patch-undo').wait_for()
         await page.locator('#publish-pr-btn').click()
         await page.locator('#pub-commit').fill('Update brief')
+        # On a short window the form scrolls; the description must stay readable.
+        size = page.viewport_size
+        await page.set_viewport_size({'width': 1000, 'height': 700})
+        assert (await page.locator('#pub-body').bounding_box())['height'] > 80, 'description box is squashed'
+        await page.set_viewport_size(size)
         await page.locator('#pub-submit').click()
-        await page.locator('#pub-status').get_by_text('https://github.com/example/repo/pull/99', exact=False).wait_for()
+        await page.locator('#pub-status [data-external-link="https://github.com/example/repo/pull/99"]').click()
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='open_external_link' && c.args.url==='https://github.com/example/repo/pull/99')")
         await page.locator('#modal-close-btn').click()
         await page.screenshot(path=str(OUTPUT / 'code.png'))
         await page.locator('#code-patch-undo').click()

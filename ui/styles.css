@@ -2171,6 +2171,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .modal-body > .input { display: block; width: 100%; }
 .modal-body > .btn { margin-top: 12px; }
 .modal-body textarea { resize: vertical; line-height: 1.6; }
+/* A long form scrolls; it must not squeeze a text box down to a sliver. */
+.modal-body > textarea { flex-shrink: 0; }
 .modal-body > .row { margin-top: 18px; }
 .source-list { display: flex; flex-direction: column; gap: 6px; }
 .source-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; font-size: 12px; }

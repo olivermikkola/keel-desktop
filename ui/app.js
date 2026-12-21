@@ -3557,7 +3557,7 @@ async function openPublishModal() {
           testPassed,
         });
         statusEl.innerHTML = res.pr_url
-          ? `Published <span class="mono">${escapeHtml(res.branch)}</span> (${escapeHtml(res.commit_sha)}) · PR: <span class="mono">${escapeHtml(res.pr_url)}</span>`
+          ? `Published <span class="mono">${escapeHtml(res.branch)}</span> (${escapeHtml(res.commit_sha)}) · <a href="#" data-external-link="${escapeHtml(res.pr_url)}">Open the pull request</a>`
           : `Committed <span class="mono">${escapeHtml(res.branch)}</span> (${escapeHtml(res.commit_sha)})${res.pushed ? " and pushed" : ""}.${res.next_command ? ` Next: <span class="mono">${escapeHtml(res.next_command)}</span>` : ""}`;
         showToast("Changes published.");
       } catch (err) {
