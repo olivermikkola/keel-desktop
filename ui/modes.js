@@ -47,7 +47,7 @@ const CONVERSATION_VIEWS = ["chat", "work", "code"];
 export function topbarControls({ view, mode, hasFolder = false, hasEdits = false }) {
   const talking = CONVERSATION_VIEWS.includes(view);
   return {
-    folder: talking && mode !== "chat",
+    folder: talking && mode !== "chat" && hasFolder,
     engine: talking && mode === "code",
     threadSettings: talking,
     edits: talking && mode !== "chat" && hasEdits,

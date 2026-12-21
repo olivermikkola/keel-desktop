@@ -49,7 +49,8 @@ test("the top bar only offers what the open screen can use", () => {
     assert.deepEqual(on({ view, mode: "code", hasFolder: true, hasEdits: true }), []);
   }
   assert.deepEqual(on({ view: "chat", mode: "chat" }), ["threadSettings"]);
-  assert.deepEqual(on({ view: "code", mode: "code" }), ["folder", "engine", "threadSettings", "inspector"]);
+  assert.deepEqual(on({ view: "code", mode: "code" }), ["engine", "threadSettings", "inspector"]);
+  assert.ok(topbarControls({ view: "code", mode: "code", hasFolder: true }).folder);
   assert.ok(topbarControls({ view: "code", mode: "code", hasFolder: true }).publish);
   assert.ok(topbarControls({ view: "work", mode: "work", hasEdits: true }).edits);
 });
