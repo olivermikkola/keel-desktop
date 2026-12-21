@@ -27,6 +27,7 @@ import {
   TEXT_SIZES,
   TONE_MODES,
   approvalPreview,
+  approvalTitle,
   withParagraphBreak,
   countStagedEdits,
   detectViewerForPreset,
@@ -2085,7 +2086,7 @@ function approvalPreviewHtml(args) {
 function renderApprovalCard(req) {
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
-      <div><strong>Approval required:</strong> ${escapeHtml(req.summary)}</div>
+      <div><strong>Approval required:</strong> ${escapeHtml(approvalTitle(req))}</div>
       ${approvalPreviewHtml(req.arguments)}
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
