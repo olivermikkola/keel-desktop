@@ -717,29 +717,42 @@ async function init() {
 
   await refreshBootstrap();
 
+  const openWorkspace = async (folder) => {
+    appState.workspacePath = folder;
+    const sessionId = pickInitialSession(appState.bootstrap?.sessions || [], folder);
+    if (sessionId) await loadSession(sessionId);
+    else await createNewSession("general", folder);
+  };
   const initialWs = appState.bootstrap?.initial_workspace || null;
-  if (initialWs) {
-    appState.workspacePath = initialWs;
-  }
-  const initialSessionId = pickInitialSession(appState.bootstrap?.sessions || [], initialWs);
-  if (initialSessionId) {
-    await loadSession(initialSessionId);
-  } else if (initialWs) {
-    await createNewSession("general", initialWs);
-  } else {
-    await createNewSession("chat");
-  }
+  const initialSessionId = pickInitialSession(appState.bootstrap?.sessions || [], null);
+  if (initialWs) await openWorkspace(initialWs);
+  else if (initialSessionId) await loadSession(initialSessionId);
+  else await createNewSession("chat");
 
   wireUi();
   await images.reload();
   renderAll();
   window.__KEEL_READY__ = { preset: appState.session.app_preset };
-  let setupRequest = null;
-  try { setupRequest = await invoke("take_setup_request"); } catch { /* Older shells have no request. */ }
-  const assistantUp = ["running", "external"].includes(appState.bootstrap?.runtime?.state);
-  if (typeof setupRequest === "string" && !assistantUp) {
-    if (!initialWs) firstRunSessionId = appState.session.id;
+  const beginRequestedSetup = async (keepsFolder) => {
+    let setupRequest = null;
+    try { setupRequest = await invoke("take_setup_request"); } catch { /* Older shells have no request. */ }
+    const assistantUp = ["running", "external"].includes(appState.bootstrap?.runtime?.state);
+    if (typeof setupRequest !== "string" || assistantUp) return false;
+    if (!keepsFolder) firstRunSessionId = appState.session.id;
     welcome.begin(setupRequest || null);
+    return true;
+  };
+  // Keel was opened again while this window was already running.
+  await window.__TAURI__?.event?.listen("keel://second-launch", async ({ payload: folder }) => {
+    if (folder && appState.streaming) {
+      showToast("Keel is still working on a reply. Open the folder again when it finishes.");
+      return;
+    }
+    if (folder) await openWorkspace(folder);
+    await beginRequestedSetup(Boolean(folder));
+  });
+  if (await beginRequestedSetup(Boolean(initialWs))) {
+    // Setup is on screen.
   } else if (isFirstRun(welcomeFlag(), appState.bootstrap)) {
     if (!initialWs) firstRunSessionId = appState.session.id;
     welcome.show();
