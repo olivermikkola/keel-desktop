@@ -499,7 +499,11 @@ where
             let (result_text, is_error, staged) = match exec {
                 Ok((txt, maybe_edit)) => {
                     breaker.record_success();
-                    (txt, false, maybe_edit)
+                    // The tool worked, but the command it ran may have failed.
+                    let command_failed = txt
+                        .strip_prefix("exit code: ")
+                        .is_some_and(|rest| !rest.starts_with("0\n"));
+                    (txt, command_failed, maybe_edit)
                 }
                 Err(e) => {
                     let tripped = breaker.record_failure();
