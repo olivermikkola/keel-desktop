@@ -553,8 +553,9 @@ async def acp_code_mode(browser, port):
     assert options == ['minimal', 'standard', 'full'], options
     await profile.select_option('minimal')
     await page.screenshot(path=str(OUTPUT / 'code-settings-profile.png'))
-    await page.locator('#cust-save').click()
+    # There is no Save button: a choice saves by itself.
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_customize_settings' && c.args.update.code_profile==='minimal' && c.args.update.harness_mode==='keel-cli')")
+    await page.locator('#modal-close-btn').click()
     await page.locator('#modal-backdrop').wait_for(state='hidden')
     await page.locator('#harness-pill-btn').click()
     assert await page.locator('#cust-profile').input_value() == 'minimal', 'saved tool set is shown next time'
@@ -626,14 +627,23 @@ async def main(port):
         # Settings hides developer options (llama-server / Code engine) by default and supports Paper light theme.
         await page.locator('#open-customize-btn').click()
         assert await page.locator('#cust-llama').is_hidden()
+        await page.locator('[data-settings-tab="appearance"]').click()
         await page.locator('[data-tone-pick="paper"]').click()
         assert await page.evaluate("document.documentElement.dataset.tone === 'paper'")
         await page.locator('[data-tone-pick="ink"]').click()
         assert await page.evaluate("document.documentElement.dataset.tone === 'ink'")
+        # Text typed just before closing is still saved.
+        await page.locator('[data-settings-tab="ai"]').click()
+        await page.locator('#cust-inst').fill('Answer in short sentences.')
+        await page.locator('#modal-close-btn').click()
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_customize_settings' && c.args.update.custom_instructions==='Answer in short sentences.')")
+        await page.locator('#open-customize-btn').click()
         # Downloaded weights need a runner. Registering one enables the native contract.
+        await page.locator('[data-settings-tab="voice"]').click()
         whisper = page.locator('[data-audio-pack="stt-whisper-tiny-q5"]')
         await whisper.locator('[data-audio-download]').click()
         await whisper.locator('[data-audio-remove]').wait_for()
+        await page.get_by_text('Test voice, and saved recordings', exact=True).click()
         await page.locator('#audio-try-stt').click()
         await page.locator('#audio-try-status').get_by_text('No local runner is registered', exact=False).wait_for()
         prompts = iter(("whisper-cli", ""))
@@ -641,12 +651,12 @@ async def main(port):
             await dialog.accept(next(prompts))
         page.on('dialog', answer_whisper_prompt)
         await whisper.locator('[data-audio-whisper]').click()
-        await whisper.get_by_text('Runner configured', exact=False).wait_for()
+        await whisper.get_by_text('Ready ·', exact=False).wait_for()
         page.remove_listener('dialog', answer_whisper_prompt)
         tts = page.locator('[data-audio-pack="tts-local-en"]')
         page.once('dialog', lambda dialog: dialog.accept('fixture-tts'))
         await tts.locator('[data-audio-runner]').click()
-        await tts.get_by_text('Runner configured', exact=False).wait_for()
+        await tts.get_by_text('Ready ·', exact=False).wait_for()
         await page.locator('#audio-try-stt').click()
         await page.locator('#audio-try-status').get_by_text('STT ok:', exact=False).wait_for()
         await page.locator('#audio-try-tts').click()
@@ -654,6 +664,7 @@ async def main(port):
         await page.screenshot(path=str(OUTPUT / 'audio-runners.png'))
         await page.locator('#audio-artifacts-list').get_by_text('smoke-stt.txt', exact=False).wait_for()
         # App updates check in Settings surfaces the 1-click Update & restart banner.
+        await page.locator('[data-settings-tab="general"]').click()
         await page.evaluate("window.__test.fakeUpdate = true")
         await page.locator('#check-app-update-btn').click()
         await page.locator('#install-app-update-btn').get_by_text('Update & restart', exact=True).wait_for()

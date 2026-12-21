@@ -4744,6 +4744,10 @@ function openCustomizeModal({ section = "general" } = {}) {
     }
   });
   modalOnClose = () => autosave.flush();
+  // After the window is visible, so the first-button focus can't undo it: the
+  // engine button leads to the tool choice, anything else to its open section.
+  const focusTarget = section === "code" ? "#cust-profile" : ".settings-tab.active";
+  els.modalBody.querySelector(focusTarget)?.focus();
 }
 
 let toastTimer;
