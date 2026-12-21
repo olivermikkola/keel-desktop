@@ -15,6 +15,43 @@ use std::sync::Arc;
 use tauri::{Emitter, Listener, Manager, RunEvent};
 use tokio::sync::Mutex;
 
+/// Bring the window back from the tray, the taskbar, or behind other windows.
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Keel was opened while it is already running (often hidden in the tray): show
+/// that window and pass on the folder or setup request, instead of starting a
+/// second copy that fights over the phone port and the saved chats.
+fn handle_second_launch(app: &tauri::AppHandle, args: &[String], cwd: &str) {
+    show_main_window(app);
+    let workspace = second_launch_workspace(args, cwd);
+    let setup = setup_request_arg(args);
+    if workspace.is_none() && setup.is_none() {
+        return;
+    }
+    if let Some(request) = setup {
+        if let Ok(mut slot) = app.state::<AppState>().setup_request.lock() {
+            *slot = Some(request);
+        }
+    }
+    let _ = app.emit("keel://second-launch", workspace);
+}
+
+/// Relative folders belong to the terminal that ran the command, not to the
+/// Keel that is already open.
+fn second_launch_workspace(args: &[String], cwd: &str) -> Option<String> {
+    let raw = extract_workspace_arg(args)?;
+    let path = std::path::Path::new(cwd).join(raw);
+    keel_core::tools::validate_workspace_root(&path)
+        .ok()
+        .map(|canon| canon.to_string_lossy().into_owned())
+}
+
 /// Tray entry point. Kept out of the builder chain so a headless smoke run can
 /// skip it: Xvfb has no status-notifier host and tray creation would fail loudly.
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -29,13 +66,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            }
+            "open" => show_main_window(app),
             "quit" => app.exit(0),
             _ => {}
         });
@@ -243,10 +274,6 @@ fn main() {
         cfg.external_model_name = None;
         let _ = keel_core::sessions::save_config(&config_dir, &cfg);
     }
-    if let Err(error) = keel_core::sessions::recover_interrupted(&data_dir) {
-        eprintln!("Could not recover interrupted conversations: {error}");
-    }
-
     let mut runtime = RuntimeManager::default();
     if let Some(ref url) = cfg.external_base_url {
         runtime.set_external_url(url, cfg.external_model_name.clone());
@@ -280,33 +307,51 @@ fn main() {
         None
     };
 
-    let state = AppState {
-        images: keel_core::images::ImageService::new(&data_dir)
-            .expect("failed to load image job history"),
-        videos: keel_core::video::VideoService::new(&data_dir)
-            .expect("failed to load video job history"),
-        turn_lock: Arc::new(Mutex::new(())),
-        config_dir,
-        data_dir,
-        initial_workspace,
-        setup_request: std::sync::Mutex::new(setup_request),
-        config: config_arc,
-        runtime: runtime_arc,
-        mobile_host: mobile_host_arc,
-        lan_host: lan_arc,
-        approvals: Arc::new(Mutex::new(HashMap::new())),
-        always_allowed: Arc::new(Mutex::new(HashMap::new())),
-        active_abort: Arc::new(Mutex::new(None)),
-        download_lock: Mutex::new(()),
-        download_queue: Arc::new(commands::DownloadQueueController::default()),
-        setup_pause: Mutex::new(None),
-        active_cli_stop: Mutex::new(None),
-        document_check: Default::default(),
-        placement_cache: Mutex::new(None),
-        mcp_cache: Mutex::new(None),
-    };
+    // Runs after the single-instance check, because it marks replies and picture
+    // or video jobs that were cut off as failed. A second copy doing that would
+    // damage work the first copy is still doing.
+    let load_saved_state = tauri::plugin::Builder::<tauri::Wry>::new("keel-saved-state")
+        .setup(move |app, _| {
+            if let Err(error) = keel_core::sessions::recover_interrupted(&data_dir) {
+                eprintln!("Could not recover interrupted conversations: {error}");
+            }
+            app.manage(AppState {
+                images: keel_core::images::ImageService::new(&data_dir)
+                    .expect("failed to load image job history"),
+                videos: keel_core::video::VideoService::new(&data_dir)
+                    .expect("failed to load video job history"),
+                turn_lock: Arc::new(Mutex::new(())),
+                config_dir,
+                data_dir,
+                initial_workspace,
+                setup_request: std::sync::Mutex::new(setup_request),
+                config: config_arc,
+                runtime: runtime_arc,
+                mobile_host: mobile_host_arc,
+                lan_host: lan_arc,
+                approvals: Arc::new(Mutex::new(HashMap::new())),
+                always_allowed: Arc::new(Mutex::new(HashMap::new())),
+                active_abort: Arc::new(Mutex::new(None)),
+                download_lock: Mutex::new(()),
+                download_queue: Arc::new(commands::DownloadQueueController::default()),
+                setup_pause: Mutex::new(None),
+                active_cli_stop: Mutex::new(None),
+                document_check: Default::default(),
+                placement_cache: Mutex::new(None),
+                mcp_cache: Mutex::new(None),
+            });
+            Ok(())
+        })
+        .build();
 
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if !ui_smoke {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            handle_second_launch(app, &args, &cwd);
+        }));
+    }
+    let app = builder
+        .plugin(load_saved_state)
         .register_uri_scheme_protocol("keel-preview", |_, request| {
             use tauri::http::{header, Method, Response, StatusCode};
             if request.method() != Method::GET || request.uri().path() != "/preview-frame.html" {
@@ -339,7 +384,6 @@ fn main() {
         ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(state)
         .setup(move |app| {
             let window_config = Arc::clone(&config_for_setup);
             if !ui_smoke {
@@ -629,7 +673,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_workspace_arg, resolve_startup_workspace, setup_request_arg};
+    use super::{
+        extract_workspace_arg, resolve_startup_workspace, second_launch_workspace,
+        setup_request_arg,
+    };
 
     #[test]
     fn setup_request_arg_is_separate_from_the_workspace() {
@@ -674,5 +721,22 @@ mod tests {
         let resolved =
             resolve_startup_workspace(&["keel-desktop".into(), dir.to_string_lossy().into_owned()]);
         assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn second_launch_folder_is_relative_to_the_terminal_that_ran_it() {
+        let root = std::env::temp_dir().join(format!("keel_second_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let cwd = root.to_string_lossy();
+        let args = |folder: &str| vec!["keel-desktop".to_string(), folder.to_string()];
+
+        let opened = second_launch_workspace(&args("project"), &cwd).unwrap();
+        assert!(std::path::Path::new(&opened).ends_with("project"));
+        assert_eq!(second_launch_workspace(&args("missing"), &cwd), None);
+        assert_eq!(
+            second_launch_workspace(&["keel-desktop".into()], &cwd),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
