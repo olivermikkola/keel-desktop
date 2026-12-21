@@ -760,8 +760,8 @@ pub async fn probe_external_context_size(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let get = |path: &'static str| {
-        let mut request = client.get(root_url(&parsed, path));
+    let fetch = |url: reqwest::Url| {
+        let mut request = client.get(url);
         if let Some(auth) = crate::remote::bearer_authorization(api_key) {
             request = request.header(reqwest::header::AUTHORIZATION, auth);
         }
@@ -777,11 +777,23 @@ pub async fn probe_external_context_size(
                 .ok()
         }
     };
+    let get = |path: &str| fetch(root_url(&parsed, path));
     let model = model
         .map(str::trim)
         .filter(|m| !m.is_empty() && *m != "default");
     if let Some(ctx) = get("/props").await.and_then(|b| parse_llama_n_ctx(&b)) {
         return Some(ctx);
+    }
+    // A llama-server hosting several models reports 0 for itself; the window
+    // belongs to each model. `autoload=false`: asking must not load gigabytes.
+    if let Some(name) = model {
+        let mut url = root_url(&parsed, "/props");
+        url.query_pairs_mut()
+            .append_pair("model", name)
+            .append_pair("autoload", "false");
+        if let Some(ctx) = fetch(url).await.and_then(|b| parse_llama_n_ctx(&b)) {
+            return Some(ctx);
+        }
     }
     if let Some(ctx) = get("/api/ps")
         .await
@@ -1192,6 +1204,41 @@ mod tests {
         assert!(
             request.starts_with("GET /props"),
             "unexpected request: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_hosting_several_models_reports_the_chosen_models_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for n_ctx in [0, 32768] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                requests.push(request.lines().next().unwrap_or_default().to_string());
+                let body = format!(r#"{{"default_generation_settings":{{"n_ctx":{n_ctx}}}}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            requests
+        });
+        let ctx =
+            probe_external_context_size(&format!("http://{addr}/v1"), None, Some("Bonsai 27B"))
+                .await;
+        assert_eq!(ctx, Some(32768));
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /props HTTP/1.1",
+                "GET /props?model=Bonsai+27B&autoload=false HTTP/1.1"
+            ]
         );
     }
 
