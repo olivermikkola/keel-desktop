@@ -610,17 +610,9 @@ async fn cached_advice(state: &AppState, model_bytes: u64) -> keel_core::hardwar
     advice
 }
 
-struct PreparedEngine {
-    path: PathBuf,
-    devices: Vec<keel_core::hardware::GraphicsDevice>,
-}
-
 /// Picks the graphics build when that is the fast path, and the processor
 /// build otherwise. A failed graphics install stays on the processor.
-async fn prepare_launch_engine(
-    app: &AppHandle,
-    state: &AppState,
-) -> Result<PreparedEngine, String> {
+async fn prepare_launch_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
     let cfg = state.config.lock().await.clone();
     let machine = keel_core::hardware::detect_machine();
     let already = keel_core::setup::installed_graphics_runtime(&state.data_dir).is_some();
@@ -637,8 +629,7 @@ async fn prepare_launch_engine(
     } else {
         resolve_or_install_engine(app, state).await?
     };
-    let devices = keel_core::hardware::probe_devices(&path);
-    Ok(PreparedEngine { path, devices })
+    Ok(path)
 }
 
 async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
@@ -729,6 +720,23 @@ async fn loaded_model_can_stay(state: &AppState) -> Option<RuntimeStatus> {
     }
 }
 
+/// Stops the managed runner before choosing where the next model goes.
+///
+/// The runner that is about to be replaced still holds its graphics memory,
+/// but placement advice is computed from the *free* memory reported by
+/// `--list-devices`. Leaving the old runner alive makes the discrete chip look
+/// too full and can push the replacement onto the integrated chip instead.
+/// Call this before probing devices for a new launch.
+async fn release_runtime_for_placement(state: &AppState) {
+    let mut rt = state.runtime.lock().await;
+    if rt.is_managed() {
+        rt.stop().await;
+    }
+    drop(rt);
+    // Any cached advice was measured while the old model held its memory.
+    *state.placement_cache.lock().await = None;
+}
+
 async fn auto_start_local_model(
     app: &AppHandle,
     state: &AppState,
@@ -774,8 +782,12 @@ async fn auto_start_local_model(
         return Err("Your AI isn't set up yet. Click Set up my AI to get started.".to_string());
     }
 
-    let prepared = prepare_launch_engine(app, state).await?;
-    let engine_str = prepared.path.to_string_lossy().into_owned();
+    let engine_path = prepare_launch_engine(app, state).await?;
+    let engine_str = engine_path.to_string_lossy().into_owned();
+    // The runner we are replacing still holds its graphics memory. Release it
+    // before probing devices so the new placement sees the memory it will get.
+    release_runtime_for_placement(state).await;
+    let devices = keel_core::hardware::probe_devices(&engine_path);
     let mut last_error: Option<String> = None;
 
     for cand in candidates {
@@ -798,7 +810,7 @@ async fn auto_start_local_model(
             &cfg_now.run_where,
             &cfg_now.graphics_share,
             cand.bytes,
-            &prepared.devices,
+            &devices,
         );
         let started = rt
             .start_model(launch_for(
@@ -879,22 +891,44 @@ pub async fn start_model(
         .local_path
         .ok_or_else(|| format!("{} isn't downloaded yet.", model.name))?;
 
-    let prepared = prepare_launch_engine(&app, &state).await?;
-    let engine_str = prepared.path.to_string_lossy().into_owned();
-    let advice = keel_core::hardware::advise(
-        &keel_core::hardware::detect_machine(),
-        &cfg_snapshot.run_where,
-        &cfg_snapshot.graphics_share,
-        model.bytes,
-        &prepared.devices,
-    );
-
+    let engine_path = prepare_launch_engine(&app, &state).await?;
+    let engine_str = engine_path.to_string_lossy().into_owned();
     let ram_gb = keel_core::setup::system_ram_gb();
     let ctx_size = keel_core::setup::effective_context_size(
         model.context_size,
         cfg_snapshot.context_window,
         ram_gb,
     );
+    {
+        let mut rt = state.runtime.lock().await;
+        let already_loaded = cfg_snapshot.selected_model_id == model.id
+            && rt.loaded_launch().is_some_and(|loaded| {
+                loaded.model_id == model.id
+                    && loaded.model_path == path_str
+                    && loaded.context_size == ctx_size
+                    && loaded.bin == engine_str
+                    && loaded.run_where == cfg_snapshot.run_where
+                    && loaded.graphics_share == cfg_snapshot.graphics_share
+                    && loaded.settings_bin.as_deref()
+                        == cfg_snapshot
+                            .llama_server_path
+                            .as_deref()
+                            .filter(|bin| !bin.trim().is_empty())
+            });
+        if already_loaded {
+            return Ok(rt.status());
+        }
+    }
+    release_runtime_for_placement(&state).await;
+    let devices = keel_core::hardware::probe_devices(&engine_path);
+    let advice = keel_core::hardware::advise(
+        &keel_core::hardware::detect_machine(),
+        &cfg_snapshot.run_where,
+        &cfg_snapshot.graphics_share,
+        model.bytes,
+        &devices,
+    );
+
     let mut cfg = state.config.lock().await;
     let mut rt = state.runtime.lock().await;
     let status = rt
