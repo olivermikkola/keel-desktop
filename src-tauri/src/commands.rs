@@ -3147,7 +3147,6 @@ pub async fn generate_video_script(
             &user,
             limit,
             api_key.as_deref(),
-            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -3256,7 +3255,6 @@ pub async fn generate_photo_slides_text(
             &user,
             limit,
             api_key.as_deref(),
-            rt_status.state == "running",
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -3356,20 +3354,13 @@ pub async fn run_document_check(
             let base_url = base_url.as_str();
             let model_name = model_name.as_str();
             let api_key = api_key.as_deref();
-            let direct_reply = rt_status.state == "running";
             let check = keel_core::decide::check_question(
                 &doc.name,
                 &chunks,
                 question,
                 |system, user| async move {
                     keel_core::agent::complete_plain_text(
-                        base_url,
-                        model_name,
-                        &system,
-                        &user,
-                        160,
-                        api_key,
-                        direct_reply,
+                        base_url, model_name, &system, &user, 160, api_key,
                     )
                     .await
                 },

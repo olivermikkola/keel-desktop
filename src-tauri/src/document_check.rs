@@ -122,7 +122,6 @@ mod tests {
             "A notice",
             160,
             None,
-            true,
         );
         let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(batch.request(completion), server)
