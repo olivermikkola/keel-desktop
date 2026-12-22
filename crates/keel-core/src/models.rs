@@ -569,7 +569,9 @@ pub fn list_models(data_dir: &Path, custom_paths: &HashMap<String, String>) -> V
         }
     }
 
-    for (id, path_str) in custom_paths {
+    let mut linked: Vec<_> = custom_paths.iter().collect();
+    linked.sort_by_key(|(id, _)| id.to_lowercase());
+    for (id, path_str) in linked {
         if models.iter().any(|m| &m.id == id) {
             continue;
         }
