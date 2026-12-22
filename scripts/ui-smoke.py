@@ -521,6 +521,37 @@ async def second_launch(browser, port):
     assert not page.errors, page.errors
     await page.close()
 
+async def side_panel(browser, port):
+    """The panel shows the file Keel just made, and never a file that loaded too late."""
+    page = await new_page(browser, port)
+    await page.locator('.mode-nav-item[data-view="work"]').click()
+    await page.locator('#prompt-input').fill('Write a brief')
+    await page.locator('#send-btn').click()
+    await page.get_by_role('button', name='Save file', exact=True).wait_for()
+    await page.locator('#viewer-content').get_by_role('heading', name='Brief', exact=True).wait_for()
+    assert await page.locator('#viewer-file-select').input_value() == 'brief.md'
+    await page.screenshot(path=str(OUTPUT / 'work-new-file-panel.png'))
+    await page.get_by_role('button', name='Save file', exact=True).click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='apply_staged_edit_cmd')")
+    # The first file answers last. The panel must keep the second one.
+    await page.evaluate("""() => {
+      const core = window.__TAURI__.core, base = core.invoke; let reads = 0;
+      core.invoke = async (cmd, args) => {
+        if (cmd !== 'read_workspace_file_raw') return base(cmd, args);
+        const slow = ++reads === 1;
+        await new Promise((done) => setTimeout(done, slow ? 400 : 20));
+        if (slow) window.__slowReadDone = true;
+        return slow ? '# Opened first' : '# Opened last';
+      };
+      const select = document.getElementById('viewer-file-select');
+      select.onchange(); select.onchange();
+    }""")
+    await page.wait_for_function("window.__slowReadDone === true")
+    await page.wait_for_timeout(50)
+    assert await page.locator('#viewer-content').inner_text() == 'Opened last'
+    assert not page.errors, page.errors
+    await page.close()
+
 async def home_activity(browser, port):
     page = await new_page(browser, port)
     await page.locator('#prompt-input').fill('Review my weekend idea')
@@ -1020,6 +1051,7 @@ async def main(port):
         assert not errors,errors
         await first_run(browser, port)
         await second_launch(browser, port)
+        await side_panel(browser, port)
         await home_activity(browser, port)
         await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)
