@@ -1,5 +1,6 @@
 import { mountHtmlPreview } from "./preview.js";
 import { escapeHtml } from "./markdown.js";
+import { shortPath } from "./state.js";
 
 /** Moves an item in an array earlier (-1) or later (+1) without mutating input. */
 export function moveSlidePhoto(list, index, offset) {
@@ -110,7 +111,11 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
           <p class="muted">Turn photos and a short sentence into ready-to-share swipeable photo slides (like the multi-photo posts you swipe through on social media). Saves an offline file you can swipe through or save as PDF.</p>
 
           <label style="font-weight:600;color:var(--text)">1. Pick your photos (${state.photos.length}/8)</label>
-          ${folderPhotos.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Add from folder:</span>${folderPhotos.slice(0, 10).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-add-slide-photo="${escapeHtml(f)}" ${editingLocked || state.photos.length >= 8 ? "disabled" : ""}>+ ${escapeHtml(f)}</button>`).join("")}</div>` : '<p class="muted">Choose a folder that has PNG or JPG photos, or make pictures in Apps first.</p>'}
+          <div class="row" style="gap:8px">
+            <button type="button" id="slides-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
+            <span class="muted mono slides-folder-path" title="${escapeHtml(workspace || "")}">${escapeHtml(workspace ? shortPath(workspace) : "No folder yet")}</span>
+          </div>
+          ${folderPhotos.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Add from folder:</span>${folderPhotos.slice(0, 10).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-add-slide-photo="${escapeHtml(f)}" ${editingLocked || state.photos.length >= 8 ? "disabled" : ""}>+ ${escapeHtml(f)}</button>`).join("")}</div>` : '<p class="muted">${workspace ? "This folder has no photos. Choose one that has PNG or JPG photos, or make pictures in Apps first." : "Choose a folder that has PNG or JPG photos."}</p>'}
           ${state.photos.length ? `<div class="video-scene-list">${state.photos.map((p, idx) => `
             <div class="video-scene-card">
               <div class="row" style="justify-content:space-between;align-items:center">
@@ -144,11 +149,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
               </div>`).join("")}
           </div>
 
-          <div class="row" style="gap:8px">
-            <button type="button" id="slides-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
-          </div>
-          <p class="muted mono">${escapeHtml(workspace || "No folder selected yet")}</p>
-          <button type="button" id="slides-build" class="btn btn-primary" ${!workspace || state.busy || state.writing || !state.slides.length ? "disabled" : ""}>${state.busy ? "Building slides…" : "Build Photo Slides"}</button>
+          <button type="button" id="slides-build" class="btn btn-primary" ${!workspace || !state.photos.length || state.busy || state.writing ? "disabled" : ""}>${state.busy ? "Building slides…" : "Build Photo Slides"}</button>
         </section>
 
         <section class="image-results" aria-live="polite">
