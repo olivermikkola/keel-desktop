@@ -39,7 +39,6 @@ pub async fn complete_plain_text(
     user: &str,
     max_tokens: usize,
     api_key: Option<&str>,
-    direct_reply: bool,
 ) -> Result<String> {
     let client = shared_http_client()?;
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
@@ -51,17 +50,20 @@ pub async fn complete_plain_text(
         ],
         "max_tokens": max_tokens.clamp(64, 4096),
         "temperature": 0.6,
-        "stream": false
+        "stream": false,
+        // These answers are short. A model that thinks first uses up all of
+        // `max_tokens` before it writes a word.
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "none"
     });
-    if direct_reply {
-        payload["chat_template_kwargs"] = json!({"enable_thinking": false});
-        payload["reasoning_effort"] = json!("none");
-    }
-    let mut req = client.post(&endpoint).json(&payload);
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        req = req.bearer_auth(key.trim());
-    }
-    let resp = req.send().await.map_err(|err| {
+    let request = |payload: &Value| {
+        let req = client.post(&endpoint).json(payload);
+        match api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        }
+    };
+    let mut resp = request(&payload).send().await.map_err(|err| {
         if err.is_connect() {
             anyhow::Error::new(EndpointUnreachable {
                 is_loopback: crate::runtime::is_loopback_url(base_url),
@@ -72,6 +74,16 @@ pub async fn complete_plain_text(
             )
         }
     })?;
+    if matches!(resp.status().as_u16(), 400 | 422) {
+        // Strict servers refuse fields they do not know: ask once more without.
+        if let Some(fields) = payload.as_object_mut() {
+            fields.remove("chat_template_kwargs");
+            fields.remove("reasoning_effort");
+        }
+        if let Ok(retry) = request(&payload).send().await {
+            resp = retry;
+        }
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         if status == reqwest::StatusCode::BAD_REQUEST {
@@ -99,6 +111,14 @@ pub async fn complete_plain_text(
         .or_else(|| body.pointer("/choices/0/message/reasoning"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let cut_off = body
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("length");
+    if content.trim().is_empty() && cut_off && !reasoning.trim().is_empty() {
+        // Unfinished thoughts often repeat the instructions; they are no answer.
+        bail!("Your AI model spent all its space thinking and wrote no answer. Try again, or pick another model.");
+    }
     let raw = if content.trim().is_empty() {
         reasoning
     } else {

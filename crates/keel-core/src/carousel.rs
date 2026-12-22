@@ -98,6 +98,20 @@ pub fn reply_tokens(photo_count: usize) -> usize {
     96 + 56 * line_count(photo_count)
 }
 
+/// The photo's file name without its ending, so the model gets a hint about the
+/// picture and has no "forest.jpg" to copy into a headline.
+pub(crate) fn photo_hint(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    stem.split(['_', '-', ' '])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Builds a subject-first prompt asking the local model to write a cover slide,
 /// one slide per photo in order, and a closing slide. Supports iterative edits
 /// via `previous` and `change`.
@@ -126,7 +140,7 @@ The user's sentence says what the slides are about: that is the subject and tone
 Match the tone the user asks for: funny if they say funny, warm if warm, a pitch only if they are selling something.\n\
 Write exactly {total} lines, numbered 1 to {total}. Line 1 is the cover, lines 2 to {} are the photos in order, line {total} closes.\n\
 Each line is a short headline of at most {MAX_HEADLINE_WORDS} words, then |, then one sentence of at most 20 words.\n\
-The cover makes people swipe. Each photo slide says one clear thing. The closing slide gives a reason to care or one simple next step.\n\
+The cover makes people swipe. Each photo slide says one clear thing. The photo names are only hints about what is in the picture; never use one as the headline. The closing slide gives a reason to care or one simple next step.\n\
 Start every headline differently. Use plain, everyday words; no hashtags, no emoji, no buzzwords like \"unlock\", \"revolutionize\", \"seamless\".\n\
 Write nothing else. Each line looks like this:\n\
 1. <headline> | <one sentence>",
@@ -135,8 +149,7 @@ Write nothing else. Each line looks like this:\n\
 
     let mut user = format!("These photo slides are about: {about}\n\nPhotos in order:\n");
     for (idx, path) in photo_paths.iter().enumerate() {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        user.push_str(&format!("Photo {}: {name}\n", idx + 1));
+        user.push_str(&format!("Photo {}: {}\n", idx + 1, photo_hint(path)));
     }
     if !previous.is_empty() {
         user.push_str("\nThe slides so far:\n");
@@ -392,7 +405,7 @@ pub fn render_deck_html(
 <title>{safe_title}</title>\n<style>\n\
 *{{box-sizing:border-box}}html,body{{margin:0;height:100%;background:#091110;color:#fff;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,sans-serif}}\n\
 .stage{{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:18px;gap:14px}}\n\
-.deck{{position:relative;width:min(420px,92vw);aspect-ratio:4/5;border-radius:20px;overflow:hidden;box-shadow:0 18px 48px rgba(0,0,0,.55);background:#071311}}\n\
+.deck{{position:relative;width:min(420px,92vw,max(200px,calc((100vh - 92px)*.8)));aspect-ratio:4/5;border-radius:20px;overflow:hidden;box-shadow:0 18px 48px rgba(0,0,0,.55);background:#071311}}\n\
 .slide{{position:absolute;inset:0;display:none;overflow:hidden}}\n\
 .slide.active{{display:block}}\n\
 .photo-bg{{position:absolute;inset:0;background-size:cover;background-position:center;background-repeat:no-repeat}}\n\
@@ -553,6 +566,14 @@ mod tests {
         assert!(sys.contains("subject and tone"));
         assert!(usr.contains("The slides so far:\n1. Meet Ruben | Our clumsy dog."));
         assert!(usr.contains("Change: Make the cover punchier"));
+        assert!(usr.contains("Photo 1: ruben\n"), "{usr}");
+    }
+
+    #[test]
+    fn photo_hints_drop_the_folder_and_file_ending() {
+        assert_eq!(photo_hint("photos/lake_at-dawn.jpg"), "lake at dawn");
+        assert_eq!(photo_hint("C:\\pics\\forest.v2.png"), "forest.v2");
+        assert_eq!(photo_hint(".jpg"), ".jpg");
     }
 
     #[test]
