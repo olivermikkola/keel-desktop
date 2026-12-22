@@ -61,5 +61,7 @@ test("tool steps read as plain words, for Keel's own tools and Keel Code's", () 
   assert.equal(label("grep", { path: "ui", pattern: "updated_at" }), "Search updated_at in ui");
   assert.equal(label("edit_file", { path: "ui/home.js" }), "Edit ui/home.js");
   assert.equal(label("run_shell", { command: "npm test" }), "Run npm test");
+  assert.equal(label("vfs_status", {}).trim(), "Check waiting file changes");
+  assert.equal(label("vfs_commit", {}).trim(), "Save waiting file changes");
   assert.equal(label("some_mcp_tool", {}), "some mcp tool ");
 });

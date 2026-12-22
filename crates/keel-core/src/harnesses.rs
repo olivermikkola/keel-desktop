@@ -996,7 +996,20 @@ fn approval_summary(tool: &str, arguments: &Value) -> String {
         .or_else(|| arguments.get("path"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    format!("{tool} {detail}")
+    // Plain words for the everyday tools. Any other tool keeps its real name, so
+    // the question never hides what is about to run.
+    let action = match tool {
+        "shell" | "run_shell" => "Run",
+        "edit_file" | "patch_file" | "propose_edit" => "Change",
+        "write_file" => "Write",
+        "create_file" => "Create",
+        "delete_file" => "Delete",
+        _ => tool,
+    };
+    if detail.is_empty() {
+        return tool.to_string();
+    }
+    format!("{action} {detail}")
 }
 
 fn turn_summary_tokens(summary: &Value) -> Option<u64> {
@@ -2747,7 +2760,7 @@ mod tests {
             |event| events.push(event),
             |_id, tool, summary, args| {
                 assert_eq!(tool, "run_shell");
-                assert!(summary.contains("run_shell"));
+                assert_eq!(summary, "Run ls");
                 assert_eq!(args.get("command").and_then(Value::as_str), Some("ls"));
                 async { ApprovalDecision::AllowOnce }
             },
@@ -3238,11 +3251,7 @@ mod tests {
         );
         assert_eq!(
             asked,
-            vec![(
-                "perm-1".into(),
-                "edit_file".into(),
-                "edit_file calc.py".into()
-            )]
+            vec![("perm-1".into(), "edit_file".into(), "Change calc.py".into())]
         );
         let kinds: Vec<&str> = events
             .iter()
