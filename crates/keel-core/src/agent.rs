@@ -986,7 +986,7 @@ where
                 .with_context(|| format!("Unknown tool `{other}`"))?;
             if !info.read_only && !always_allowed.contains(other) {
                 let req_id = uuid::Uuid::new_v4().to_string();
-                let summary = format!("Run MCP tool `{}` on `{}`", info.name, info.server);
+                let summary = format!("Use {} from the {} connector", info.name, info.server);
                 emit(AgentEvent::ApprovalRequired {
                     id: req_id.clone(),
                     tool: other.to_string(),

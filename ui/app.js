@@ -19,7 +19,7 @@ import {
   wavToBase64,
 } from "./voice.js";
 import { assistantStatus, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
-import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
+import { MODES, codeProfileOptions, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   ACCENT_MODES,
@@ -28,6 +28,7 @@ import {
   TEXT_SIZES,
   TONE_MODES,
   approvalPreview,
+  connectorPreview,
   approvalTitle,
   withParagraphBreak,
   countStagedEdits,
@@ -1748,6 +1749,12 @@ function updateJumpLatest() {
 let streamingRafId = null;
 let streamingStartedAt = 0;
 
+/** The line under a running reply that has no words yet. */
+function waitingLine() {
+  if (els.approvalSlot.querySelector(".approval-card")) return "Waiting for your answer below…";
+  return appState.streamingTools.length ? "Working…" : "Getting your AI ready…";
+}
+
 function renderStreamingInnerHtml() {
   const subagents = appState.streamingSubagents || [];
   const subagentHtml = subagents.length
@@ -1770,7 +1777,7 @@ function renderStreamingInnerHtml() {
     ? renderMarkdown(appState.streamingText)
     : appState.streamingThinking
       ? `<p class="muted">Reasoning locally…</p>`
-      : `<p class="muted">Getting your AI ready…</p>`;
+      : `<p class="muted">${waitingLine()}</p>`;
   return `${thinkingHtml}${subagentHtml}${toolsHtml}<div class="bubble markdown-body">${bodyContent}</div>`;
 }
 
@@ -2111,8 +2118,8 @@ function handleAgentEvent(ev) {
   }
 }
 
-function approvalPreviewHtml(args) {
-  const lines = approvalPreview(args);
+function approvalPreviewHtml({ tool, arguments: args }) {
+  const lines = isConnectorTool(tool) ? connectorPreview(args) : approvalPreview(args);
   if (!lines.length) return "";
   const rows = lines
     .map((line) => `<div class="diff-line diff-${line.kind}">${escapeHtml(line.text) || "&nbsp;"}</div>`)
@@ -2124,7 +2131,7 @@ function renderApprovalCard(req) {
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
       <div><strong>Approval required:</strong> ${escapeHtml(approvalTitle(req))}</div>
-      ${approvalPreviewHtml(req.arguments)}
+      ${approvalPreviewHtml(req)}
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
         <button id="appr-always" class="btn btn-sm">Allow for this chat</button>
@@ -2136,6 +2143,7 @@ function renderApprovalCard(req) {
     els.approvalSlot.innerHTML = "";
     // The run carries on (or skips the tool): stop saying it waits for you.
     if (appState.streaming) els.telemetryLeft.textContent = decision === "deny" ? "Skipped that step · working" : "Working";
+    updateStreamingNode();
     await invoke("respond_approval", { id: req.id, decision });
     if (appState.activeView === "home") renderHomeView();
   };
@@ -3287,7 +3295,7 @@ function renderConnectorsWorkspace() {
   const serversHtml = servers
     .map((srv) => {
       const scope = srv.scope === "workspace" ? "workspace" : "global";
-      const scopeLabel = scope === "workspace" ? "Folder" : "Global";
+      const scopeLabel = scope === "workspace" ? "This folder" : "All folders";
       const untrusted = scope === "workspace" && srv.trusted === false;
       const dotClass = untrusted ? "starting" : srv.error ? "error" : srv.enabled ? "ready" : "";
       const tools = Array.isArray(srv.tools) ? srv.tools : [];
@@ -3314,7 +3322,7 @@ function renderConnectorsWorkspace() {
         <div class="row">
           <span class="status-dot ${dotClass}"></span>
           <strong class="grow">${escapeHtml(srv.name)}</strong>
-          <span class="mcp-badge ${untrusted ? "warn" : ""}">${escapeHtml(untrusted ? "Folder · Untrusted" : scopeLabel)}</span>
+          <span class="mcp-badge ${untrusted ? "warn" : ""}">${escapeHtml(untrusted ? "This folder · Untrusted" : scopeLabel)}</span>
           <span class="mono" style="font-size:12px;color:var(--muted)">${escapeHtml(srv.command)} ${escapeHtml((srv.args || []).join(" "))}</span>
           <button class="btn btn-ghost btn-sm" data-toggle-mcp="${escapeHtml(srv.name)}" data-toggle-scope="${scope}" data-toggle-next="${srv.enabled ? "false" : "true"}">${srv.enabled ? "Disable" : "Enable"}</button>
           <button class="btn btn-ghost btn-sm" data-rm-mcp="${escapeHtml(srv.name)}" data-rm-scope="${scope}">Remove</button>
@@ -3358,8 +3366,8 @@ function renderConnectorsWorkspace() {
         <textarea id="mcp-env" class="input mono" rows="2" placeholder="Optional env vars (one KEY=VALUE per line)" style="margin-top:6px"></textarea>
         <div class="row">
           <select id="mcp-scope" class="select-field grow">
-            <option value="global">Global (app config mcp.json)</option>
-            <option value="workspace" ${appState.workspacePath ? "" : "disabled"}>Workspace (.keel/mcp.json)${appState.workspacePath ? "" : " — pick a folder first"}</option>
+            <option value="global">All folders</option>
+            <option value="workspace" ${appState.workspacePath ? "" : "disabled"}>Only this folder${appState.workspacePath ? "" : " — pick a folder first"}</option>
           </select>
           <button id="mcp-refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
           <button id="mcp-add-btn" class="btn btn-primary btn-sm" type="button">Add</button>

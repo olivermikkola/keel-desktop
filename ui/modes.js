@@ -84,10 +84,19 @@ const TOOL_PHRASES = {
   vfs_rollback: "Drop waiting file changes",
 };
 
+/** Connector tools arrive as mcp__<connector>__<tool>. */
+export function isConnectorTool(name) {
+  return /^mcp__.+?__.+/.test(String(name || ""));
+}
+
 /** Plain words for a tool step: "Search updated_at in ui", "Look in this folder". */
 export function toolStepLabel(name, args = {}) {
   if (TOOL_PHRASES[name]) return { verb: TOOL_PHRASES[name], target: "" };
   const verb = TOOL_VERBS[name] || String(name || "Tool").replaceAll("_", " ");
+  if (isConnectorTool(name)) {
+    const [, connector, ...tool] = name.split("__");
+    return { verb: `Use ${connector}`, target: tool.join("__") };
+  }
   const place = args.path || args.rel_path || args.dir || "";
   if (["grep", "search_files", "glob"].includes(name)) {
     const what = args.pattern || args.query || "";
