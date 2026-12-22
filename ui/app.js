@@ -761,6 +761,8 @@ async function refreshBootstrap() {
 function hasViewerContent() {
   if (modeForPreset(appState.session?.app_preset) === "chat") return false;
   if ((appState.session?.staged_edits?.length || 0) > 0) return true;
+  // An empty Work or app chat has nothing to show yet, whatever the folder holds.
+  if (modeForPreset(appState.session?.app_preset) === "work" && !appState.session?.messages?.length) return false;
   return Boolean(detectViewerForPreset(appState.session?.app_preset, appState.workspaceFiles));
 }
 
@@ -800,6 +802,7 @@ async function createNewSession(preset = "chat", workspacePath = appState.worksp
   });
   appState.workspacePath = appState.session.workspace_path || null;
   appState.selectedEditId = null;
+  appState.viewerFile = null;
   appState.activeView = modeForPreset(preset);
   appState.viewerOpen = hasViewerContent();
   appState.viewerTab = appState.activeView === "code" ? "code" : "preview";
