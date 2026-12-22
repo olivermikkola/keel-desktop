@@ -233,6 +233,8 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  const edit={id:crypto.randomUUID(),path:'brief.md',summary:'Create brief.md',diff:'--- brief.md\n+++ brief.md\n+# Brief',new_content:'# Brief',added_lines:1,removed_lines:0,status:'pending'};
  if (s.app_preset==='websites') {
   Object.assign(edit,{path:'index.html',summary:'Create index.html',diff:'--- /dev/null\n+++ index.html\n+<h1>Moon Bean</h1>',new_content:'<!doctype html><h1>Moon Bean</h1><button onclick="this.textContent=&quot;Sold out&quot;">Open</button>'});
+  // What small models really write: the script runs before the button exists.
+  if (args.input.prompt.includes('broken')) edit.new_content='<!doctype html><html><head><title>Bad</title></head><body><h1>Bad Bean</h1><script>document.querySelector("#next").onclick=()=>{}<\/script><button id="next">Next</button></body></html>';
  }
  const prior = s.staged_edits.find(e=>e.path===edit.path && e.status==='pending');
  if (prior) prior.status='discarded';
@@ -472,7 +474,18 @@ async def first_run(browser, port):
     await page.get_by_role('button', name='Save page', exact=True).click()
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='apply_staged_edit_cmd')")
     await page.get_by_role('button', name='Export HTML', exact=True).wait_for()
+    assert await page.locator('.page-error-bar').count() == 0, 'a working page is reported as broken'
     assert not page.errors, page.errors
+    # A page whose script crashes says so, and offers a fix the user still has to send.
+    await page.locator('#prompt-input').fill('Make a broken page')
+    await page.locator('#send-btn').click()
+    await draft.get_by_role('heading', name='Bad Bean', exact=True).wait_for()
+    await page.locator('.page-error-bar').get_by_role('button', name='Ask Keel to fix it', exact=True).click()
+    asked = await page.locator('#prompt-input').input_value()
+    assert 'index.html' in asked and 'null' in asked, asked
+    sent = await page.evaluate("window.__test.calls.filter(c=>c.cmd==='send_message').length")
+    assert sent == 2, sent
+    await page.screenshot(path=str(OUTPUT / 'broken-page-notice.png'))
     await page.close()
 
     # Skipping opens Apps. Chat still offers setup and the welcome stays dismissed on restart.

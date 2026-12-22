@@ -85,7 +85,37 @@ function injectPrintBridge(html) {
   return `${html}\n${bridge}`;
 }
 
-export function renderViewer(container, fileName, content, { onExportHtml, draft = false } = {}) {
+// The page tells us when one of its scripts crashes, because a dead button looks
+// exactly like a working one. It must run before any script of the page itself.
+function injectErrorReport(html) {
+  const report =
+    `<script>window.addEventListener("error",function(e){if(e.message)parent.postMessage({type:"keel:preview-error",message:String(e.message)},"*");});</script>`;
+  const head = /<head(?:\s[^>]*)?>/i.exec(html) || /^\s*<!doctype[^>]*>/i.exec(html);
+  const at = head ? head.index + head[0].length : 0;
+  return `${html.slice(0, at)}${report}${html.slice(at)}`;
+}
+
+/** One short line: the page wrote this text, and it ends up in the message box. */
+export function pageErrorPrompt(fileName, message) {
+  const reason = String(message).replace(/\s+/g, " ").trim().slice(0, 160);
+  // WebKit (Linux and macOS) hides the real reason from us, so name the usual one.
+  const detail = !reason || /^script error\.?$/i.test(reason)
+    ? "a script stops with an error. Often the script runs before the button or element it uses exists"
+    : `a script stops with this error: "${reason}"`;
+  return `Something in ${fileName} does not work. When the page opens, ${detail}. Read the file, find the cause and fix it.`;
+}
+
+function watchPageErrors(frame, onError) {
+  const receive = (event) => {
+    if (!frame.isConnected) return window.removeEventListener("message", receive);
+    if (event.source !== frame.contentWindow || event.data?.type !== "keel:preview-error") return;
+    window.removeEventListener("message", receive);
+    onError(String(event.data.message));
+  };
+  window.addEventListener("message", receive);
+}
+
+export function renderViewer(container, fileName, content, { onExportHtml, onFixPage, draft = false } = {}) {
   if (!fileName) {
     container.innerHTML = `<div class="viewer-empty">No previewable file found in this workspace yet. Ask Keel to create one, or pick a file from the dropdown above.</div>`;
     return;
@@ -133,7 +163,19 @@ export function renderViewer(container, fileName, content, { onExportHtml, draft
     bar.appendChild(printBtn);
     if (!draft) container.appendChild(bar);
     container.appendChild(frame);
-    mountHtmlPreview(frame, injectPrintBridge(content));
+    if (onFixPage) {
+      watchPageErrors(frame, (message) => {
+        const notice = document.createElement("div");
+        notice.className = "viewer-toolbar page-error-bar";
+        notice.setAttribute("role", "status");
+        notice.innerHTML = `<span class="grow">Part of this page does not work, such as a button.</span>
+          <button type="button" class="btn btn-sm">Ask Keel to fix it</button>`;
+        notice.title = message;
+        notice.querySelector("button").onclick = () => onFixPage(pageErrorPrompt(fileName, message));
+        frame.before(notice);
+      });
+    }
+    mountHtmlPreview(frame, injectErrorReport(injectPrintBridge(content)));
     return;
   }
 

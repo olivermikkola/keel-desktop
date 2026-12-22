@@ -2306,6 +2306,14 @@ function diffViewCallbacks() {
   };
 }
 
+/** Fill the message box instead of sending: the error text comes from the page. */
+function askToFixPage(prompt) {
+  els.promptInput.value = prompt;
+  saveDraft();
+  autoSizePromptInput();
+  els.promptInput.focus();
+}
+
 async function loadViewerContent() {
   if (appState.viewerTab === "diff") {
     const edits = appState.session?.staged_edits || [];
@@ -2344,7 +2352,7 @@ async function loadViewerContent() {
       : draft.new_content;
     if (appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
         || !appState.session.staged_edits.some((edit) => edit.id === draft.id && previewableDraft(edit))) return;
-    renderViewer(els.viewerContent, file, content, { draft: true });
+    renderViewer(els.viewerContent, file, content, { draft: true, onFixPage: askToFixPage });
     const bar = document.createElement("div");
     bar.className = "viewer-toolbar creative-draft-bar";
     bar.innerHTML = `
@@ -2382,6 +2390,7 @@ async function loadViewerContent() {
           invoke(relPath.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image", { workspacePath: ws, relPath }));
       }
       renderViewer(els.viewerContent, appState.viewerFile, content, {
+        onFixPage: askToFixPage,
         onExportHtml: async (name, html) => {
           try {
             const saved = await invoke("export_html_file", { fileName: name, html });

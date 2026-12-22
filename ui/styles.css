@@ -2408,6 +2408,7 @@ button:focus:not(:focus-visible) {
 }
 
 
+.page-error-bar { gap: 12px; color: var(--text); background: var(--surface-raised); }
 .creative-draft-bar .grow { display: grid; min-width: 0; gap: 2px; }
 .creative-draft-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .home-section { margin: 24px 0; max-width: 860px; }
