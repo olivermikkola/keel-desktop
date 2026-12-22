@@ -174,20 +174,43 @@ impl AppPreset {
         }
     }
 
-    /// Read-only CSV questions do not need the full editing/shell schema payload.
-    pub fn tools_for_request(self, prompt: &str) -> &'static [&'static str] {
-        let prompt = prompt.to_lowercase();
-        let writes = [
-            "create", "write", "save", "edit", "update", "delete", "rename", "build", "make",
-            "plot", "chart", "graph", "export",
+    /// The smallest models answer a CSV question more reliably with only the
+    /// reading tools. They get that shorter list for a request recognised as an
+    /// English question; anything else, such as another language, keeps every
+    /// tool, so a request to save a file can always be carried out. Models of
+    /// 4B and up, or of unknown size, always get every tool.
+    pub fn tools_for_request(self, prompt: &str, model_name: &str) -> &'static [&'static str] {
+        const ASKS: &[&str] = &[
+            "what",
+            "which",
+            "how",
+            "who",
+            "query",
+            "report",
+            "show",
+            "give",
+            "calculate",
+            "count",
+            "compare",
+            "summarize",
         ];
+        const CHANGES: &[&str] = &[
+            "create", "write", "save", "edit", "update", "delete", "rename", "build", "make",
+            "plot", "chart", "graph", "export", "add", "remove", "clean", "fix", "change",
+            "replace", "put", "store", "generate", "draft", "fill", "sort", "merge", "convert",
+            "move", "copy", "insert", "append", "drop", "turn", "split",
+        ];
+        let prompt = prompt.to_lowercase();
+        let has = |list: &[&str]| {
+            prompt
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|token| list.contains(&token))
+        };
         if matches!(self, Self::General | Self::Sheets)
+            && model_billions(model_name).is_some_and(|size| size < 4.0)
             && prompt.contains("csv")
-            && !writes.iter().any(|word| {
-                prompt
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|token| token == *word)
-            })
+            && has(ASKS)
+            && !has(CHANGES)
         {
             &["list_files", "read_file", "run_sql"]
         } else {
@@ -248,6 +271,14 @@ impl AppPreset {
     }
 }
 
+/// The size in a model's name: 1.7 for `LFM3-1.7B-Q4_K_M`, 35 for `Qwen4-35B-A3B`.
+fn model_billions(model_name: &str) -> Option<f64> {
+    model_name
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .filter_map(|part| part.strip_suffix(['b', 'B'])?.parse::<f64>().ok())
+        .reduce(f64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +302,27 @@ mod tests {
                     vec!["web_search".to_string(), "read_url".to_string()]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_a_tiny_model_with_a_recognised_csv_question_gets_the_short_tool_list() {
+        let short = |prompt: &str, model: &str| {
+            AppPreset::General.tools_for_request(prompt, model).len() == 3
+        };
+        let question = "What is the total revenue in sales.csv?";
+        for model in ["LFM3-1.7B-Q4_K_M", "lfm3-1.7b", "MiniCPM5-2B-Q4_K_M.gguf"] {
+            assert!(short(question, model), "{model}");
+        }
+        for model in ["Ternary-Bonsai-2-4B-Q2_0", "Qwen4-35B-A3B", "default"] {
+            assert!(!short(question, model), "{model}");
+        }
+        for prompt in [
+            "Clean sales.csv and show me the result",
+            "Siivoa asiakkaat.csv ja tallenna tulos tiedostoon lista.csv",
+            "Rensa kunder.csv och spara resultatet",
+        ] {
+            assert!(!short(prompt, "lfm3-1.7b"), "{prompt}");
         }
     }
 }

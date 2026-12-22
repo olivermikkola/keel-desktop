@@ -328,7 +328,7 @@ where
     } else if has_workspace {
         params
             .app_preset
-            .tools_for_request(&latest_request)
+            .tools_for_request(&latest_request, &params.model_name)
             .to_vec()
     } else {
         // Without a folder, only tools that do not need workspace paths remain.
@@ -1442,6 +1442,90 @@ mod tests {
                 !message.to_lowercase().contains(forbidden),
                 "unexpected technical detail `{forbidden}` in: {message}"
             );
+        }
+    }
+
+    /// A request that names a CSV used to lose the file tools unless it also
+    /// held an English word such as "save".
+    #[tokio::test]
+    async fn a_csv_request_in_finnish_is_offered_the_file_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..end]);
+                let body = &request[end + 4..];
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if read == 0 || body.len() >= length {
+                    let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Valmis\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                    return serde_json::from_slice::<Value>(body).unwrap();
+                }
+            }
+        });
+        let workspace =
+            std::env::temp_dir().join(format!("keel_csv_tools_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        run_agent_turn(
+            TurnParams {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model_name: "lfm3-1.7b".into(),
+                context_size: 32768,
+                app_preset: AppPreset::General,
+                custom_instructions: String::new(),
+                workspace_root: Some(workspace.clone()),
+                auto_apply_edits: false,
+                enable_thinking: false,
+                history: vec![ChatTurnMessage::text(
+                    "user",
+                    "Siivoa asiakkaat.csv ja tallenna tulos tiedostoon postituslista.csv",
+                )],
+                waiting_edits: vec![],
+                mcp_config: McpConfigFile::default(),
+                mcp_tools: vec![],
+                max_steps: 1,
+                api_key: None,
+            },
+            &mut HashSet::new(),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let body = server.await.unwrap();
+        let offered: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        for tool in ["read_file", "run_sql", "propose_edit", "create_file"] {
+            assert!(offered.contains(&tool), "{tool} missing from {offered:?}");
         }
     }
 }
