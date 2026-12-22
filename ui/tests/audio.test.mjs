@@ -37,8 +37,7 @@ test("hub badges: audio and short video are Optional", () => {
   const video = CAPABILITIES.find((c) => c.id === "video");
   assert.equal(audio.state, "available");
   assert.equal(capabilityBadgeLabel(audio), "Optional");
-  assert.match(audio.detail, /Try STT|Try TTS|Settings packs/i);
-  assert.match(audio.detail, /Not a chat-mode audio product/i);
+  assert.doesNotMatch(audio.detail, /STT|TTS|packs|chat-mode/i);
   assert.equal(video.state, "available");
   assert.equal(capabilityBadgeLabel(video), "Optional");
   assert.equal(capabilityBadgeLabel({ id: "video", state: "planned" }), "Planned");
