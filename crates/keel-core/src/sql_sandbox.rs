@@ -47,7 +47,7 @@ pub fn run_sql_in_workspace(workspace_root: Option<&Path>, query: &str) -> Resul
     outcome
 }
 
-fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[String]) -> Result<String> {
+fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[MountedCsv]) -> Result<String> {
     let mut stmt = conn.prepare(trimmed)?;
     let col_count = stmt.column_count();
 
@@ -58,7 +58,8 @@ fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[String]) -> Re
             if mounted.is_empty() {
                 "none".to_string()
             } else {
-                mounted.join(", ")
+                let files: Vec<&str> = mounted.iter().map(|m| m.file.as_str()).collect();
+                files.join(", ")
             }
         ));
     }
@@ -104,10 +105,26 @@ fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[String]) -> Re
     if rows_out.is_empty() {
         out.push_str("(0 rows)\n");
     }
+    let query = trimmed.to_lowercase();
+    for csv in mounted
+        .iter()
+        .filter(|m| query.contains(&m.stem.to_lowercase()))
+    {
+        if let Some(note) = &csv.note {
+            out.push_str(&format!("Note: in {}, {note}.\n", csv.file));
+        }
+    }
     Ok(out)
 }
 
-fn mount_workspace_csvs(conn: &Connection, root: &Path) -> Result<Vec<String>> {
+struct MountedCsv {
+    file: String,
+    stem: String,
+    /// Which columns hold rewritten dates or numbers, so the model writes its query to match.
+    note: Option<String>,
+}
+
+fn mount_workspace_csvs(conn: &Connection, root: &Path) -> Result<Vec<MountedCsv>> {
     let mut mounted = Vec::new();
     let mut candidates = Vec::new();
     collect_csvs(root, &mut candidates)?;
@@ -132,8 +149,12 @@ fn mount_workspace_csvs(conn: &Connection, root: &Path) -> Result<Vec<String>> {
             .unwrap_or("table")
             .to_string();
 
-        if load_csv_into_table(conn, &table_file_name, &raw).is_ok() {
-            mounted.push(table_file_name.clone());
+        if let Ok(note) = load_csv_into_table(conn, &table_file_name, &raw) {
+            mounted.push(MountedCsv {
+                file: table_file_name.clone(),
+                stem: stem.clone(),
+                note,
+            });
             // Expose a bare stem alias as a VIEW instead of duplicating all rows.
             if stem != table_file_name {
                 let view_sql = format!(
@@ -273,6 +294,122 @@ enum ColType {
     Text,
 }
 
+/// Picks the separator from the header row. Excel in Finnish, German, French and most other
+/// European locales writes `;` because the comma is the decimal mark there.
+fn csv_delimiter(raw: &str) -> u8 {
+    let header = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let (mut commas, mut semicolons, mut tabs, mut quoted) = (0, 0, 0, false);
+    for c in header.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => commas += 1,
+            ';' if !quoted => semicolons += 1,
+            '\t' if !quoted => tabs += 1,
+            _ => {}
+        }
+    }
+    if semicolons > commas && semicolons >= tabs {
+        b';'
+    } else if tabs > commas {
+        b'\t'
+    } else {
+        b','
+    }
+}
+
+/// `digits` split into thousands by `sep`: "1 850", "24 000 000". Not "12 34" or "0101 555".
+fn is_grouped(digits: &str, sep: char) -> bool {
+    let mut groups = digits.split(sep);
+    let all_digits = |g: &str| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit());
+    groups
+        .next()
+        .is_some_and(|g| g.len() <= 3 && all_digits(g) && !g.starts_with('0'))
+        && groups.all(|g| g.len() == 3 && all_digits(g))
+}
+
+/// Turns "1 850,00", "1.850,00" and "24 000" into "1850.00" and "24000".
+/// Returns None for anything that is not clearly such a number (dates, phone numbers, codes).
+fn plain_number(cell: &str) -> Option<String> {
+    let text = cell.trim().replace(['\u{a0}', '\u{202f}'], " ");
+    let (sign, body) = match text.strip_prefix(['-', '\u{2212}']) {
+        Some(rest) => ("-", rest),
+        None => ("", text.as_str()),
+    };
+    let (whole, decimals) = match body.split_once(',') {
+        Some((w, d)) => (w, Some(d)),
+        None => (body, None),
+    };
+    if decimals.is_some_and(|d| d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let bare = !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit());
+    // A dot only counts as a thousands mark when a decimal comma follows; "1.850" alone is ambiguous.
+    let grouped = is_grouped(whole, ' ') || (decimals.is_some() && is_grouped(whole, '.'));
+    if !bare && !grouped {
+        return None;
+    }
+    let whole: String = whole.chars().filter(char::is_ascii_digit).collect();
+    Some(match decimals {
+        Some(d) => format!("{sign}{whole}.{d}"),
+        None => format!("{sign}{whole}"),
+    })
+}
+
+/// "8.1.2027" and "08.01.2027" become "2027-01-08", which SQLite can sort, compare and do date maths on.
+fn iso_date(cell: &str) -> Option<String> {
+    let mut parts = cell.trim().split('.');
+    let mut next = |max_len: usize| {
+        let part = parts.next()?;
+        let ok = (1..=max_len).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit());
+        ok.then(|| part.parse::<u32>().ok()).flatten()
+    };
+    let (day, month, year) = (next(2)?, next(2)?, next(4)?);
+    let valid = (1..=31).contains(&day) && (1..=12).contains(&month) && year >= 1000;
+    (valid && parts.next().is_none()).then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Rewrites columns of European-style numbers and dates into the form SQLite understands, and
+/// returns a note saying which. A column is only touched when every filled cell fits.
+fn normalize_columns(headers: &csv::StringRecord, records: &mut [Vec<String>]) -> Option<String> {
+    let (mut numbers, mut dates) = (Vec::new(), Vec::new());
+    for (i, header) in headers.iter().enumerate() {
+        let filled = || {
+            records
+                .iter()
+                .map(|r| r[i].trim())
+                .filter(|c| !c.is_empty())
+        };
+        if filled().all(|c| c.parse::<f64>().is_ok()) {
+            continue;
+        }
+        // Leading zeros mean a code ("00100"), which must stay text.
+        let has_code =
+            filled().any(|c| c.len() > 1 && c.starts_with('0') && c.as_bytes()[1].is_ascii_digit());
+        let convert: fn(&str) -> Option<String> = if filled().all(|c| iso_date(c).is_some()) {
+            dates.push(header.trim());
+            iso_date
+        } else if !has_code && filled().all(|c| plain_number(c).is_some()) {
+            numbers.push(header.trim());
+            plain_number
+        } else {
+            continue;
+        };
+        for row in records.iter_mut() {
+            if let Some(value) = convert(&row[i]) {
+                row[i] = value;
+            }
+        }
+    }
+    let mut note = Vec::new();
+    if !dates.is_empty() {
+        note.push(format!("dates in {} are YYYY-MM-DD", dates.join(", ")));
+    }
+    if !numbers.is_empty() {
+        note.push(format!("{} are plain numbers", numbers.join(", ")));
+    }
+    (!note.is_empty()).then(|| note.join("; "))
+}
+
 fn infer_column_types(col_count: usize, records: &[Vec<String>]) -> Vec<ColType> {
     let mut types = vec![ColType::Integer; col_count];
     let mut seen_non_empty = vec![false; col_count];
@@ -315,15 +452,18 @@ fn infer_column_types(col_count: usize, records: &[Vec<String>]) -> Vec<ColType>
     types
 }
 
-fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result<()> {
+/// Loads one CSV file and returns a note about any column whose values were rewritten.
+fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result<Option<String>> {
     // Strip a UTF-8 BOM (common in Excel/Numbers exports) so the first column name matches SQL queries.
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let delimiter = csv_delimiter(clean);
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
+        .delimiter(delimiter)
         .from_reader(clean.as_bytes());
     let headers = reader.headers()?.clone();
     if headers.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut records: Vec<Vec<String>> = Vec::new();
@@ -332,6 +472,12 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
         fields.resize(headers.len(), String::new());
         records.push(fields);
     }
+    // In comma-separated files a comma inside a number is a thousands mark, so leave those alone.
+    let note = if delimiter == b',' {
+        None
+    } else {
+        normalize_columns(&headers, &mut records)
+    };
 
     let col_types = infer_column_types(headers.len(), &records);
     let safe_table = quote_ident(table_name);
@@ -398,7 +544,7 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
             values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         stmt.execute(params.as_slice())?;
     }
-    Ok(())
+    Ok(note)
 }
 
 fn quote_ident(name: &str) -> String {
@@ -435,6 +581,65 @@ pub fn parse_csv_row(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query_csv(name: &str, csv: &str, sql: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("keel_sql_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), csv).unwrap();
+        let out = run_sql_in_workspace(Some(&dir), sql);
+        let _ = std::fs::remove_dir_all(&dir);
+        out.unwrap()
+    }
+
+    #[test]
+    fn adds_up_a_finnish_excel_export() {
+        let csv = "\u{feff}Deal;Stage;Value EUR;Paid;Close\r\n\
+                   Nurmi Oy;Negotiation;24 000;1 850,00;28.12.2026\r\n\
+                   Hotelli Aalto;Proposal;58\u{a0}000;-20,50;30.12.2026\r\n\
+                   \"Kahvit; toimisto\";Proposal;900;;1.12.2026\r\n";
+        let out = query_csv(
+            "pipeline.csv",
+            csv,
+            "SELECT SUM(\"Value EUR\"), SUM(Paid), COUNT(*), MAX(Deal) FROM pipeline WHERE \"Value EUR\" > 800",
+        );
+        assert!(out.contains("82900 | 1829.5 | 3 | Nurmi Oy"), "{out}");
+        let late = query_csv(
+            "pipeline.csv",
+            csv,
+            "SELECT Deal FROM pipeline WHERE julianday('2026-12-30') - julianday(Close) > 1 ORDER BY Close",
+        );
+        assert!(late.contains("Kahvit; toimisto\nNurmi Oy\n"), "{late}");
+        assert!(
+            late.contains("Note: in pipeline.csv, dates in Close are YYYY-MM-DD; Value EUR, Paid are plain numbers."),
+            "{late}"
+        );
+    }
+
+    #[test]
+    fn keeps_codes_phones_and_ambiguous_numbers_as_written() {
+        let csv = "zip;phone;mixed;german;version\n00100;03 555 0101;1.850;1.850,00;1.2.3\n33100;040 123 4567;99,50;12,5;31.12.2026\n";
+        let out = query_csv(
+            "a.csv",
+            csv,
+            "SELECT zip, phone, mixed, german, version FROM a",
+        );
+        assert!(
+            out.contains("00100 | 03 555 0101 | 1.850 | 1850 | 1.2.3"),
+            "{out}"
+        );
+        assert!(
+            out.contains("33100 | 040 123 4567 | 99,50 | 12.5 | 31.12.2026"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn comma_files_with_semicolons_in_the_text_stay_comma_files() {
+        let csv = "item,note,amount\nTea,a; b; c,\"1,850\"\n";
+        let out = query_csv("b.csv", csv, "SELECT item, note, amount FROM b");
+        assert!(out.contains("Tea | a; b; c | 1,850"), "{out}");
+        assert!(!out.contains("Note:"), "{out}");
+    }
 
     #[test]
     fn mounts_csv_and_runs_select() {
