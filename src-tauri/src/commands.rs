@@ -1738,6 +1738,11 @@ pub async fn scan_user_models_folder(
         .map_err(|e| e.to_string())?;
 
     let mut cfg = state.config.lock().await;
+    // Earlier scans also listed voices and add-ons; take those off the list.
+    let known = cfg.custom_model_paths.len();
+    cfg.custom_model_paths
+        .retain(|_, path| keel_core::models::not_a_chat_model(Path::new(path)).is_none());
+    let cleaned = cfg.custom_model_paths.len() != known;
     let mut added_ids = Vec::new();
     for path in paths {
         let before = cfg.custom_model_paths.clone();
@@ -1747,7 +1752,7 @@ pub async fn scan_user_models_folder(
             added_ids.push(id);
         }
     }
-    if !added_ids.is_empty() {
+    if cleaned || !added_ids.is_empty() {
         save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
     }
     Ok(ScanModelsResult {
