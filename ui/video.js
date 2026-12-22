@@ -7,7 +7,7 @@ export const VIDEO_ASPECT_RATIOS = [
   { id: "16:9", label: "Widescreen — YouTube / TV (16:9)" },
 ];
 
-const VIDEO_STATUS_LABELS = { running: "Working…", succeeded: "Finished", failed: "Did not work", cancelled: "Stopped", interrupted: "Interrupted" };
+const VIDEO_STATUS_LABELS = { running: "Working…", succeeded: "Finished", failed: "Did not work", cancelled: "Stopped" };
 
 export const VIDEO_MOTIONS = [
   { id: "slow_zoom", label: "Gentle zoom in" },
