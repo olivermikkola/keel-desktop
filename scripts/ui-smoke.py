@@ -461,6 +461,11 @@ async def first_run(browser, port):
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='set_workspace_folder'&&c.args.path==='/test/Creations/Web Pages demo')")
     assert await page.locator('#prompt-input').input_value() == 'Help me get started'
     assert not await page.evaluate("window.__test.calls.some(c=>['pick_workspace_folder','send_message'].includes(c.cmd))")
+    # A click on the edge of the box types there too.
+    await page.evaluate('document.activeElement.blur()')
+    edge = await page.locator('.composer-box').bounding_box()
+    await page.mouse.click(edge['x'] + edge['width'] / 2, edge['y'] + 5)
+    assert await page.evaluate('document.activeElement.id') == 'prompt-input'
     await page.locator('#prompt-input').fill('Make a moon cafe page')
     await page.screenshot(path=str(OUTPUT / 'first-run-creation.png'))
     await page.locator('#send-btn').click()
