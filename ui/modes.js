@@ -82,6 +82,7 @@ const TOOL_PHRASES = {
   vfs_diff: "Look at waiting file changes",
   vfs_commit: "Save waiting file changes",
   vfs_rollback: "Drop waiting file changes",
+  test_run: "Run the tests",
 };
 
 /** Connector tools arrive as mcp__<connector>__<tool>. */
