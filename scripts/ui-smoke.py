@@ -225,7 +225,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
    window.__test.acp={resolve,session:s};
    emit('keel://agent-event',{type:'thinking_delta',text:'Read calc.py before editing.'});
    emit('keel://agent-event',{type:'tool_call_start',name:'edit_file',arguments:{path:'calc.py',old:'return a - b',new:'return a + b'}});
-   emit('keel://agent-event',{type:'approval_required',id:'perm-1',tool:'edit_file',summary:'edit_file calc.py',arguments:{path:'calc.py',old:'    return a - b',new:'    return a + b'}});
+   emit('keel://agent-event',{type:'approval_required',id:'perm-1',tool:'edit_file',summary:'Change calc.py',arguments:{path:'calc.py',old:'    return a - b',new:'    return a + b'}});
   });
  }
  let tool_calls=[];
@@ -579,7 +579,7 @@ async def acp_code_mode(browser, port):
     await page.locator('#prompt-input').fill('Fix add() in calc.py')
     await page.locator('#send-btn').click()
     card = page.locator('.approval-card')
-    await card.get_by_text('edit_file calc.py', exact=False).wait_for()
+    await card.get_by_text('Change calc.py', exact=False).wait_for()
     # The card shows what the edit changes, not only the file name.
     preview = await card.locator('.approval-preview').inner_text()
     assert '-    return a - b' in preview and '+    return a + b' in preview, preview

@@ -76,8 +76,17 @@ const TOOL_VERBS = {
   web_search: "Search web",
 };
 
+// Steps that take no file or command: the whole label.
+const TOOL_PHRASES = {
+  vfs_status: "Check waiting file changes",
+  vfs_diff: "Look at waiting file changes",
+  vfs_commit: "Save waiting file changes",
+  vfs_rollback: "Drop waiting file changes",
+};
+
 /** Plain words for a tool step: "Search updated_at in ui", "Look in this folder". */
 export function toolStepLabel(name, args = {}) {
+  if (TOOL_PHRASES[name]) return { verb: TOOL_PHRASES[name], target: "" };
   const verb = TOOL_VERBS[name] || String(name || "Tool").replaceAll("_", " ");
   const place = args.path || args.rel_path || args.dir || "";
   if (["grep", "search_files", "glob"].includes(name)) {

@@ -242,9 +242,9 @@ test("preserves speed and token counts in live telemetry status line", () => {
 });
 
 test("approval cards show a long command once, and never hide part of it", () => {
-  const ask = (command) => approvalTitle({ summary: `shell ${command}`, arguments: { command } });
-  assert.equal(ask("ls -la"), "shell ls -la");
-  assert.equal(ask("cd ui\nnode --test\n"), "shell · 2 lines");
+  const ask = (command) => approvalTitle({ summary: `Run ${command}`, arguments: { command } });
+  assert.equal(ask("ls -la"), "Run ls -la");
+  assert.equal(ask("cd ui\nnode --test\n"), "Run · 2 lines");
   const long = Array.from({ length: 40 }, (_, i) => `echo ${i}`).join("\n");
   assert.ok(ask(long).includes("echo 39"));
 });
