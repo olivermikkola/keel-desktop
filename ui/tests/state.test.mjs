@@ -4,6 +4,7 @@ import { parseCsv, parseStudyDeck, renderMarkdown } from "../markdown.js";
 import {
   ACCENT_MODES,
   approvalPreview,
+  approvalTitle,
   withParagraphBreak,
   APPEARANCE_DEFAULTS,
   DENSITY_MODES,
@@ -238,6 +239,14 @@ test("preserves speed and token counts in live telemetry status line", () => {
     }),
     "Leaves this computer · 2 messages",
   );
+});
+
+test("approval cards show a long command once, and never hide part of it", () => {
+  const ask = (command) => approvalTitle({ summary: `shell ${command}`, arguments: { command } });
+  assert.equal(ask("ls -la"), "shell ls -la");
+  assert.equal(ask("cd ui\nnode --test\n"), "shell · 2 lines");
+  const long = Array.from({ length: 40 }, (_, i) => `echo ${i}`).join("\n");
+  assert.ok(ask(long).includes("echo 39"));
 });
 
 test("approval card shows what an edit would change", () => {

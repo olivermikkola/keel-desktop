@@ -183,7 +183,8 @@ export function formatMeasuredSpeed(tps) {
 export function answerTimePhrase(seconds) {
   const n = Math.round(Number(seconds));
   if (!Number.isFinite(n) || n < 1) return "";
-  return n === 1 ? "last answer took 1 second" : `last answer took ${n} seconds`;
+  if (n < 120) return `last answer took ${n} second${n === 1 ? "" : "s"}`;
+  return `last answer took ${Math.round(n / 60)} minutes`;
 }
 
 export function modelCheckIntro() {

@@ -185,6 +185,7 @@ test("answer time and the model check speak in everyday words", () => {
   assert.equal(answerTimePhrase(0), "");
   assert.equal(answerTimePhrase(1.2), "last answer took 1 second");
   assert.equal(answerTimePhrase(12.4), "last answer took 12 seconds");
+  assert.equal(answerTimePhrase(2107), "last answer took 35 minutes");
   const copy = speedSettingsCopy();
   assert.match(copy.where, /Where should the model run/);
   assert.equal(copy.whereOptions[1][1], "Graphics chip");

@@ -129,7 +129,7 @@ pub fn default_catalog() -> Vec<CatalogModel> {
             quantization: "Q2_0".to_string(),
             context_size: 32_768,
             tier: "desktop".to_string(),
-            detail: "Newer agentic 27B ternary model for multi-step coding and tools. Needs 32 GB of memory or more: on this project's 15 GB laptop it loads, but the first token took about 93 seconds."
+            detail: "The strongest here for coding and longer jobs. Needs 32 GB of memory or more; with less, the first word can take over a minute."
                 .to_string(),
             local_path: None,
             installed: false,

@@ -718,7 +718,7 @@ async def main(port):
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='search_threads'&&c.args.query==='Harbor')")
         await page.locator('#thread-search').fill('')
         # A past conversation can be attached as context in a new chat.
-        await page.locator('#new-chat-btn').click()
+        await page.locator('#new-agent-btn').click()
         await page.locator('#attach-conversation-btn').click()
         # "Harbor planning" is empty, so it is not offered, even across projects.
         await page.locator('#context-search').fill('Harbor')

@@ -76,6 +76,16 @@ export function approvalPreview(args, maxLines = 24) {
   return out;
 }
 
+/** The approval question. A command of several lines is listed in full right
+ * below it, so the question does not repeat it. A command too long for that
+ * list stays in the question: nobody should approve text they cannot see. */
+export function approvalTitle({ summary = "", arguments: args } = {}) {
+  const command = args?.command;
+  if (typeof command !== "string" || !command.includes("\n")) return summary;
+  if (approvalPreview(args).at(-1)?.kind === "meta") return summary;
+  return `${summary.replace(command, "").trim()} · ${command.trim().split("\n").length} lines`;
+}
+
 /** A new paragraph before more text, unless there is none yet or one already. */
 export function withParagraphBreak(text = "") {
   if (!String(text).trim() || text.endsWith("\n\n")) return text;

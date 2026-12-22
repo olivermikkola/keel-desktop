@@ -342,64 +342,6 @@ body {
   color: var(--accent);
 }
 
-/* 5 Circular App Icons */
-.apps-circle-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 4px;
-  padding: 6px 0;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-}
-
-.app-circle-btn {
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 0;
-  cursor: pointer;
-  font: inherit;
-}
-
-.app-circle-btn .app-circle-ring {
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--accent);
-}
-
-.app-circle-btn svg {
-  width: 14px;
-  height: 14px;
-}
-
-.app-circle-btn span {
-  font-size: 10px;
-  letter-spacing: -0.01em;
-}
-
-.app-circle-btn:hover {
-  color: var(--text);
-}
-
-.app-circle-btn.active {
-  color: var(--text);
-}
-
-.app-circle-btn.active .app-circle-ring {
-  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
-}
-
 .sidebar-scroll {
   flex: 1;
   min-height: 0;

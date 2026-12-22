@@ -19,7 +19,7 @@ import {
   wavToBase64,
 } from "./voice.js";
 import { assistantStatus, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
-import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason } from "./modes.js";
+import { MODES, codeProfileOptions, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   ACCENT_MODES,
@@ -28,6 +28,7 @@ import {
   TEXT_SIZES,
   TONE_MODES,
   approvalPreview,
+  approvalTitle,
   withParagraphBreak,
   countStagedEdits,
   detectViewerForPreset,
@@ -109,7 +110,6 @@ const appState = {
 
 const els = {
   sidebar: document.getElementById("sidebar"),
-  appsList: document.getElementById("apps-list"),
   sessionsList: document.getElementById("sessions-list"),
   updateBanner: document.getElementById("update-banner"),
   sidebarRuntimeBox: document.getElementById("sidebar-runtime-box"),
@@ -299,6 +299,8 @@ function applyAppearance(next) {
   document.documentElement.dataset.density = appState.appearance.density;
   document.documentElement.dataset.textSize = appState.appearance.textSize;
   els.sidebar.classList.toggle("collapsed", !appState.appearance.sidebar);
+  // The sidebar has its own New button; this one is for when it is hidden.
+  els.newChatBtn.classList.toggle("hidden", appState.appearance.sidebar);
   try {
     localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(appState.appearance));
   } catch {
@@ -387,40 +389,6 @@ async function invoke(cmd, args = {}) {
   return tauri.invoke(cmd, args);
 }
 
-const APP_ICONS = {
-  websites: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="3" y1="12" x2="21" y2="12"></line><path d="M12 3a13 13 0 0 1 0 18a13 13 0 0 1 0-18z"></path></svg>`,
-  sheets: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><line x1="3" y1="10" x2="21" y2="10"></line><line x1="9" y1="4" x2="9" y2="20"></line></svg>`,
-  docs: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>`,
-  study: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10l-10-5-10 5 10 5 10-5z"></path><path d="M6 12v5c3 2 9 2 12 0v-5"></path></svg>`,
-  slides: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"></rect><line x1="12" y1="16" x2="12" y2="20"></line><line x1="8" y1="20" x2="16" y2="20"></line></svg>`,
-};
-
-const TOOL_VERBS = {
-  read_file: "Read",
-  list_files: "List",
-  search_files: "Search",
-  run_sql: "SQL",
-  run_shell: "Shell",
-  propose_edit: "Edit",
-  create_file: "Create",
-  delete_file: "Delete",
-  rename_file: "Rename",
-  web_search: "Search web",
-};
-
-function toolTargetLabel(tool) {
-  const args = tool.arguments || {};
-  return (
-    args.path ||
-    args.rel_path ||
-    args.dir ||
-    args.pattern ||
-    args.query ||
-    args.command ||
-    ""
-  );
-}
-
 function renderEditFileSvg() {
   return `<svg class="inline-edit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><polyline points="10 13 8 15 10 17"></polyline><polyline points="14 13 16 15 14 17"></polyline></svg>`;
 }
@@ -490,8 +458,7 @@ function renderToolOrEditHtml(tool) {
     `;
   }
 
-  const verb = TOOL_VERBS[tool.name] || tool.name;
-  const target = toolTargetLabel(tool);
+  const { verb, target } = toolStepLabel(tool.name, tool.arguments || {});
   const statusMark = tool.result === null ? "…" : tool.is_error ? "!" : "✓";
   return `
     <details class="tool-inline-row ${tool.is_error ? "error" : ""}">
@@ -1007,7 +974,9 @@ function renderAll() {
 
 function renderViewVisibility() {
   document.querySelectorAll(".mode-nav-item").forEach((btn) => {
-    btn.classList.toggle("active", btn.getAttribute("data-view") === appState.activeView);
+    // Arena opens from Models, so Models stays lit while it is showing.
+    const shown = appState.activeView === "arena" ? "models" : appState.activeView;
+    btn.classList.toggle("active", btn.getAttribute("data-view") === shown);
   });
   const isChatOrCode = appState.activeView === "chat" || appState.activeView === "work" || appState.activeView === "code";
   els.viewChatCode.classList.toggle("hidden", !isChatOrCode);
@@ -1022,31 +991,6 @@ function renderViewVisibility() {
 function renderSidebar() {
   const b = appState.bootstrap;
   if (!b) return;
-
-  els.appsList.innerHTML = "";
-  const activePreset = appState.session?.app_preset || "general";
-  els.appsList.classList.toggle("hidden", appState.activeView !== "work");
-  const workApps = [
-    ["websites", "Web Pages"],
-    ["sheets", "Sheets"],
-    ["docs", "Docs"],
-    ["study", "Study"],
-    ["slides", "Slides"],
-  ];
-  for (const [id, label] of workApps) {
-    const preset = b.presets.find((p) => p.id === id);
-    if (!preset) continue;
-    const btn = document.createElement("button");
-    btn.className = `app-circle-btn ${activePreset === preset.id ? "active" : ""}`;
-    btn.title = preset.summary;
-    btn.setAttribute("aria-label", preset.title);
-    btn.innerHTML = `
-      <div class="app-circle-ring">${APP_ICONS[id] || APP_ICONS.docs}</div>
-      <span>${escapeHtml(label)}</span>
-    `;
-    btn.onclick = () => createNewSession(preset.id);
-    els.appsList.appendChild(btn);
-  }
 
   els.sessionsList.innerHTML = "";
   const projectsList = document.getElementById("projects-list");
@@ -1281,12 +1225,20 @@ function renderHeader() {
   // Long folder names are cut with … in the pills; the full path is on hover.
   els.composerWsChip.title = appState.workspacePath || "Choose workspace folder";
   els.workspacePillLabel.parentElement.title = appState.workspacePath || "Choose workspace folder";
-  els.composerWsChip.classList.toggle("hidden", mode === "chat");
-  els.workspacePillBtn.classList.toggle("hidden", mode === "chat" && appState.activeView !== "tools");
-  els.harnessPillBtn.classList.toggle("hidden", mode !== "code");
-  els.toggleViewerBtn.classList.toggle("hidden", mode === "chat");
-  els.diffsPillBtn.classList.toggle("hidden", mode === "chat" || counts.pending + counts.applied === 0);
-  els.publishPrBtn.classList.toggle("hidden", mode !== "code" || !appState.workspacePath);
+  // Once a folder is open the top bar shows it; here it is only a prompt to pick one.
+  els.composerWsChip.classList.toggle("hidden", mode === "chat" || Boolean(appState.workspacePath));
+  const show = topbarControls({
+    view: appState.activeView,
+    mode,
+    hasFolder: Boolean(appState.workspacePath),
+    hasEdits: counts.pending + counts.applied > 0,
+  });
+  els.workspacePillBtn.classList.toggle("hidden", !show.folder);
+  els.harnessPillBtn.classList.toggle("hidden", !show.engine);
+  document.getElementById("thread-settings-btn").classList.toggle("hidden", !show.threadSettings);
+  els.toggleViewerBtn.classList.toggle("hidden", !show.inspector);
+  els.diffsPillBtn.classList.toggle("hidden", !show.edits);
+  els.publishPrBtn.classList.toggle("hidden", !show.publish);
   els.newChatBtn.disabled = appState.streaming;
   els.newAgentBtn.disabled = appState.streaming;
 }
@@ -1796,7 +1748,7 @@ function renderStreamingInnerHtml() {
     ? renderMarkdown(appState.streamingText)
     : appState.streamingThinking
       ? `<p class="muted">Reasoning locally…</p>`
-      : renderMarkdown("Working...");
+      : `<p class="muted">Getting your AI ready…</p>`;
   return `${thinkingHtml}${subagentHtml}${toolsHtml}<div class="bubble markdown-body">${bodyContent}</div>`;
 }
 
@@ -2149,7 +2101,7 @@ function approvalPreviewHtml(args) {
 function renderApprovalCard(req) {
   els.approvalSlot.innerHTML = `
     <div class="approval-card">
-      <div><strong>Approval required:</strong> ${escapeHtml(req.summary)}</div>
+      <div><strong>Approval required:</strong> ${escapeHtml(approvalTitle(req))}</div>
       ${approvalPreviewHtml(req.arguments)}
       <div class="approval-actions">
         <button id="appr-once" class="btn btn-primary btn-sm">Allow once</button>
@@ -2221,6 +2173,7 @@ async function sendCurrentPrompt() {
   appState.streamingSubagents = [];
   els.sendBtn.classList.add("hidden");
   els.stopBtn.classList.remove("hidden");
+  els.telemetryLeft.textContent = "Working";
   renderChat();
 
   try {
@@ -2914,6 +2867,7 @@ function renderModelsWorkspace() {
       <div class="models-storage-bar">
         <span>${escapeHtml(storageText)}</span>
         <button id="models-open-folder" type="button" class="btn btn-ghost btn-sm">Open folder</button>
+        <button id="models-open-arena" type="button" class="btn btn-ghost btn-sm" title="Compare saved Keel Arena test runs">Compare test runs</button>
       </div>
       ${queueCardHtml}
       <div class="models-search-bar">
@@ -3055,6 +3009,7 @@ function renderModelsWorkspace() {
 
   const modelsSetupBtn = document.getElementById("models-setup-btn");
   if (modelsSetupBtn) modelsSetupBtn.onclick = () => welcome.show();
+  document.getElementById("models-open-arena")?.addEventListener("click", () => setActiveView("arena"));
   document.getElementById("models-open-folder")?.addEventListener("click", async () => {
     try { await invoke("open_models_folder"); }
     catch (err) { showToast(friendlyRuntimeError(err)); }
