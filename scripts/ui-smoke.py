@@ -824,6 +824,10 @@ async def main(port):
         await page.locator('[data-load-storyboard]').first.wait_for()
         await page.screenshot(path=str(OUTPUT / 'tools-video.png'))
         await page.locator('#tool-carousels-open').click()
+        # The folder comes first, and slides without a photo cannot be built.
+        folder, about = [await page.locator(at).bounding_box() for at in ('#slides-folder', '#slides-about')]
+        assert folder['y'] < about['y']
+        assert await page.locator('#slides-build').is_disabled()
         await page.locator('#slides-about').fill('Weekend trip to Porvoo')
         await page.locator('[data-add-slide-photo="lake.jpg"]').click()
         await page.locator('[data-add-slide-photo="screenshot.png"]').click()
