@@ -346,6 +346,9 @@ body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* The scrollbar runs in the sidebar's own edge, not on top of the + button. */
+  margin-right: -12px;
+  padding-right: 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
