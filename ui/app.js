@@ -800,6 +800,7 @@ async function createNewSession(preset = "chat", workspacePath = appState.worksp
   restoreDraft();
   await refreshBootstrap();
   renderAll();
+  autoSizePromptInput();
 }
 
 function activeWorkspacePath() {
@@ -830,6 +831,7 @@ async function loadSession(id) {
   appState.viewerFile = draft?.path || detectViewerForPreset(appState.session.app_preset, appState.workspaceFiles);
   restoreDraft();
   renderAll();
+  autoSizePromptInput();
 }
 
 async function refreshWorkspaceFiles() {
@@ -4751,7 +4753,9 @@ function showNotice(message) {
 
 function autoSizePromptInput() {
   els.promptInput.style.height = "auto";
-  els.promptInput.style.height = `${Math.min(els.promptInput.scrollHeight, 140)}px`;
+  // On a hidden screen everything measures 0, which would squash the box flat.
+  const needed = els.promptInput.scrollHeight;
+  if (needed > 0) els.promptInput.style.height = `${Math.min(needed, 140)}px`;
 }
 
 async function importBrowserFiles(fileList) {
