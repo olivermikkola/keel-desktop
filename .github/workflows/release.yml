@@ -94,3 +94,26 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  # The AppImage bundles the build runner's WebKit. A newer Linux has another
+  # version, and a mix of the two leaves the window blank, which only a real
+  # start of the published file on a newer system can show.
+  check-appimage:
+    needs: publish-tauri
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install a different WebKit and a virtual screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libwebkit2gtk-4.1-0
+
+      - name: Start the published AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*_amd64.AppImage' --output keel.AppImage
+          chmod +x keel.AppImage
+          timeout 180 xvfb-run --auto-servernum -s "-screen 0 1400x1000x24" ./keel.AppImage --ui-smoke-test

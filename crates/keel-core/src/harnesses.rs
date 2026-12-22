@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::agent::{AgentEvent, ApprovalDecision};
@@ -1128,7 +1127,7 @@ where
     let binary = find_on_path("keel")
         .context("Install the current Keel CLI and put it on PATH to use Code")?;
     let root = crate::tools::validate_workspace_root(turn.root)?;
-    let mut command = Command::new(binary);
+    let mut command = crate::appimage::tokio_command(binary);
     command
         .current_dir(&root)
         .args(["run", "--json", "--safety-mode", "safe", "--root"])
@@ -1287,7 +1286,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error).context("Reading Keel's session log"),
     };
-    let mut command = Command::new(binary);
+    let mut command = crate::appimage::tokio_command(binary);
     command
         .current_dir(&root)
         .args(["--acp", "--safety-mode", "safe", "--root"])
@@ -1989,7 +1988,7 @@ pub async fn run_external_harness(
     let mut cmd = match harness_id {
         "opencode" => {
             let bin = find_on_path("opencode").context("`opencode` is not installed on PATH")?;
-            let mut c = Command::new(bin);
+            let mut c = crate::appimage::tokio_command(bin);
             c.arg("run").arg("--").arg(prompt);
             c
         }
@@ -1998,7 +1997,7 @@ pub async fn run_external_harness(
         ),
         "claude" => {
             let bin = find_on_path("claude").context("`claude` CLI is not installed on PATH")?;
-            let mut c = Command::new(bin);
+            let mut c = crate::appimage::tokio_command(bin);
             c.arg("-p").arg("--").arg(prompt);
             c
         }
@@ -2953,7 +2952,7 @@ mod tests {
     #[tokio::test]
     async fn fake_cli_windows_stop_grace_wait_then_kill_returns_ok_none() {
         // Process ignores stdin close and outlives a short grace window so kill runs.
-        let mut child = Command::new("python3")
+        let mut child = crate::appimage::tokio_command("python3")
             .args(["-c", "import time; time.sleep(30)"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

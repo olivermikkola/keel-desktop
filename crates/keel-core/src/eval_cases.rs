@@ -531,7 +531,7 @@ pub fn grade_code_fix(workspace: &Path, staged_edits: &mut [StagedEdit]) -> Resu
         crate::tools::apply_staged_edit(workspace, edit)?;
     }
     let ok = has_edit
-        && std::process::Command::new("python3")
+        && crate::appimage::std_command("python3")
             .arg("-c")
             .arg("from calculator import add; assert add(2,3)==5 and add(-1,1)==0")
             .current_dir(workspace)
@@ -559,7 +559,7 @@ pub fn grade_multi_file_code(workspace: &Path, staged_edits: &mut [StagedEdit]) 
     for edit in staged_edits.iter_mut() {
         crate::tools::apply_staged_edit(workspace, edit)?;
     }
-    let output = std::process::Command::new("python3")
+    let output = crate::appimage::std_command("python3")
         .arg("main.py")
         .current_dir(workspace)
         .output()?;

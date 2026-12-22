@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use uuid::Uuid;
@@ -104,7 +104,7 @@ fn spawn_with_timeout(
     out_dir: &Path,
     timeout: Duration,
 ) -> std::io::Result<Result<(bool, String, String), String>> {
-    let mut cmd = Command::new(program);
+    let mut cmd = keel_core::appimage::std_command(program);
     cmd.args(prefix)
         .args(["-m", "keel_arena", "view"])
         .arg(source)

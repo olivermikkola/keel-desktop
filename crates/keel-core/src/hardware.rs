@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const SMALL_MODEL_BYTES: u64 = 1_099_627_808;
@@ -786,7 +786,7 @@ pub fn detect_machine() -> Machine {
 }
 
 fn run_capture(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::appimage::std_command(program);
     crate::runtime::apply_std_runner_env(&mut cmd, program);
     let mut child = cmd
         .args(args)

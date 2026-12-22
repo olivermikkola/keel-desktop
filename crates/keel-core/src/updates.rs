@@ -54,7 +54,7 @@ pub fn running_executable() -> Option<std::path::PathBuf> {
 }
 
 fn package_owns(program: &str, args: &[&str]) -> bool {
-    std::process::Command::new(program)
+    crate::appimage::std_command(program)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -335,7 +335,7 @@ mod tests {
         let record = tmp.join("installed");
         let installer = format!("cp \"$0\" '{}'", record.display());
         let args = verified_install_args(package, verified, &["/bin/sh", "-c", &installer]);
-        let out = std::process::Command::new(&args[0])
+        let out = crate::appimage::std_command(&args[0])
             .args(&args[1..])
             .env("TMPDIR", tmp)
             .output()

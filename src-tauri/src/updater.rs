@@ -266,7 +266,9 @@ async fn install_linux_package_update(
     // Root installs a private copy, and only if it is still the verified file.
     let args = keel_core::updates::verified_install_args(&path, &data, installer);
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("pkexec").args(&args).output()
+        keel_core::appimage::std_command("pkexec")
+            .args(&args)
+            .output()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -298,7 +300,7 @@ async fn install_linux_package_update(
 
     // Stop the local model, then start the new version once this one has exited.
     state.runtime.lock().await.stop().await;
-    let _ = std::process::Command::new("/bin/sh")
+    let _ = keel_core::appimage::std_command("/bin/sh")
         .arg("-c")
         .arg("sleep 2; exec \"$0\"")
         .arg(&relaunch)

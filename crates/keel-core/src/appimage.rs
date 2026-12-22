@@ -13,21 +13,56 @@
 //! version `GNUTLS_3_7_7' not found (required by /lib64/libsamba-hostconfig.so.0)
 //! ```
 //!
-//! The dynamic linker has already loaded the app by the time `main` runs, so
-//! rewriting the process environment only affects children: exactly the ones
-//! that must see the host's paths. The GTK/GIO module variables are left alone
-//! because the running webview still needs the bundled ones.
+//! One child needs the bundled libraries: WebKit starts its web process from
+//! the AppImage, and without `LD_LIBRARY_PATH` that process loads the host's
+//! WebKit, a different version, and the window stays blank. So the process
+//! keeps `LD_LIBRARY_PATH`, and every program Keel starts goes through
+//! [`std_command`] or [`tokio_command`], which give it the user's own value.
+//! `clippy.toml` refuses a plain `Command::new`. The GTK/GIO module variables
+//! are left alone because the running webview still needs the bundled ones.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The user's own `LD_LIBRARY_PATH`, once [`sanitize_process_env`] found that
+/// an AppImage launcher changed it. Unset means there is nothing to undo.
+static USER_LIBRARY_PATH: OnceLock<Option<OsString>> = OnceLock::new();
+
+/// `LD_LIBRARY_PATH` as the user had it, without the AppImage's entries.
+pub fn user_library_path() -> Option<OsString> {
+    match USER_LIBRARY_PATH.get() {
+        Some(own) => own.clone(),
+        None => std::env::var_os("LD_LIBRARY_PATH"),
+    }
+}
+
+/// Starts a program that is not part of the AppImage, with the user's own
+/// library path. Use this instead of `Command::new`.
+#[allow(clippy::disallowed_methods)]
+pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    match USER_LIBRARY_PATH.get() {
+        Some(Some(own)) => command.env("LD_LIBRARY_PATH", own),
+        Some(None) => command.env_remove("LD_LIBRARY_PATH"),
+        None => &mut command,
+    };
+    command
+}
+
+/// [`std_command`] for async code.
+pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    std_command(program).into()
+}
 
 /// `true` when this process was started from an AppImage.
 pub fn is_appimage() -> bool {
     std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some()
 }
 
-/// Restores the user's environment for child processes. No-op when Keel was not
-/// launched from an AppImage, so it is always safe to call at startup.
+/// Restores the user's environment for child processes, except for
+/// `LD_LIBRARY_PATH`, which [`std_command`] handles per program. No-op when
+/// Keel was not launched from an AppImage, so it is always safe at startup.
 pub fn sanitize_process_env() {
     if !is_appimage() {
         return;
@@ -35,20 +70,18 @@ pub fn sanitize_process_env() {
     let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) else {
         // Nothing to tell the AppImage's entries apart by: drop the variables
         // that make host programs load bundled code.
-        for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"] {
+        for key in ["LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"] {
             std::env::remove_var(key);
         }
+        let _ = USER_LIBRARY_PATH.set(None);
         return;
     };
     // AppRun prepends its own entries; whatever the user had (a ROCm/CUDA
     // LD_LIBRARY_PATH, their PYTHONPATH) stays for the programs Keel runs.
-    for key in [
-        "LD_LIBRARY_PATH",
-        "PYTHONPATH",
-        "PATH",
-        "XDG_DATA_DIRS",
-        "XDG_CONFIG_DIRS",
-    ] {
+    let own_libraries = std::env::var_os("LD_LIBRARY_PATH")
+        .and_then(|existing| strip_appdir_entries(&existing, &appdir));
+    let _ = USER_LIBRARY_PATH.set(own_libraries);
+    for key in ["PYTHONPATH", "PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS"] {
         let Some(existing) = std::env::var_os(key) else {
             continue;
         };
@@ -182,10 +215,7 @@ mod tests {
         if !is_appimage() {
             return;
         }
-        let before = std::process::Command::new(&ffmpeg)
-            .arg("-version")
-            .output()
-            .unwrap();
+        let before = std_command(&ffmpeg).arg("-version").output().unwrap();
         if before.status.success() {
             eprintln!("ffmpeg already runs; this mount does not reproduce the leak");
             return;
@@ -197,10 +227,7 @@ mod tests {
 
         sanitize_process_env();
 
-        let after = std::process::Command::new(&ffmpeg)
-            .arg("-version")
-            .output()
-            .unwrap();
+        let after = std_command(&ffmpeg).arg("-version").output().unwrap();
         assert!(
             after.status.success(),
             "ffmpeg still fails after scrubbing: {}",
