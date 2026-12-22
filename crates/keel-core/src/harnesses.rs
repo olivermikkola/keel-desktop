@@ -989,6 +989,17 @@ fn approval_summary(tool: &str, arguments: &Value) -> String {
                 .into()
         }
         "vfs_rollback" => return "Drop all waiting file changes".into(),
+        "test_run" => {
+            let only = arguments
+                .get("filter")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|filter| !filter.is_empty());
+            return match only {
+                Some(filter) => format!("Run this project's tests: {filter}"),
+                None => "Run this project's tests".into(),
+            };
+        }
         _ => {}
     }
     let detail = arguments
@@ -2047,6 +2058,18 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn asking_to_run_tests_uses_plain_words() {
+        assert_eq!(
+            super::approval_summary("test_run", &serde_json::json!({})),
+            "Run this project's tests"
+        );
+        assert_eq!(
+            super::approval_summary("test_run", &serde_json::json!({"filter": " login "})),
+            "Run this project's tests: login"
+        );
     }
 
     #[test]
