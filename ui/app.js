@@ -5148,6 +5148,12 @@ function wireUi() {
 
   els.workspacePillBtn.onclick = () => openWorkspace();
   els.composerWsChip.onclick = () => openWorkspace();
+  // The whole box looks like the text field, so a click on its edge must type there too.
+  document.querySelector(".composer-box").addEventListener("mousedown", (event) => {
+    if (event.target.closest("button, input, select, textarea, label, a, .attachment-chips > *")) return;
+    event.preventDefault();
+    els.promptInput.focus();
+  });
   els.chatScroll.addEventListener("scroll", () => {
     if (programmaticScroll || !appState.streaming) return;
     appState.followRun = chatAtEnd();
