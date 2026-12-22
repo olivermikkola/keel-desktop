@@ -550,7 +550,7 @@ pub async fn reveal_library_file(
     if path.is_file() {
         app.opener().reveal_item_in_dir(path)
     } else {
-        app.opener().open_path(root.to_string_lossy(), None::<&str>)
+        return open_with_desktop(&app, &root.to_string_lossy());
     }
     .map_err(|error| error.to_string())
 }
@@ -656,23 +656,41 @@ pub async fn import_document_from_bytes(
 
 #[tauri::command]
 pub async fn open_models_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
     let dir = keel_core::models::models_dir(&state.data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    app.opener()
-        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| e.to_string())
+    open_with_desktop(&app, &dir.to_string_lossy())
 }
 
 #[tauri::command]
 pub async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("Only web links can be opened from a response".into());
     }
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| e.to_string())
+    open_with_desktop(&app, &url)
+}
+
+/// Opens a folder or web link in the user's own file manager or browser. From
+/// an AppImage Keel starts `xdg-open` itself: the plugin would hand the bundled
+/// libraries to those programs.
+pub fn open_with_desktop(app: &AppHandle, target: &str) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if keel_core::appimage::is_appimage() {
+        let mut child = keel_core::appimage::std_command("xdg-open")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not open {target}: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        return Ok(());
+    }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        app.opener().open_url(target, None::<&str>)
+    } else {
+        app.opener().open_path(target, None::<&str>)
+    }
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

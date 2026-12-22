@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 const MCP_TIMEOUT_SECS: u64 = 30;
 const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -264,7 +264,7 @@ struct McpSession {
 
 impl McpSession {
     async fn spawn(cfg: &McpServerConfig, workspace: Option<&Path>) -> Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
+        let mut cmd = crate::appimage::tokio_command(&cfg.command);
         cmd.args(&cfg.args)
             .envs(&cfg.env)
             .stdin(Stdio::piped())

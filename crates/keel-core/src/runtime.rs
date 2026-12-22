@@ -31,7 +31,7 @@ fn force_kill_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let _ = crate::appimage::std_command("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -365,7 +365,7 @@ impl RuntimeManager {
         let log_path = log_dir.join("model-runner.log");
         self.log_path = Some(log_path.clone());
         let log = std::fs::File::create(&log_path)?;
-        let mut command = Command::new(&bin);
+        let mut command = crate::appimage::tokio_command(&bin);
         apply_tokio_runner_env(&mut command, &bin);
         command
             .arg("-m")
@@ -1276,7 +1276,7 @@ fn runner_ld_library_path(bin: &Path) -> Option<std::ffi::OsString> {
     // entry means "the current directory", so leave it out.
     let dir = bin.parent().filter(|dir| !dir.as_os_str().is_empty())?;
     let mut paths = vec![dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+    if let Some(existing) = crate::appimage::user_library_path() {
         paths.extend(std::env::split_paths(&existing));
     }
     std::env::join_paths(paths).ok()
@@ -1302,7 +1302,7 @@ fn apply_tokio_runner_env(cmd: &mut Command, bin: &Path) {
 
 /// Parses the `llama-server --version` build number (e.g. `(build 12772, ...)`).
 pub fn runner_build_number(bin: &Path) -> Option<u64> {
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = crate::appimage::std_command(bin);
     apply_std_runner_env(&mut cmd, bin);
     let output = cmd.arg("--version").stdin(Stdio::null()).output().ok()?;
     if !output.status.success() {
@@ -1325,7 +1325,7 @@ pub fn runner_build_number(bin: &Path) -> Option<u64> {
 /// llama.cpp Linux build needs OpenSSL 3), so the person gets the fix before
 /// a multi-gigabyte model download instead of a silent "model won't load".
 pub fn check_runner_starts(bin: &Path) -> Result<()> {
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = crate::appimage::std_command(bin);
     apply_std_runner_env(&mut cmd, bin);
     let output = cmd
         .arg("--version")
@@ -1602,7 +1602,7 @@ mod runner_check_tests {
     #[test]
     fn kill_noted_runner_stops_the_process_without_the_child_handle() {
         use std::os::unix::process::ExitStatusExt;
-        let mut child = std::process::Command::new("sleep")
+        let mut child = crate::appimage::std_command("sleep")
             .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1618,7 +1618,7 @@ mod runner_check_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_runner_dies_when_its_parent_dies() {
-        let mut command = Command::new("python3");
+        let mut command = crate::appimage::tokio_command("python3");
         command
             .arg("-c")
             .arg(

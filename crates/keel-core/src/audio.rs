@@ -76,7 +76,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Capability ids exposed by the audio pack catalog.
@@ -1245,7 +1245,7 @@ fn require_runner(data_dir: &Path, pack: &AudioPackManifest) -> Result<AudioRunn
 }
 
 fn run_local_command(config: &AudioRunnerConfig, extra_args: &[String]) -> Result<String> {
-    let mut cmd = Command::new(&config.command);
+    let mut cmd = crate::appimage::std_command(&config.command);
     cmd.args(&config.args).args(extra_args);
     let output = cmd
         .output()
@@ -1274,7 +1274,7 @@ fn run_local_command_with_stdin(
     argv: &[String],
     stdin_text: &str,
 ) -> Result<String> {
-    let mut child = Command::new(&config.command)
+    let mut child = crate::appimage::std_command(&config.command)
         .args(argv)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

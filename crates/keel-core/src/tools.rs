@@ -5,7 +5,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 use crate::sql_sandbox::run_sql_in_workspace;
 
@@ -1020,11 +1019,11 @@ pub async fn run_shell_command(root: &Path, command: &str) -> Result<String> {
     }
 
     let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
+        let mut c = crate::appimage::tokio_command("cmd");
         c.args(["/C", command]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = crate::appimage::tokio_command("sh");
         c.args(["-lc", command]);
         c
     };

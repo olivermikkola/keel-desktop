@@ -1,0 +1,6 @@
+# Programs started from an AppImage must not inherit its bundled libraries, and
+# the process itself has to keep them for WebKit. See crates/keel-core/src/appimage.rs.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use keel_core::appimage::std_command" },
+    { path = "tokio::process::Command::new", reason = "use keel_core::appimage::tokio_command" },
+]

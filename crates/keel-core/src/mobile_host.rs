@@ -578,7 +578,7 @@ pub fn detect_lan_ipv4() -> Option<IpAddr> {
 }
 
 pub fn detect_tailscale_ipv4() -> Option<IpAddr> {
-    let out = std::process::Command::new("tailscale")
+    let out = crate::appimage::std_command("tailscale")
         .args(["ip", "-4"])
         .output()
         .ok()?;

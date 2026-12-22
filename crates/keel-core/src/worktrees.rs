@@ -155,11 +155,11 @@ impl CodeCheckout {
             bail!("Enter a test command to run in the isolated checkout");
         }
         let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
+            let mut c = crate::appimage::std_command("cmd");
             c.args(["/C", trimmed]);
             c
         } else {
-            let mut c = Command::new("sh");
+            let mut c = crate::appimage::std_command("sh");
             c.args(["-c", trimmed]);
             c
         };
@@ -244,7 +244,7 @@ fn revision(folder: &Path) -> Result<String> {
 }
 
 fn git(folder: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::appimage::std_command("git");
     command
         .arg("-C")
         .arg(folder)

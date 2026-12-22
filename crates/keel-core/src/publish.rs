@@ -75,12 +75,12 @@ pub fn inspect_repo(folder: &Path) -> Result<PublishStatus> {
             .ok()
             .map(|url| redact_remote_url(url.trim()))
     });
-    let gh_available = Command::new("gh")
+    let gh_available = crate::appimage::std_command("gh")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
     let gh_authenticated = gh_available
-        && Command::new("gh")
+        && crate::appimage::std_command("gh")
             .args(["auth", "status"])
             .output()
             .is_ok_and(|o| o.status.success());
@@ -210,7 +210,7 @@ pub fn publish_changes(
         };
         let body = plan.pr_body.trim();
         if plan.open_pr && status.gh_authenticated {
-            let output = Command::new("gh")
+            let output = crate::appimage::std_command("gh")
                 .current_dir(&root)
                 .env("GH_PROMPT_DISABLED", "1")
                 .args([
@@ -293,7 +293,7 @@ fn normalize_path(path: PathBuf) -> PathBuf {
 }
 
 fn git(folder: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::appimage::std_command("git");
     command
         .arg("-C")
         .arg(folder)

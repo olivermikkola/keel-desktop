@@ -1623,7 +1623,7 @@ pub async fn render_short_video(
         );
         let clip_out = tmp_root.join(format!("scene_{idx:02}.mp4"));
 
-        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        let mut cmd = crate::appimage::tokio_command(&ffmpeg);
         cmd.arg("-y")
             .arg("-hide_banner")
             .arg("-loglevel")
@@ -1712,7 +1712,7 @@ pub async fn render_short_video(
         .join("\n");
     std::fs::write(&concat_list, list_body)?;
 
-    let mut final_cmd = tokio::process::Command::new(&ffmpeg);
+    let mut final_cmd = crate::appimage::tokio_command(&ffmpeg);
     final_cmd
         .arg("-y")
         .arg("-hide_banner")
@@ -1958,7 +1958,7 @@ mod tests {
 
         // Create two tiny solid test PNGs using ffmpeg itself so there are zero external fixtures.
         for (name, color) in [("scene1.png", "0x1d2433"), ("scene2.png", "0x2b3a4a")] {
-            let status = std::process::Command::new(&ffmpeg)
+            let status = crate::appimage::std_command(&ffmpeg)
                 .args([
                     "-y",
                     "-hide_banner",

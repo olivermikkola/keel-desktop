@@ -521,7 +521,7 @@ async fn generate_png_sd_cpp(request: &ImageRequest) -> Result<Vec<u8>> {
     std::fs::create_dir_all(&out_dir)?;
     let out_png = out_dir.join("out.png");
     let argv = sd_cpp_argv(request, &model, &out_png);
-    let run_res = tokio::process::Command::new(&cli)
+    let run_res = crate::appimage::tokio_command(&cli)
         .args(&argv)
         .kill_on_drop(true)
         .output()

@@ -12,7 +12,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -160,7 +159,10 @@ fn read_kv(path: &str, key: &str) -> Option<String> {
 }
 
 fn command_ok(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let out = crate::appimage::std_command(program)
+        .args(args)
+        .output()
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -287,7 +289,7 @@ pub fn allow_port(data_dir: &Path, port: u16) -> Result<FirewallStatus> {
     }
     let interfaces = match kind {
         FirewallKind::Ufw => {
-            let out = Command::new("ip")
+            let out = crate::appimage::std_command("ip")
                 .args(["-o", "-4", "addr", "show"])
                 .output()
                 .context("Could not list network connections")?;
@@ -296,7 +298,7 @@ pub fn allow_port(data_dir: &Path, port: u16) -> Result<FirewallStatus> {
         FirewallKind::Firewalld => Vec::new(),
     };
     let script = allow_script(kind, port, &interfaces)?;
-    let out = Command::new("pkexec")
+    let out = crate::appimage::std_command("pkexec")
         .args(["/bin/sh", "-c", &script])
         .output()
         .context("Could not start the password prompt")?;
@@ -425,7 +427,7 @@ mod tests {
         let p = probe(&dir, 11488);
         println!("probe: {p:?}");
         println!("status: {:?}", decide(&p, 11488));
-        if let Ok(out) = Command::new("ip")
+        if let Ok(out) = crate::appimage::std_command("ip")
             .args(["-o", "-4", "addr", "show"])
             .output()
         {

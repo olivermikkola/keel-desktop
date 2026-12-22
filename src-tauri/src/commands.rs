@@ -438,15 +438,12 @@ pub async fn reveal_keel_session_log(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, String> {
-    use tauri_plugin_opener::OpenerExt;
     let session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let path = session_keel_log(&session)?;
     let folder = path
         .parent()
         .ok_or_else(|| "Journal path has no parent folder".to_string())?;
-    app.opener()
-        .open_path(folder.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| e.to_string())?;
+    crate::productivity::open_with_desktop(&app, &folder.to_string_lossy())?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -4113,7 +4110,7 @@ pub async fn install_keel_cli(app: AppHandle) -> Result<Vec<HarnessOption>, Stri
         return Ok(detect_harnesses());
     };
     let src = file.into_path().map_err(|error| error.to_string())?;
-    let output = std::process::Command::new(&src)
+    let output = keel_core::appimage::std_command(&src)
         .arg("--version")
         .output()
         .map_err(|_| "That file could not run. Choose the keel executable itself.".to_string())?;

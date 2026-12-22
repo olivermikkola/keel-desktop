@@ -4,7 +4,6 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
@@ -76,7 +75,7 @@ pub fn extract_image_ocr(path: &Path) -> Result<String> {
     let bin = find_tesseract().context(
         "Offline image reading needs Tesseract OCR installed locally (e.g. 'sudo apt install tesseract-ocr' or 'brew install tesseract').",
     )?;
-    let output = Command::new(bin)
+    let output = crate::appimage::std_command(bin)
         .arg(path)
         .arg("stdout")
         .args(["--psm", "6"])
