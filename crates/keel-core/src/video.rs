@@ -453,8 +453,11 @@ Write nothing else: no title, no notes, no emoji. Each line looks like this:\n\
 
     let mut user = format!("The video is about: {about}\n\nScenes in order:\n");
     for (idx, path) in media_paths.iter().enumerate() {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        user.push_str(&format!("{}. {}\n", idx + 1, name));
+        user.push_str(&format!(
+            "{}. {}\n",
+            idx + 1,
+            crate::carousel::photo_hint(path)
+        ));
     }
     if !previous.is_empty() {
         user.push_str("\nThe lines so far:\n");
