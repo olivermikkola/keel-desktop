@@ -10,6 +10,7 @@ import {
   DENSITY_MODES,
   TONE_MODES,
   countStagedEdits,
+  isLinkedModel,
   detectViewerForPreset,
   estimateSessionTokens,
   filterModels,
@@ -292,4 +293,12 @@ test("a newer version of an edit replaces the old one in place", () => {
   upsertStagedEdit(edits, { id: "a", added_lines: 3 });
   upsertStagedEdit(edits, { id: "c", added_lines: 1 });
   assert.deepEqual(edits.map((e) => [e.id, e.added_lines]), [["a", 3], ["b", 1], ["c", 1]]);
+});
+
+test("a model file in the user's own folder is linked, a downloaded one is not", () => {
+  const config = { custom_model_paths: { "bonsai-4b": "/home/me/Models/b4.gguf" } };
+  assert.equal(isLinkedModel({ id: "bonsai-4b", local_path: "/home/me/Models/b4.gguf" }, config), true);
+  assert.equal(isLinkedModel({ id: "bonsai-4b", local_path: "/data/models/b4.gguf" }, config), false);
+  assert.equal(isLinkedModel({ id: "bonsai-9b", local_path: "/data/models/b9.gguf" }, config), false);
+  assert.equal(isLinkedModel(undefined, undefined), false);
 });

@@ -569,7 +569,9 @@ pub fn list_models(data_dir: &Path, custom_paths: &HashMap<String, String>) -> V
         }
     }
 
-    for (id, path_str) in custom_paths {
+    let mut linked: Vec<_> = custom_paths.iter().collect();
+    linked.sort_by_key(|(id, _)| id.to_lowercase());
+    for (id, path_str) in linked {
         if models.iter().any(|m| &m.id == id) {
             continue;
         }
@@ -1091,6 +1093,76 @@ pub async fn resolve_huggingface_input(raw: &str) -> Result<(String, String, Str
     ))
 }
 
+/// Why a `.gguf` file cannot be chatted with, or `None` when it can (or does not
+/// say). Voices, add-ons and picture readers use the same file ending as models.
+pub fn not_a_chat_model(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+
+    fn text(reader: &mut impl Read) -> Option<String> {
+        let mut len = [0u8; 8];
+        reader.read_exact(&mut len).ok()?;
+        let len = u64::from_le_bytes(len);
+        if len > 4096 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        reader.read_exact(&mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    // "GGUF", version, tensor count, then the number of fields.
+    let mut head = [0u8; 24];
+    reader.read_exact(&mut head).ok()?;
+    let fields = u64::from_le_bytes(head[16..24].try_into().ok()?);
+    // The file says what it is in its first text fields.
+    for _ in 0..fields.min(8) {
+        let key = text(&mut reader)?;
+        let mut kind = [0u8; 4];
+        reader.read_exact(&mut kind).ok()?;
+        if u32::from_le_bytes(kind) != 8 {
+            return None;
+        }
+        let value = text(&mut reader)?;
+        match (key.as_str(), value.as_str()) {
+            ("general.architecture", "audiocpp" | "whisper") => {
+                return Some("This is a voice model, not a chat model. Add it in Settings, Voice.")
+            }
+            ("general.architecture", "clip") | ("general.type", "mmproj") => {
+                return Some("This is the picture-reading part of another model. Choose the main model file instead.")
+            }
+            ("general.type", "adapter") => {
+                return Some("This is an add-on for another model (LoRA), not a model on its own.")
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Remembers a model file that stays where it is. A file that is one of the
+/// listed models is linked to that entry, so Keel does not offer to download it
+/// a second time. Returns the model id, and whether anything changed.
+pub fn link_model_file(custom_paths: &mut HashMap<String, String>, path: &Path) -> (String, bool) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("custom.gguf");
+    let path_str = path.to_string_lossy().to_string();
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let id = default_catalog()
+        .into_iter()
+        .find(|m| m.file_name == file_name && m.bytes == bytes)
+        .map(|m| m.id)
+        .unwrap_or_else(|| format!("imported:{file_name}"));
+    if custom_paths.get(&id) == Some(&path_str) {
+        return (id, false);
+    }
+    custom_paths.retain(|_, known| known != &path_str);
+    custom_paths.insert(id.clone(), path_str);
+    (id, true)
+}
+
 /// Recursively finds valid standalone `.gguf` files (skipping `mmproj` projectors) up to `max_depth`.
 pub fn scan_local_ggufs_in_dir(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -1109,7 +1181,10 @@ pub fn scan_local_ggufs_in_dir(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
-                if is_single_model_gguf(name) && validate_gguf_file(&path, None).is_ok() {
+                if is_single_model_gguf(name)
+                    && validate_gguf_file(&path, None).is_ok()
+                    && not_a_chat_model(&path).is_none()
+                {
                     out.push(path);
                 }
             }
@@ -1345,6 +1420,89 @@ mod tests {
         let found = scan_local_ggufs_in_dir(&dir, 2);
         assert_eq!(found.len(), 1);
         assert!(found[0].ends_with("Inkling-2-Mini-UD-Q4_K_M.gguf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn gguf_with(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut buf = b"GGUF".to_vec();
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+        for (key, value) in fields {
+            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buf.extend_from_slice(key.as_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            buf.extend_from_slice(value.as_bytes());
+        }
+        buf.resize(buf.len().max(256), 0);
+        buf
+    }
+
+    #[test]
+    fn scan_leaves_out_voices_add_ons_and_picture_readers() {
+        let dir = std::env::temp_dir().join(format!("keel_scan_kind_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, fields) in [
+            (
+                "chat.gguf",
+                &[
+                    ("general.architecture", "qwen35"),
+                    ("general.type", "model"),
+                ][..],
+            ),
+            ("voice.gguf", &[("general.architecture", "audiocpp")][..]),
+            (
+                "lora.gguf",
+                &[
+                    ("general.architecture", "qwen35"),
+                    ("general.type", "adapter"),
+                ][..],
+            ),
+            ("eyes.gguf", &[("general.architecture", "clip")][..]),
+        ] {
+            std::fs::write(dir.join(name), gguf_with(fields)).unwrap();
+        }
+        assert_eq!(
+            scan_local_ggufs_in_dir(&dir, 1),
+            vec![dir.join("chat.gguf")]
+        );
+        assert!(not_a_chat_model(&dir.join("voice.gguf"))
+            .unwrap()
+            .contains("voice"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_of_a_listed_model_is_linked_to_that_entry() {
+        let dir = std::env::temp_dir().join(format!("keel_link_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listed = default_catalog()
+            .into_iter()
+            .find(|m| m.id == "bonsai-4b")
+            .unwrap();
+        let path = dir.join(&listed.file_name);
+        // Right name, wrong size: some other file, so it stays its own entry.
+        std::fs::write(&path, gguf_with(&[])).unwrap();
+        let mut custom = HashMap::new();
+        let (own_id, _) = link_model_file(&mut custom, &path);
+        assert!(own_id.starts_with("imported:"));
+
+        // Full size (an empty tail takes no disk space): the listed model itself.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(listed.bytes).unwrap();
+        assert_eq!(
+            link_model_file(&mut custom, &path),
+            ("bonsai-4b".to_string(), true)
+        );
+        assert_eq!(custom.len(), 1, "the old entry is replaced: {custom:?}");
+        assert!(!link_model_file(&mut custom, &path).1);
+        let models = list_models(&dir, &custom);
+        assert!(models.iter().any(|m| m.id == "bonsai-4b" && m.installed));
+
+        // Taking it off the list keeps the file.
+        delete_model_file(&dir, "bonsai-4b", &mut custom).unwrap();
+        assert!(path.is_file() && custom.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
