@@ -866,6 +866,13 @@ async def main(port):
         await page.screenshot(path=str(OUTPUT / 'tools.png'))
         await page.locator('#tool-video-open').click()
         await page.locator('#video-render').wait_for()
+        # Nothing is made up: no scenes until the user adds a photo and a line.
+        assert await page.locator('.video-scene-card').count() == 0
+        assert await page.locator('#video-render').is_disabled()
+        await page.locator('[data-insert-media="lake.jpg"]').click()
+        assert await page.locator('[data-scene-field="narration"]').input_value() == ''
+        assert 'scene 1' in await page.locator('#video-missing').inner_text()
+        await page.locator('[data-scene-field="narration"]').fill('The lake was still.')
         await page.locator('#video-render').click()
         await page.locator('[data-load-storyboard]').first.wait_for()
         await page.screenshot(path=str(OUTPUT / 'tools-video.png'))

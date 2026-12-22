@@ -1,4 +1,5 @@
 import { escapeHtml } from "./markdown.js";
+import { shortPath } from "./state.js";
 
 export const VIDEO_ASPECT_RATIOS = [
   { id: "9:16", label: "Vertical — Phone / Reels / TikTok (9:16)" },
@@ -6,22 +7,14 @@ export const VIDEO_ASPECT_RATIOS = [
   { id: "16:9", label: "Widescreen — YouTube / TV (16:9)" },
 ];
 
+const VIDEO_STATUS_LABELS = { running: "Working…", succeeded: "Finished", failed: "Did not work", cancelled: "Stopped" };
+
 export const VIDEO_MOTIONS = [
   { id: "slow_zoom", label: "Gentle zoom in" },
   { id: "pan_left", label: "Slide left" },
   { id: "pan_right", label: "Slide right" },
   { id: "none", label: "Stay still" },
 ];
-
-export const DEFAULT_STORYBOARD_EXAMPLE = `image: assets/scene1.png
-say: Private AI that runs right on your own computer.
-overlay: PRIVATE LOCAL AI
-motion: slow_zoom
-
-image: assets/scene2.png
-say: Fast, offline, and ready for real work.
-overlay: ZERO CLOUD FEES
-motion: pan_right`;
 
 /** Index of the scene active at `time` seconds; last scene after the end. */
 export function clipIndexAt(clips, time) {
@@ -123,6 +116,32 @@ export function moveScene(cards, index, offset) {
   return copy;
 }
 
+/** A file name from the title or subject, so videos are not all called the same. */
+export function videoFileName(text = "") {
+  const slug = String(text || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 40)
+    .replace(/^-+|-+$/g, "");
+  return `videos/${slug || "short-video"}.mp4`;
+}
+
+/** What still has to be filled in before a video can be made, in plain words, or "". */
+export function missingVideoStep({ workspace, scenes = "" } = {}) {
+  if (!workspace) return "Choose the folder with your photos or clips first.";
+  const raw = String(scenes || "").trim();
+  if (!raw) return "Add a photo or clip first.";
+  if (raw.startsWith("[")) return "";
+  const cards = parseStoryboardBlocks(raw);
+  const noFile = cards.findIndex((card) => !card.image_path);
+  if (noFile >= 0) return `Pick a photo or clip for scene ${noFile + 1}.`;
+  const noLine = cards.findIndex((card) => !card.narration);
+  if (noLine >= 0) return `Write what the voice says in scene ${noLine + 1}, or use Write lines with AI.`;
+  return "";
+}
+
 /**
  * Whether "Make short video" may run. FFmpeg is a hard requirement: the render
  * path fails after the user has done all the setup work, so the button stays
@@ -130,21 +149,21 @@ export function moveScene(cards, index, offset) {
  * @param {{ workspace?: string|null, running?: boolean, busy?: boolean, scenes?: string, ffmpeg?: string|null }} input
  */
 export function canRenderVideo({ workspace, running = false, busy = false, scenes = "", ffmpeg = null } = {}) {
-  return Boolean(workspace) && !running && !busy && Boolean(String(scenes || "").trim()) && Boolean(ffmpeg);
+  return !missingVideoStep({ workspace, scenes }) && !running && !busy && Boolean(ffmpeg);
 }
 
 export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, selectFolder, openSettings, refresh, notice }) {
   const state = {
     jobs: [],
     ffmpeg: null,
-    outputPath: "videos/keel-short.mp4",
+    outputPath: "",
     title: "",
     about: "",
     aspectRatio: "9:16",
     useTts: true,
     musicPath: "",
-    scenes: DEFAULT_STORYBOARD_EXAMPLE,
-    cards: parseStoryboardBlocks(DEFAULT_STORYBOARD_EXAMPLE),
+    scenes: "",
+    cards: [],
     busy: false,
     writingScript: false,
     changeDrafts: {},
@@ -157,14 +176,19 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
 
   function syncCardsFromText() {
     const parsed = parseStoryboardBlocks(state.scenes);
-    if (parsed.length) state.cards = parsed;
+    if (parsed.length || !state.scenes.trim()) state.cards = parsed;
+  }
+
+  function wantedPath() {
+    return state.outputPath.trim() || videoFileName(state.title.trim() || state.about.trim());
   }
 
   function renderInto(host) {
     if (!host) return;
     const workspace = getWorkspace();
     const allFiles = getWorkspaceFiles ? getWorkspaceFiles() : [];
-    const mediaFiles = allFiles.filter((f) => /\.(png|jpe?g|webp|heic|mp4|mov|webm|mkv)$/i.test(f));
+    const made = new Set(state.jobs.filter((job) => job.workspace_path === workspace).map((job) => job.artifact_path));
+    const mediaFiles = allFiles.filter((f) => /\.(png|jpe?g|webp|heic|mp4|mov|webm|mkv)$/i.test(f) && !made.has(f));
     const audioFiles = allFiles.filter((f) => /\.(wav|mp3|m4a|aac|flac|ogg)$/i.test(f));
     const running = state.jobs.find((job) => job.status === "running");
 
@@ -180,7 +204,14 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             <button type="button" id="video-recheck" class="btn btn-sm">Check again</button>
           </div>`}
 
-          <label for="video-about">1. What is this video about? (optional — for AI line writing)</label>
+          <strong>1. Pick photos or clips</strong>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" id="video-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
+            <span class="muted mono" title="${escapeHtml(workspace || "")}">${escapeHtml(workspace ? shortPath(workspace) : "No folder yet")}</span>
+          </div>
+          ${mediaFiles.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Add from folder:</span>${mediaFiles.slice(0, 8).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-insert-media="${escapeHtml(f)}">+ ${escapeHtml(f)}</button>`).join("")}</div>` : workspace ? '<p class="muted" style="font-size:12px">No photos or clips in this folder yet.</p>' : ""}
+
+          <label for="video-about">2. What is this video about? (optional — for AI line writing)</label>
           <textarea id="video-about" class="input" rows="2" placeholder="e.g. A funny 20-second video about our dog Ruben, or a quick tour of our new cafe">${escapeHtml(state.about)}</textarea>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" id="video-write-ai" class="btn btn-sm" ${state.writingScript || state.busy || !state.about.trim() || state.cards.filter((c) => c.image_path.trim()).length === 0 ? "disabled" : ""}>${state.writingScript ? "Writing lines…" : "Write lines with AI"}</button>
@@ -188,11 +219,10 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
           </div>
 
           <div class="row" style="justify-content:space-between;align-items:center;margin-top:4px">
-            <label style="margin:0;font-weight:600;color:var(--text)">2. Your scenes (${state.cards.length})</label>
+            <label style="margin:0;font-weight:600;color:var(--text)">3. Your scenes${state.cards.length ? ` (${state.cards.length})` : ""}</label>
             <button type="button" id="video-add-scene" class="btn btn-sm btn-ghost" ${state.cards.length >= 12 ? "disabled" : ""}>+ Add scene</button>
           </div>
-          ${mediaFiles.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Quick-add from folder:</span>${mediaFiles.slice(0, 8).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-insert-media="${escapeHtml(f)}">+ ${escapeHtml(f)}</button>`).join("")}</div>` : ""}
-
+          ${state.cards.length ? "" : '<p class="muted" style="font-size:12px">Each photo or clip you add becomes one scene.</p>'}
           <div class="video-scene-list">
             ${state.cards.map((card, idx) => `
               <div class="video-scene-card" data-scene-idx="${idx}">
@@ -201,11 +231,11 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
                   <div class="row" style="gap:4px">
                     <button type="button" class="btn btn-sm btn-ghost" data-move-scene="${idx}" data-move-dir="-1" ${idx === 0 ? "disabled" : ""} title="Move earlier">↑</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-move-scene="${idx}" data-move-dir="1" ${idx === state.cards.length - 1 ? "disabled" : ""} title="Move later">↓</button>
-                    <button type="button" class="btn btn-sm btn-ghost" data-remove-scene="${idx}" ${state.cards.length <= 1 ? "disabled" : ""} title="Remove scene">×</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-remove-scene="${idx}" title="Remove scene">×</button>
                   </div>
                 </div>
                 <label>Photo or clip in folder
-                  <input class="input mono" data-scene-field="image_path" data-scene-idx="${idx}" value="${escapeHtml(card.image_path)}" placeholder="assets/photo1.png" list="video-media-list" />
+                  <input class="input mono" data-scene-field="image_path" data-scene-idx="${idx}" value="${escapeHtml(card.image_path)}" placeholder="photo.jpg" list="video-media-list" />
                 </label>
                 <label>What the voice says
                   <input class="input" data-scene-field="narration" data-scene-idx="${idx}" value="${escapeHtml(card.narration)}" placeholder="One short, natural spoken sentence" />
@@ -240,17 +270,16 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             <summary>Save file &amp; raw storyboard text (advanced)</summary>
             <div class="advanced-disclosure-body">
               <label for="video-path">Save file name inside folder (.mp4)</label>
-              <input id="video-path" class="input mono" value="${escapeHtml(state.outputPath)}" placeholder="videos/keel-short.mp4" />
+              <input id="video-path" class="input mono" value="${escapeHtml(state.outputPath)}" placeholder="${escapeHtml(videoFileName(state.title.trim() || state.about.trim()))}" />
               <label for="video-scenes">Raw storyboard text</label>
               <textarea id="video-scenes" class="input mono" rows="7" placeholder="image: assets/shot1.png&#10;say: Spoken narration line.&#10;overlay: ON-SCREEN HOOK&#10;motion: slow_zoom">${escapeHtml(state.scenes)}</textarea>
             </div>
           </details>
           <div class="row" style="gap:8px">
-            <button id="video-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
             ${openSettings ? '<button id="video-audio-settings" class="btn btn-sm btn-ghost">Voice settings…</button>' : ""}
           </div>
-          <p class="muted mono">${escapeHtml(workspace || "No folder selected yet")}</p>
           <button id="video-render" class="btn btn-primary" ${canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg }) ? "" : "disabled"}>${running ? "Making video…" : "Make short video"}</button>
+          <p id="video-missing" class="muted" role="status" style="font-size:12px">${escapeHtml(running ? "" : missingVideoStep({ workspace, scenes: state.scenes }))}</p>
         </section>
         <section class="image-results" aria-live="polite">
           <h2>Videos you made</h2>
@@ -261,7 +290,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             return `
             <article class="image-job card" data-video-job-card="${escapeHtml(job.id)}">
               <div class="row">
-                <span class="capability-badge">${escapeHtml(job.status)}</span>
+                <span class="capability-badge">${escapeHtml(VIDEO_STATUS_LABELS[job.status] || job.status)}</span>
                 <span class="muted">${job.plan ? `${job.plan.width} × ${job.plan.height} · ${clips.length} scenes · ${Number(job.plan.total_seconds || 0).toFixed(1)}s` : escapeHtml(job.request.path)}</span>
               </div>
               <p class="mono">${escapeHtml(job.artifact_path || job.request.path)}</p>
@@ -288,6 +317,12 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         </section>
       </div>`;
 
+    const syncRenderButton = () => {
+      const renderBtn = host.querySelector("#video-render");
+      if (renderBtn) renderBtn.disabled = !canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg });
+      const missing = host.querySelector("#video-missing");
+      if (missing) missing.textContent = running ? "" : missingVideoStep({ workspace, scenes: state.scenes });
+    };
     const aboutEl = host.querySelector("#video-about");
     if (aboutEl) {
       aboutEl.oninput = (event) => {
@@ -348,8 +383,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         syncTextFromCards();
         const rawEl = host.querySelector("#video-scenes");
         if (rawEl) rawEl.value = state.scenes;
-        const renderBtn = host.querySelector("#video-render");
-        if (renderBtn) renderBtn.disabled = !canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg });
+        syncRenderButton();
         const aiBtn = host.querySelector("#video-write-ai");
         if (aiBtn) aiBtn.disabled = state.writingScript || state.busy || !state.about.trim() || state.cards.filter((c) => c.image_path.trim()).length === 0;
       };
@@ -365,7 +399,6 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
 
     host.querySelectorAll("[data-remove-scene]").forEach((btn) => {
       btn.onclick = () => {
-        if (state.cards.length <= 1) return;
         state.cards.splice(Number(btn.dataset.removeScene), 1);
         syncTextFromCards();
         renderInto(host);
@@ -385,8 +418,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         state[key] = event.target.value;
         if (key === "scenes") {
           syncCardsFromText();
-          const btn = host.querySelector("#video-render");
-          if (btn) btn.disabled = !canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg });
+          syncRenderButton();
         }
       };
     }
@@ -404,7 +436,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
       btn.onclick = () => {
         const rel = btn.dataset.insertMedia;
         if (state.cards.length < 12) {
-          state.cards.push({ image_path: rel, narration: "Describe what happens here.", overlay: "", motion: "slow_zoom" });
+          state.cards.push({ image_path: rel, narration: "", overlay: "", motion: "slow_zoom" });
           syncTextFromCards();
         }
         renderInto(host);
@@ -418,7 +450,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         const job = await invoke("start_video_job", {
           workspacePath: getWorkspace(),
           request: {
-            path: state.outputPath.trim() || "videos/keel-short.mp4",
+            path: wantedPath(),
             scenes: state.scenes,
             aspect_ratio: state.aspectRatio,
             title: state.title.trim() || null,
@@ -503,7 +535,6 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
           state.scenes = job.request.scenes;
         }
         syncCardsFromText();
-        state.outputPath = job.request?.path || state.outputPath;
         state.aspectRatio = job.plan?.aspect_ratio || state.aspectRatio;
         state.title = job.plan?.title || "";
         renderInto(host);

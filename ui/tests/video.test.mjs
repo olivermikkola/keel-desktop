@@ -4,12 +4,14 @@ import {
   canRenderVideo,
   clipFractions,
   clipIndexAt,
+  missingVideoStep,
   moveScene,
   nextSceneStart,
   parseStoryboardBlocks,
   planToStoryboardText,
   previousSceneStart,
   scenesToStoryboardText,
+  videoFileName,
 } from "../video.js";
 
 const CLIPS = [
@@ -67,4 +69,18 @@ test("render needs a folder, a storyboard, and FFmpeg", () => {
   assert.equal(canRenderVideo({ ...base, running: true }), false);
   assert.equal(canRenderVideo({ ...base, busy: true }), false);
   assert.equal(canRenderVideo(), false);
+});
+
+test("the app says which step is missing before a video can be made", () => {
+  const workspace = "/tmp/movie";
+  assert.match(missingVideoStep({}), /folder/);
+  assert.match(missingVideoStep({ workspace }), /Add a photo/);
+  assert.match(missingVideoStep({ workspace, scenes: "image: a.png\nsay: Hi\n\nimage: b.png\nsay: " }), /scene 2/);
+  assert.match(missingVideoStep({ workspace, scenes: "image: \nsay: Hi" }), /photo or clip for scene 1/);
+  assert.equal(missingVideoStep({ workspace, scenes: "image: a.png\nsay: Hi" }), "");
+});
+
+test("videos are named after what they are about", () => {
+  assert.equal(videoFileName("Kesä mökillä, 2026!"), "videos/kesa-mokilla-2026.mp4");
+  assert.equal(videoFileName("  "), "videos/short-video.mp4");
 });

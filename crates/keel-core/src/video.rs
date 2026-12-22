@@ -671,6 +671,34 @@ pub fn is_output_path(path: &str) -> bool {
         .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
+/// The files next to a video: its manifest and its editable storyboard.
+fn sidecar_paths(video: &str) -> (String, String) {
+    let stem = &video[..video.len() - ".mp4".len()];
+    (format!("{stem}.json"), format!("{stem}.storyboard.md"))
+}
+
+/// `videos/trip.mp4`, or `videos/trip-2.mp4` when that name is taken: making a
+/// video never replaces a file that is already in the folder.
+fn free_video_path(root: &Path, wanted: &str) -> Result<String> {
+    let stem = &wanted[..wanted.len() - ".mp4".len()];
+    for number in 1..1000 {
+        let candidate = if number == 1 {
+            wanted.to_string()
+        } else {
+            format!("{stem}-{number}.mp4")
+        };
+        let (manifest, storyboard) = sidecar_paths(&candidate);
+        let mut taken = false;
+        for file in [&candidate, &manifest, &storyboard] {
+            taken |= crate::tools::confine_path(root, file)?.exists();
+        }
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    bail!("Too many videos are called {wanted}. Pick another file name.")
+}
+
 pub fn is_video_clip_path(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
     [".mp4", ".mov", ".webm", ".mkv"]
@@ -1270,7 +1298,10 @@ impl VideoService {
             }
         }
 
-        let initial_plan = RenderPlan::from_args(&parsed);
+        let mut request = request;
+        request.path = free_video_path(&root, &parsed.path)?;
+        let mut initial_plan = RenderPlan::from_args(&parsed);
+        initial_plan.path = request.path.clone();
         let job = VideoJob {
             id: uuid::Uuid::new_v4().to_string(),
             status: VideoJobStatus::Running,
@@ -1514,13 +1545,14 @@ pub async fn render_short_video(
     let ffmpeg = detect_ffmpeg_binary().context(
         "FFmpeg was not found on PATH. Install `ffmpeg` to render short videos locally.",
     )?;
-    let args = parse_storyboard(
+    let mut args = parse_storyboard(
         &request.scenes,
         &request.path,
         request.voice.as_deref(),
         request.aspect_ratio.as_deref(),
         request.title.as_deref(),
     )?;
+    args.path = free_video_path(&root, &args.path)?;
 
     let out_mp4 = crate::tools::confine_path(&root, &args.path)?;
     if let Some(parent) = out_mp4.parent() {
@@ -1748,13 +1780,7 @@ pub async fn render_short_video(
     }
 
     // Step 4: Write sidecar manifest (.json) and editable storyboard (.storyboard.md).
-    let stem = args
-        .path
-        .strip_suffix(".mp4")
-        .or_else(|| args.path.strip_suffix(".MP4"))
-        .unwrap_or(&args.path);
-    let manifest_rel = format!("{stem}.json");
-    let storyboard_rel = format!("{stem}.storyboard.md");
+    let (manifest_rel, storyboard_rel) = sidecar_paths(&args.path);
     let manifest_path = crate::tools::confine_path(&root, &manifest_rel)?;
     let storyboard_path = crate::tools::confine_path(&root, &storyboard_rel)?;
 
@@ -1966,6 +1992,21 @@ mod tests {
         assert!(root.join(&rendered.storyboard_path).is_file());
         let data_url = read_workspace_video(&root, &rendered.artifact_path).unwrap();
         assert!(data_url.starts_with("data:video/mp4;base64,"));
+
+        // The same name again makes a second video and leaves the first alone.
+        let first = std::fs::read(root.join(&rendered.artifact_path)).unwrap();
+        let again = VideoRequest {
+            scenes: "image: assets/scene2.png\nsay: Another one.".into(),
+            ..req
+        };
+        let second = render_short_video(&root, &data, &again).await.unwrap();
+        assert_eq!(second.artifact_path, "videos/test-short-2.mp4");
+        assert_eq!(second.plan.path, "videos/test-short-2.mp4");
+        assert!(root.join("videos/test-short-2.json").is_file());
+        assert_eq!(
+            std::fs::read(root.join(&rendered.artifact_path)).unwrap(),
+            first
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data);
