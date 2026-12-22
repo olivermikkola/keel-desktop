@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  deckTarget,
   defaultCarouselSlides,
   isScreenshotPath,
   moveSlidePhoto,
@@ -35,4 +36,12 @@ test("Apps hub exposes Photo Slides in plain language", () => {
   assert.ok(card, "Photo Slides card missing from CAPABILITIES");
   assert.equal(card.title, "Photo Slides");
   assert.match(card.detail, /swipeable photo slides/i);
+});
+
+test("Build updates the deck in the editor, and never another one", () => {
+  const editing = { path: "photo-slides/trip-2.html", name: "photo-slides/trip.html", workspace: "/a" };
+  assert.deepEqual(deckTarget(editing, "/a", "Trip"), { path: "photo-slides/trip-2.html", replace: true });
+  assert.deepEqual(deckTarget(editing, "/a", "Garden"), { path: "photo-slides/garden.html", replace: false });
+  assert.deepEqual(deckTarget(editing, "/b", "Trip"), { path: "photo-slides/trip.html", replace: false });
+  assert.deepEqual(deckTarget(null, "/a", "Trip"), { path: "photo-slides/trip.html", replace: false });
 });

@@ -24,6 +24,16 @@ export function slugifySlideName(description = "") {
   return `photo-slides/${slug || "my-photo-slides"}.html`;
 }
 
+/**
+ * Where Build saves. The deck you just made or loaded is updated in place while
+ * its description still gives the same name; anything else is a new deck.
+ */
+export function deckTarget(editing, workspace, description = "") {
+  const wanted = slugifySlideName(description);
+  const same = Boolean(editing) && editing.workspace === workspace && editing.name === wanted;
+  return { path: same ? editing.path : wanted, replace: same };
+}
+
 /** Detects whether a filename looks like a phone/computer screenshot. */
 export function isScreenshotPath(path = "") {
   return /screen[\s_-]?shot/i.test(String(path || ""));
@@ -67,7 +77,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     photos: [], // { path, screenshot }
     description: "",
     slides: defaultCarouselSlides([]),
-    outputPath: "photo-slides/my-photo-slides.html",
+    editing: null, // { path, name, workspace } of the deck in the editor
     activePreviewHtml: "",
     activePreviewTitle: "",
     activePreviewPath: "",
@@ -75,6 +85,10 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     busy: false,
     writing: false,
   };
+
+  function editDeck(deck) {
+    state.editing = { path: deck.html_path, name: slugifySlideName(state.description), workspace: getWorkspace() };
+  }
 
   function syncSlidesToPhotos(previousPhotos = state.photos) {
     const captions = state.slides.filter((slide) => slide.kind === "photo" && slide.photo_path);
@@ -241,7 +255,6 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     if (aboutEl) {
       aboutEl.oninput = (ev) => {
         state.description = ev.target.value;
-        state.outputPath = slugifySlideName(state.description);
         const aiBtn = host.querySelector("#slides-write-ai");
         if (aiBtn) aiBtn.disabled = state.writing || state.busy || !state.photos.length || !state.description.trim();
       };
@@ -263,6 +276,10 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
 
     const runWrite = async (change = null) => {
       if (!state.photos.length) return;
+      // A change to the deck on screen shows up there right away.
+      const target = deckTarget(state.editing, getWorkspace(), state.description);
+      const rebuild = Boolean(change) && target.replace && state.activePreviewPath === target.path;
+      let written = false;
       state.writing = true;
       renderInto(host);
       try {
@@ -288,13 +305,15 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
           };
         });
         state.changeDraft = "";
-        notice(change ? "Updated slide text with your change. Click Build Photo Slides to refresh." : "Wrote slide text. Review it or click Build Photo Slides.");
+        written = true;
+        if (!rebuild) notice(change ? "Updated slide text with your change. Click Build Photo Slides to refresh." : "Wrote slide text. Review it or click Build Photo Slides.");
       } catch (err) {
         notice(String(err));
       } finally {
         state.writing = false;
         renderInto(host);
       }
+      if (rebuild && written) await buildDeck();
     };
 
     const writeBtn = host.querySelector("#slides-write-ai");
@@ -325,19 +344,20 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
       };
     }
 
-    host.querySelector("#slides-build").onclick = async () => {
+    const buildDeck = async () => {
       state.busy = true;
       renderInto(host);
       try {
         const deck = await invoke("build_photo_slides", {
           workspacePath: getWorkspace(),
           request: {
-            path: state.outputPath || slugifySlideName(state.description),
+            ...deckTarget(state.editing, getWorkspace(), state.description),
             description: state.description.trim() || "Photo Slides",
             slides: state.slides,
             accent: null,
           },
         });
+        editDeck(deck);
         const html = await invoke("read_photo_slides_html", {
           workspacePath: getWorkspace(),
           relPath: deck.html_path,
@@ -355,6 +375,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
         renderInto(host);
       }
     };
+    host.querySelector("#slides-build").onclick = buildDeck;
 
     host.querySelectorAll("[data-open-deck]").forEach((btn) => {
       btn.onclick = () => openDeck(host, btn.dataset.openDeck);
@@ -365,7 +386,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
         const deck = state.decks.find((d) => d.id === btn.dataset.editDeck);
         if (!deck) return;
         state.description = deck.description || "";
-        state.outputPath = deck.html_path;
+        editDeck(deck);
         state.slides = deck.slides.map((s) => ({ ...s }));
         state.photos = deck.slides
           .filter((s) => s.kind === "photo" && s.photo_path)
