@@ -3294,7 +3294,7 @@ function renderConnectorsWorkspace() {
   const serversHtml = servers
     .map((srv) => {
       const scope = srv.scope === "workspace" ? "workspace" : "global";
-      const scopeLabel = scope === "workspace" ? "Folder" : "Global";
+      const scopeLabel = scope === "workspace" ? "This folder" : "All folders";
       const untrusted = scope === "workspace" && srv.trusted === false;
       const dotClass = untrusted ? "starting" : srv.error ? "error" : srv.enabled ? "ready" : "";
       const tools = Array.isArray(srv.tools) ? srv.tools : [];
@@ -3321,7 +3321,7 @@ function renderConnectorsWorkspace() {
         <div class="row">
           <span class="status-dot ${dotClass}"></span>
           <strong class="grow">${escapeHtml(srv.name)}</strong>
-          <span class="mcp-badge ${untrusted ? "warn" : ""}">${escapeHtml(untrusted ? "Folder · Untrusted" : scopeLabel)}</span>
+          <span class="mcp-badge ${untrusted ? "warn" : ""}">${escapeHtml(untrusted ? "This folder · Untrusted" : scopeLabel)}</span>
           <span class="mono" style="font-size:12px;color:var(--muted)">${escapeHtml(srv.command)} ${escapeHtml((srv.args || []).join(" "))}</span>
           <button class="btn btn-ghost btn-sm" data-toggle-mcp="${escapeHtml(srv.name)}" data-toggle-scope="${scope}" data-toggle-next="${srv.enabled ? "false" : "true"}">${srv.enabled ? "Disable" : "Enable"}</button>
           <button class="btn btn-ghost btn-sm" data-rm-mcp="${escapeHtml(srv.name)}" data-rm-scope="${scope}">Remove</button>
