@@ -64,4 +64,5 @@ test("tool steps read as plain words, for Keel's own tools and Keel Code's", () 
   assert.equal(label("vfs_status", {}).trim(), "Check waiting file changes");
   assert.equal(label("vfs_commit", {}).trim(), "Save waiting file changes");
   assert.equal(label("some_mcp_tool", {}), "some mcp tool ");
+  assert.equal(label("mcp__clock__bus_time", { stop: "Kamppi" }), "Use clock bus_time");
 });

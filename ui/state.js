@@ -76,6 +76,19 @@ export function approvalPreview(args, maxLines = 24) {
   return out;
 }
 
+/**
+ * Everything a connector would be sent, one "name: value" per line. Nothing is
+ * left out or cut: the text may leave this computer, so it must be readable
+ * before anyone allows it.
+ */
+export function connectorPreview(args) {
+  if (!args || typeof args !== "object") return [];
+  return Object.entries(args).flatMap(([name, value]) => {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return `${name}: ${text}`.split("\n").map((line) => ({ kind: "ctx", text: line }));
+  });
+}
+
 /** The approval question. A command of several lines is listed in full right
  * below it, so the question does not repeat it. A command too long for that
  * list stays in the question: nobody should approve text they cannot see. */

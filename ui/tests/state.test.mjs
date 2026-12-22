@@ -5,6 +5,7 @@ import {
   ACCENT_MODES,
   approvalPreview,
   approvalTitle,
+  connectorPreview,
   withParagraphBreak,
   APPEARANCE_DEFAULTS,
   DENSITY_MODES,
@@ -260,6 +261,16 @@ test("approval card shows what an edit would change", () => {
   const long = approvalPreview({ content: Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n") }, 24);
   assert.equal(long.length, 25);
   assert.equal(long.at(-1).text, "… 6 more lines");
+});
+
+test("a connector approval shows everything that would be sent", () => {
+  const long = Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n");
+  const text = connectorPreview({ to: "anna@example.com", content: long, urgent: true }).map((l) => l.text);
+  assert.equal(text[0], "to: anna@example.com");
+  assert.equal(text[1], "content: line 0");
+  assert.equal(text.at(-2), "line 39");
+  assert.equal(text.at(-1), "urgent: true");
+  assert.deepEqual(connectorPreview(null), []);
 });
 
 test("narration after a tool step starts a new paragraph", () => {
