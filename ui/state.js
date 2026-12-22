@@ -103,6 +103,12 @@ export function filterModels(models = [], query = "", filter = "all") {
   });
 }
 
+/** A model whose file stays in the user's own folder: Keel only remembers where it is. */
+export function isLinkedModel(model, config) {
+  const linked = config?.custom_model_paths?.[model?.id];
+  return Boolean(linked) && linked === model.local_path;
+}
+
 /**
  * Plain "Fits / Tight / Won't fit" badge based on actual VRAM (discrete GPU)
  * or actual system RAM (NPU, unified memory, integrated GPU, or processor).

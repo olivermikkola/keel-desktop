@@ -22,7 +22,7 @@ use keel_core::model_check::{self, ModelCheckReport};
 use keel_core::models::{
     candidate_models_for_auto_start, catalog_download_url, clear_pending_download,
     default_user_models_dir, delete_model_file, discover_huggingface_models, download_gguf,
-    download_with_pause, list_models, models_dir, record_pending_download,
+    download_with_pause, link_model_file, list_models, models_dir, record_pending_download,
     resolve_huggingface_input, scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
     DownloadPaused,
 };
@@ -1713,6 +1713,18 @@ pub struct ScanModelsResult {
     pub models: Vec<CatalogModel>,
 }
 
+/// Keeps the chosen model chosen when its file moves to another list entry.
+fn follow_relinked_model(
+    cfg: &mut keel_core::sessions::DesktopConfig,
+    before: &std::collections::HashMap<String, String>,
+    new_id: &str,
+) {
+    let old = before.get(&cfg.selected_model_id);
+    if old.is_some() && old == cfg.custom_model_paths.get(new_id) {
+        cfg.selected_model_id = new_id.to_string();
+    }
+}
+
 #[tauri::command]
 pub async fn scan_user_models_folder(
     state: State<'_, AppState>,
@@ -1728,17 +1740,10 @@ pub async fn scan_user_models_folder(
     let mut cfg = state.config.lock().await;
     let mut added_ids = Vec::new();
     for path in paths {
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("custom.gguf")
-            .to_string();
-        let id = format!("imported:{file_name}");
-        let path_str = path.to_string_lossy().to_string();
-        let already_known = cfg.custom_model_paths.values().any(|p| p == &path_str)
-            || cfg.custom_model_paths.contains_key(&id);
-        if !already_known {
-            cfg.custom_model_paths.insert(id.clone(), path_str);
+        let before = cfg.custom_model_paths.clone();
+        let (id, changed) = link_model_file(&mut cfg.custom_model_paths, &path);
+        if changed {
+            follow_relinked_model(&mut cfg, &before, &id);
             added_ids.push(id);
         }
     }
@@ -1762,16 +1767,14 @@ pub async fn import_local_gguf(
         return Err("That file could not be found.".to_string());
     }
     keel_core::models::validate_gguf_file(&pb, None)?;
-    let file_name = pb
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("custom.gguf")
-        .to_string();
-    let id = format!("imported:{file_name}");
+    if let Some(reason) = keel_core::models::not_a_chat_model(&pb) {
+        return Err(reason.to_string());
+    }
 
     let mut cfg = state.config.lock().await;
-    cfg.custom_model_paths
-        .insert(id, pb.to_string_lossy().to_string());
+    let before = cfg.custom_model_paths.clone();
+    let (id, _) = link_model_file(&mut cfg.custom_model_paths, &pb);
+    follow_relinked_model(&mut cfg, &before, &id);
     save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
     Ok(list_models(&state.data_dir, &cfg.custom_model_paths))
 }

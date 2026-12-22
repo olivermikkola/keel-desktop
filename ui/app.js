@@ -50,6 +50,7 @@ import {
   reduceSubagentEvent,
   normalizeAppearance,
   normalizeDownloadQueue,
+  isLinkedModel,
   shortPath,
 } from "./state.js";
 import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, inlineWorkspaceImages } from "./viewers.js";
@@ -553,7 +554,7 @@ async function init() {
           try {
             await invoke("import_local_gguf", { path });
             const base = String(path).split(/[\\/]/).pop() || "model.gguf";
-            lastId = `imported:${base}`;
+            lastId = path;
             lastName = base.replace(/\.gguf$/i, "");
           } catch (err) {
             showToast(friendlyRuntimeError(err));
@@ -561,7 +562,7 @@ async function init() {
         }
         if (lastId) {
           await refreshBootstrap();
-          appState.selectedModelInspectorId = lastId;
+          appState.selectedModelInspectorId = modelIdForFile(lastId);
           appState.modelFilter = "all";
           setActiveView("models");
           renderAll();
@@ -1404,14 +1405,21 @@ function confirmAction(title, message, confirmLabel, onConfirm) {
   });
 }
 
+function modelIdForFile(path) {
+  return appState.bootstrap?.models?.find((m) => m.local_path === String(path))?.id || null;
+}
+
 async function removeLocalModel(modelId) {
   if (appState.busyModelId) return;
   const model = appState.bootstrap?.models?.find((m) => m.id === modelId);
   const label = model ? `${model.name} (${formatBytes(model.bytes)})` : modelId;
+  const linked = isLinkedModel(model, appState.bootstrap?.config);
   confirmAction(
-    "Remove model from this computer?",
-    `This deletes ${label} from disk. You can download it again later.`,
-    "Remove model",
+    linked ? "Take this model off the list?" : "Remove model from this computer?",
+    linked
+      ? `Keel forgets ${label}. The file stays where it is: ${model.local_path}`
+      : `This deletes ${label} from disk. You can download it again later.`,
+    linked ? "Take off the list" : "Remove model",
     async () => {
       if (appState.busyModelId) return;
       appState.busyModelId = modelId;
@@ -1420,7 +1428,7 @@ async function removeLocalModel(modelId) {
       try {
         await invoke("delete_model", { modelId });
         await refreshBootstrap();
-        showToast("Model removed from this computer.");
+        showToast(linked ? "Taken off the list. The file is still there." : "Model removed from this computer.");
       } catch (err) {
         showToast(friendlyRuntimeError(err));
       } finally {
@@ -2714,7 +2722,7 @@ function renderModelsWorkspace() {
       const measuredTps = formatMeasuredSpeed(b.model_checks?.[m.id]?.tokens_per_second);
       const subText = m.damaged
         ? m.damage_reason || "This download looks incomplete or damaged."
-        : `${m.detail} · ${formatBytes(m.bytes)}${fitBadge ? ` · ${fitBadge.detail}` : ""}${measuredTps ? ` · ${measuredTps}` : ""}`;
+        : `${m.detail} · ${formatBytes(m.bytes)}${measuredTps ? ` · ${measuredTps}` : ""}`;
       const isDownloading = isQueuedActive || (isThisBusy && ["downloading", "repairing"].includes(appState.busyModelAction));
       let actionHtml = "";
       if (m.damaged) {
@@ -2859,24 +2867,6 @@ function renderModelsWorkspace() {
     <div class="models-main-col">
       <div class="model-setup-row"><div><strong>Not sure which one?</strong><p class="muted">Keel picks the right model for this computer and sets everything up automatically.</p></div><button id="models-setup-btn" class="btn ${isRunningLocal || isRunningExternal ? "" : "btn-primary "}btn-sm">Set it up for me</button></div>
 
-      <div class="card models-drop-zone">
-        <div class="row" style="justify-content:space-between;flex-wrap:wrap">
-          <div>
-            <strong>Bring your own model (.gguf)</strong>
-            <div class="muted" style="font-size:12px">Drop a .gguf file anywhere on this window, scan ~/Models, or paste a Hugging Face link or owner/repo.</div>
-          </div>
-          <div class="row">
-            <button id="ws-local-pick" type="button" class="btn btn-primary btn-sm">Choose .gguf…</button>
-            <button id="ws-scan-models" type="button" class="btn btn-sm">Scan ~/Models</button>
-          </div>
-        </div>
-        <div class="row">
-          <input id="ws-hf-url" class="input grow" placeholder="Paste Hugging Face link or repo (e.g. prism-ml/Ternary-Bonsai-2.5-27B-GGUF)" />
-          <button id="ws-hf-dl" class="btn btn-sm" ${anyBusy ? "disabled" : ""}>${appState.busyModelId === "hf-custom" ? "Downloading…" : "Download"}</button>
-        </div>
-        <p id="ws-hf-progress" class="muted" style="margin:0;min-height:14px;font-size:12px"></p>
-      </div>
-
       <div class="models-storage-bar">
         <span>${escapeHtml(storageText)}</span>
         <button id="models-open-folder" type="button" class="btn btn-ghost btn-sm">Open folder</button>
@@ -2923,6 +2913,20 @@ function renderModelsWorkspace() {
             : rowsHtml || `<div class="card">No models match "${escapeHtml(appState.modelSearchQuery)}".</div>`
         }
       </div>
+
+      <details class="card models-drop-zone" id="models-own" ${appState.ownModelOpen ? "open" : ""}>
+        <summary class="import-gguf-toggle">Use a model file you already have</summary>
+        <p class="muted" style="margin:8px 0;font-size:12px">Drop a .gguf file anywhere on this window, look through the Models folder in your home folder, or paste a Hugging Face link. Your own files stay where they are.</p>
+        <div class="row">
+          <button id="ws-local-pick" type="button" class="btn btn-sm">Choose a file…</button>
+          <button id="ws-scan-models" type="button" class="btn btn-sm">Look in my Models folder</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="ws-hf-url" class="input grow" placeholder="Paste a Hugging Face link (e.g. prism-ml/Ternary-Bonsai-2.5-27B-GGUF)" />
+          <button id="ws-hf-dl" class="btn btn-sm" ${anyBusy ? "disabled" : ""}>${appState.busyModelId === "hf-custom" ? "Downloading…" : "Download"}</button>
+        </div>
+        <p id="ws-hf-progress" class="muted" style="margin:0;min-height:14px;font-size:12px"></p>
+      </details>
 
       <details class="card">
         <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, FastFlowLM NPU, llama.cpp, or local file path)</summary>
@@ -3012,7 +3016,7 @@ function renderModelsWorkspace() {
         </div>
         ${
           inspected && (inspected.installed || inspected.damaged)
-            ? `<button id="insp-delete-model" class="btn btn-ghost btn-sm" ${anyBusy ? "disabled" : ""}>Remove from this computer</button>`
+            ? `<button id="insp-delete-model" class="btn btn-ghost btn-sm" ${anyBusy ? "disabled" : ""}>${isLinkedModel(inspected, b.config) ? "Take off the list" : "Remove from this computer"}</button>`
             : ""
         }
       </div>
@@ -3020,6 +3024,8 @@ function renderModelsWorkspace() {
     </aside>
   `;
 
+  const ownModel = document.getElementById("models-own");
+  if (ownModel) ownModel.ontoggle = () => { appState.ownModelOpen = ownModel.open; };
   const modelsSetupBtn = document.getElementById("models-setup-btn");
   if (modelsSetupBtn) modelsSetupBtn.onclick = () => welcome.show();
   document.getElementById("models-open-arena")?.addEventListener("click", () => setActiveView("arena"));
@@ -3158,12 +3164,11 @@ function renderModelsWorkspace() {
       const res = await invoke("scan_user_models_folder");
       await refreshBootstrap();
       if (res.added_ids?.length) {
-        appState.selectedModelInspectorId = res.added_ids[0];
-        appState.modelFilter = "all";
+        appState.modelFilter = "installed";
         renderAll();
         showToast(`Added ${res.added_ids.length} model${res.added_ids.length === 1 ? "" : "s"} from ${res.folder}.`);
       } else {
-        showToast(`No new .gguf models found in ${res.folder}.`);
+        showToast(`No new models found in ${res.folder}.`);
       }
     } catch (err) {
       showToast(friendlyRuntimeError(err));
@@ -3176,7 +3181,7 @@ function renderModelsWorkspace() {
       await invoke("import_local_gguf", { path: picked });
       const base = String(picked).split(/[\\/]/).pop() || "model.gguf";
       await refreshBootstrap();
-      appState.selectedModelInspectorId = `imported:${base}`;
+      appState.selectedModelInspectorId = modelIdForFile(picked);
       appState.modelFilter = "all";
       renderAll();
       showToast(`Added ${base.replace(/\.gguf$/i, "")}. Click Use to start it.`);
@@ -3190,7 +3195,7 @@ function renderModelsWorkspace() {
       await invoke("import_local_gguf", { path: rawPath });
       const base = rawPath.split(/[\\/]/).pop() || "model.gguf";
       await refreshBootstrap();
-      appState.selectedModelInspectorId = `imported:${base}`;
+      appState.selectedModelInspectorId = modelIdForFile(rawPath);
       appState.modelFilter = "all";
       renderAll();
       showToast(`Added ${base.replace(/\.gguf$/i, "")}. Click Use to start it.`);
