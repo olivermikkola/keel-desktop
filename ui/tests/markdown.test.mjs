@@ -41,3 +41,16 @@ test("handles balanced-paren URLs, single-escaped quotes, merged blockquotes, an
   assert.ok(html.includes('class="md-task-item"') && html.includes("checked"));
   assert.ok(html.includes("<strong><em>important</em></strong>"));
 });
+
+test("CSV files from European Excel split on semicolons and keep their decimals", async () => {
+  const { csvTable, parseCsv } = await import("../markdown.js");
+  const book = csvTable('\uFEFF# Kulukirja tammikuu\r\nid;kuvaus;summa\r\nK-101;Kopiopaperi;38,90\r\nK-102;"Kahvit; toimisto";52,10\r\n');
+  assert.equal(book.title, "# Kulukirja tammikuu");
+  assert.deepEqual(book.headers, ["id", "kuvaus", "summa"]);
+  assert.deepEqual(book.body, [["K-101", "Kopiopaperi", "38,90"], ["K-102", "Kahvit; toimisto", "52,10"]]);
+  assert.deepEqual(parseCsv("item,note\nTea,a; b; c"), [["item", "note"], ["Tea", "a; b; c"]]);
+  assert.deepEqual(parseCsv("a\tb\n1,5\t2"), [["a", "b"], ["1,5", "2"]]);
+  assert.deepEqual(csvTable("name\nAda\nBo"), { title: "", headers: ["name"], body: [["Ada"], ["Bo"]] });
+  assert.deepEqual(csvTable("a,b\n1,2,3").headers, ["a", "b", ""]);
+  assert.deepEqual(csvTable("").headers, []);
+});

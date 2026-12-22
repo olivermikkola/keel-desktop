@@ -74,14 +74,44 @@ export function renderMarkdown(raw = "") {
   flush(); flushQuote(); closeList(); return out.join("\n");
 }
 
+/** Excel in Finnish and most European locales separates columns with `;`, since `,` is the decimal mark there. */
+function csvDelimiter(text) {
+  for (const line of text.split("\n")) {
+    const count = { ",": 0, ";": 0, "\t": 0 };
+    let quoted = false;
+    for (const character of line) {
+      if (character === '"') quoted = !quoted;
+      else if (!quoted && character in count) count[character] += 1;
+    }
+    // A title line above the table has no separator: look at the next one.
+    if (!count[","] && !count[";"] && !count["\t"]) continue;
+    if (count[";"] > count[","] && count[";"] >= count["\t"]) return ";";
+    return count["\t"] > count[","] ? "\t" : ",";
+  }
+  return ",";
+}
+
+/** Splits a CSV file into the title lines above the table, the header row and the data rows. */
+export function csvTable(raw = "") {
+  const rows = parseCsv(raw);
+  const first = Math.max(0, rows.findIndex((row) => row.length > 1));
+  const body = rows.slice(first + 1);
+  const headers = [...(rows[first] || [])];
+  // A row can hold more cells than the header: show them all.
+  const width = body.reduce((widest, row) => Math.max(widest, row.length), headers.length);
+  while (headers.length < width) headers.push("");
+  return { title: rows.slice(0, first).map((row) => row[0].trim()).join(" · "), headers, body };
+}
+
 export function parseCsv(raw = "") {
   const text = String(raw).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const delimiter = csvDelimiter(text);
   const rows = []; let row = [], field = "", quoted = false;
   const pushRow = () => { row.push(field); if (row.some((value) => value.trim())) rows.push(row); row = []; field = ""; };
   for (let i = 0; i < text.length; i += 1) {
     const character = text[i];
     if (character === '"') { if (quoted && text[i+1] === '"') { field += '"'; i += 1; } else quoted = !quoted; }
-    else if (character === "," && !quoted) { row.push(field); field = ""; }
+    else if (character === delimiter && !quoted) { row.push(field); field = ""; }
     else if (character === "\n" && !quoted) pushRow();
     else field += character;
   }
