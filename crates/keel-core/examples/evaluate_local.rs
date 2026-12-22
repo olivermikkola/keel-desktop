@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
                         auto_apply_edits: false,
                         enable_thinking: false,
                         history,
+                        waiting_edits: vec![],
                         mcp_config: McpConfigFile::default(),
                         mcp_tools: vec![],
                         max_steps: 6,

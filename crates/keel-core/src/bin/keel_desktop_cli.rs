@@ -237,6 +237,7 @@ async fn main() -> Result<()> {
             auto_apply_edits: auto_apply,
             enable_thinking,
             history: vec![ChatTurnMessage::text("user", prompt)],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: Vec::new(),
             max_steps,

@@ -1478,6 +1478,7 @@ impl MobileHostRuntime {
             (session, after_seq)
         };
 
+        let waiting_edits = session.staged_edits.clone();
         let history: Vec<ChatTurnMessage> = session
             .messages
             .iter()
@@ -1541,6 +1542,7 @@ impl MobileHostRuntime {
                                 auto_apply_edits,
                                 enable_thinking,
                                 history,
+                                waiting_edits,
                                 mcp_config: McpConfigFile::default(),
                                 mcp_tools: Vec::new(),
                                 max_steps: 16,
@@ -1714,9 +1716,7 @@ impl MobileHostRuntime {
                                 status: "complete".to_string(),
                             });
                             for edit in out.staged_edits {
-                                if !fresh.staged_edits.iter().any(|e| e.id == edit.id) {
-                                    fresh.staged_edits.push(edit);
-                                }
+                                crate::tools::upsert_staged_edit(&mut fresh.staged_edits, edit);
                             }
                             fresh.updated_at = now_epoch();
                             save_session(&host.data_dir, &fresh)

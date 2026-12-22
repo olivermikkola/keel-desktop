@@ -89,6 +89,25 @@ pub fn upsert_staged_edit(edits: &mut Vec<StagedEdit>, edit: StagedEdit) {
     }
 }
 
+/// The version of a file that waits for review, if any. The next edit builds on
+/// it: edits made separately from the same saved file would undo each other.
+/// A draft made from an older saved file is left alone.
+pub fn waiting_draft<'a>(
+    root: &Path,
+    edits: &'a [StagedEdit],
+    path: &str,
+) -> Option<&'a StagedEdit> {
+    let resolved = confine_path(root, path).ok()?;
+    let draft = edits.iter().rev().find(|edit| {
+        edit.status == StagedEditStatus::Pending
+            && edit.new_content.is_some()
+            && matches!(edit.kind, StagedEditKind::Edit | StagedEditKind::Create)
+            && confine_path(root, &edit.path).is_ok_and(|waiting| waiting == resolved)
+    })?;
+    let saved = std::fs::read_to_string(&resolved).ok();
+    (saved == draft.old_content).then_some(draft)
+}
+
 /// Validates that `rel` stays strictly inside `root` without escaping via `..` or symlinks.
 pub fn confine_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let trimmed = rel.trim();
@@ -262,6 +281,17 @@ pub fn read_workspace_file(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<String> {
+    read_workspace_file_or_draft(root, rel, None, start_line, end_line)
+}
+
+/// Read a file, or the text of the draft that waits for it.
+pub fn read_workspace_file_or_draft(
+    root: &Path,
+    rel: &str,
+    draft: Option<&str>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String> {
     use std::io::{BufRead, BufReader};
 
     let path = confine_path(root, rel)?;
@@ -311,8 +341,12 @@ pub fn read_workspace_file(
         }
         (out, total, last_shown, capped, document.truncated)
     } else {
-        let file = std::fs::File::open(&path).with_context(|| format!("Failed to read {rel}"))?;
-        let mut reader = BufReader::new(file);
+        let mut reader: Box<dyn BufRead> = match draft {
+            Some(text) => Box::new(text.as_bytes()),
+            None => Box::new(BufReader::new(
+                std::fs::File::open(&path).with_context(|| format!("Failed to read {rel}"))?,
+            )),
+        };
         let mut out = String::new();
         let mut total = 0usize;
         let mut last_shown = 0usize;
@@ -487,6 +521,45 @@ pub fn build_staged_edit(
     replacement: Option<&str>,
     new_path: Option<&str>,
 ) -> Result<StagedEdit> {
+    build_staged_edit_on(root, None, kind, path, target, replacement, new_path)
+}
+
+/// Like [`build_staged_edit`], but changes the `draft` that already waits for
+/// this file. The result replaces that draft (same id) and holds both changes.
+pub fn build_staged_edit_on(
+    root: &Path,
+    draft: Option<&StagedEdit>,
+    kind: StagedEditKind,
+    path: &str,
+    target: Option<&str>,
+    replacement: Option<&str>,
+    new_path: Option<&str>,
+) -> Result<StagedEdit> {
+    if let (Some(draft), StagedEditKind::Edit | StagedEditKind::Create) = (draft, kind) {
+        ensure_not_mcp_config(path)?;
+        let current = draft.new_content.as_deref().unwrap_or_default();
+        let content = match (kind, target) {
+            (StagedEditKind::Edit, Some(t)) if !t.is_empty() => {
+                if !current.contains(t) {
+                    bail!("Target text was not found in {path}");
+                }
+                current.replacen(t, replacement.unwrap_or(""), 1)
+            }
+            (StagedEditKind::Edit, _) => replacement
+                .context("Missing replacement content for edit")?
+                .to_string(),
+            _ => replacement.unwrap_or("").to_string(),
+        };
+        let (diff, added_lines, removed_lines) =
+            compute_diff(&draft.path, draft.old_content.as_deref(), Some(&content));
+        return Ok(StagedEdit {
+            new_content: Some(content),
+            diff,
+            added_lines,
+            removed_lines,
+            ..draft.clone()
+        });
+    }
     ensure_not_mcp_config(path)?;
     if let Some(np) = new_path {
         ensure_not_mcp_config(np)?;

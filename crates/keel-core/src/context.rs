@@ -141,7 +141,7 @@ fn pending_edit_note(edits: &[StagedEdit]) -> String {
         return String::new();
     }
     let mut note = String::from(
-        "\n\nProposed edits are already staged. Keep them unless asked to change them, and finish the interrupted work from the partial answer.",
+        "\n\nProposed edits are already staged. Keep them unless asked to change them; read_file shows each file with its staged edit included. Finish the interrupted work from the partial answer.",
     );
     for edit in pending {
         let kind = match edit.kind {

@@ -37,6 +37,7 @@ async fn chat_cannot_execute_hallucinated_tools_even_with_a_workspace() {
             auto_apply_edits: true,
             enable_thinking: false,
             history: vec![ChatTurnMessage::text("user", "Write a file")],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 2,
@@ -93,6 +94,7 @@ async fn chat_web_search_requires_approval_and_work_exposes_it() {
                 "user",
                 "What is the weather in Helsinki?",
             )],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 2,
@@ -138,6 +140,7 @@ async fn work_stages_real_edits_without_writing_and_has_no_shell() {
             auto_apply_edits: false,
             enable_thinking: false,
             history: vec![],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 2,
@@ -193,6 +196,7 @@ async fn repeated_sql_reminder_keeps_the_tool_result_and_a_single_initial_system
                 "user",
                 "What is the total of orders.csv?",
             )],
+            waiting_edits: vec![],
             mcp_config: McpConfigFile::default(),
             mcp_tools: vec![],
             max_steps: 4,
@@ -229,4 +233,92 @@ fn legacy_general_sessions_still_map_to_work_and_code_has_shell() {
     assert!(AppPreset::Code.allowed_tools().contains(&"run_shell"));
     assert!(!AppPreset::Chat.allowed_tools().contains(&"read_file"));
     assert!(AppPreset::Chat.allowed_tools().contains(&"web_search"));
+}
+
+/// Seen in a real run: the model fixed a page with two edits to one file. Each
+/// was made from the saved file, so approving both kept only the second.
+#[tokio::test]
+async fn edits_to_one_file_build_on_the_waiting_draft() {
+    let root = std::env::temp_dir().join(format!("keel_drafts_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("page.html"), "one\ntwo\nthree\n").unwrap();
+    let call = |name: &str, args: serde_json::Value| {
+        completion(
+            json!({"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+        )
+    };
+    let edit = |target: &str, replacement: &str| {
+        call(
+            "propose_edit",
+            json!({"path":"page.html","target":target,"replacement":replacement}),
+        )
+    };
+    let turn = |endpoint: String, waiting_edits| TurnParams {
+        base_url: endpoint,
+        model_name: "test".into(),
+        context_size: 8192,
+        app_preset: AppPreset::General,
+        custom_instructions: String::new(),
+        workspace_root: Some(root.clone()),
+        auto_apply_edits: false,
+        enable_thinking: false,
+        history: vec![],
+        waiting_edits,
+        mcp_config: McpConfigFile::default(),
+        mcp_tools: vec![],
+        max_steps: 5,
+        api_key: None,
+    };
+
+    let (endpoint, server) = support::server(vec![
+        edit("one", "ONE"),
+        edit("three", "THREE"),
+        call("read_file", json!({"path":"page.html"})),
+        completion(json!({"content":"Done."})),
+    ])
+    .await;
+    let first = run_agent_turn(
+        turn(endpoint, vec![]),
+        &mut HashSet::new(),
+        |_| {},
+        |_, _, _, _| async { ApprovalDecision::Deny },
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(first.staged_edits.len(), 1, "one waiting edit per file");
+    let read = first.tool_logs[2].result.clone().unwrap();
+    assert!(read.contains("ONE") && read.contains("THREE"), "{read}");
+
+    // The next message continues from the same draft.
+    let (endpoint, server) = support::server(vec![
+        edit("two", "TWO"),
+        completion(json!({"content":"Done."})),
+    ])
+    .await;
+    let second = run_agent_turn(
+        turn(endpoint, first.staged_edits.clone()),
+        &mut HashSet::new(),
+        |_| {},
+        |_, _, _, _| async { ApprovalDecision::Deny },
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(second.staged_edits.len(), 1);
+    assert_eq!(second.staged_edits[0].id, first.staged_edits[0].id);
+
+    let saved = || std::fs::read_to_string(root.join("page.html")).unwrap();
+    assert_eq!(
+        saved(),
+        "one\ntwo\nthree\n",
+        "nothing is saved before approval"
+    );
+    keel_core::tools::apply_staged_edit(&root, &mut second.staged_edits[0].clone()).unwrap();
+    assert_eq!(saved(), "ONE\nTWO\nTHREE\n");
+
+    // Someone changed the saved file since: do not build on the old draft.
+    std::fs::write(root.join("page.html"), "changed\n").unwrap();
+    assert!(keel_core::tools::waiting_draft(&root, &second.staged_edits, "page.html").is_none());
+    let _ = std::fs::remove_dir_all(&root);
 }
