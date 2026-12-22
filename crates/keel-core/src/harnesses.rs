@@ -705,7 +705,12 @@ fn journal_tool_result(data: &Value) -> Option<String> {
 }
 
 fn is_error_output(result: &str) -> bool {
-    result.starts_with("error:") || result.starts_with("[Denied")
+    // The engine reports a command that ran but failed as `exit: 1\nstdout:…`.
+    let failed_command = result
+        .strip_prefix("exit: ")
+        .and_then(|rest| rest.split_once("\nstdout:"))
+        .is_some_and(|(code, _)| code != "0");
+    failed_command || result.starts_with("error:") || result.starts_with("[Denied")
 }
 
 /// Pull in turns another program (normally `keel` in a terminal) added to this
@@ -1001,8 +1006,8 @@ fn turn_summary_tokens(summary: &Value) -> Option<u64> {
 }
 
 fn turn_summary_note(summary: &Value) -> String {
-    // Current CLI fields first (`tool_calls`, `modified_files`,
-    // `estimated_tokens`); older short names stay readable.
+    // Current CLI fields first (`tool_calls`, `modified_files`); older short
+    // names stay readable. Tokens are left to the context meter.
     let count = |keys: &[&str]| {
         keys.iter().find_map(|key| match summary.get(*key) {
             Some(Value::Array(items)) => Some(items.len() as u64),
@@ -1010,31 +1015,32 @@ fn turn_summary_note(summary: &Value) -> String {
             None => None,
         })
     };
-    let tools = count(&["tool_calls", "tools"]);
-    let files = count(&["modified_files", "files", "files_touched"]);
-    let tokens = count(&["estimated_tokens", "tokens", "total_tokens"]);
+    let steps = count(&["tool_calls", "tools"]).unwrap_or(0);
+    let files = count(&["modified_files", "files", "files_touched"]).unwrap_or(0);
     let mut parts = Vec::new();
-    if let Some(n) = tools {
-        parts.push(format!("{n} tool call{}", if n == 1 { "" } else { "s" }));
+    if steps > 0 {
+        parts.push(format!("{steps} step{}", if steps == 1 { "" } else { "s" }));
     }
-    if let Some(n) = files {
-        parts.push(format!("{n} file{} changed", if n == 1 { "" } else { "s" }));
-    }
-    if let (Some(added), Some(deleted)) = (
-        summary.get("lines_added").and_then(Value::as_u64),
-        summary.get("lines_deleted").and_then(Value::as_u64),
-    ) {
-        if added + deleted > 0 {
-            parts.push(format!("+{added} −{deleted} lines"));
+    // The engine lists only changes it has not saved yet, so zero also means
+    // "all saved": say nothing rather than "0 files changed".
+    if files > 0 {
+        parts.push(format!(
+            "{files} file{} changed",
+            if files == 1 { "" } else { "s" }
+        ));
+        if let (Some(added), Some(deleted)) = (
+            summary.get("lines_added").and_then(Value::as_u64),
+            summary.get("lines_deleted").and_then(Value::as_u64),
+        ) {
+            if added + deleted > 0 {
+                parts.push(format!("+{added} −{deleted} lines"));
+            }
         }
     }
-    if let Some(n) = tokens {
-        parts.push(format!("about {n} tokens"));
-    }
     if parts.is_empty() {
-        "Keel CLI turn finished.".into()
+        "Finished.".into()
     } else {
-        format!("Keel CLI turn: {}.", parts.join(", "))
+        format!("Finished: {}.", parts.join(", "))
     }
 }
 
@@ -2527,7 +2533,7 @@ mod tests {
             KeelEvent::TurnSummary { summary } => {
                 assert_eq!(
                     turn_summary_note(&summary),
-                    "Keel CLI turn: 2 tool calls, 1 file changed, about 40 tokens."
+                    "Finished: 2 steps, 1 file changed."
                 );
             }
             other => panic!("unexpected {other:?}"),
@@ -2620,8 +2626,23 @@ mod tests {
         });
         assert_eq!(
             turn_summary_note(&summary),
-            "Keel CLI turn: 3 tool calls, 1 file changed, +1 −1 lines, about 232 tokens."
+            "Finished: 3 steps, 1 file changed, +1 −1 lines."
         );
+        // Real run whose edit was already saved: nothing is left in the list.
+        let saved = serde_json::json!({
+            "estimated_tokens": 601, "modified_files": [], "tool_calls": 8
+        });
+        assert_eq!(turn_summary_note(&saved), "Finished: 8 steps.");
+    }
+
+    #[test]
+    fn a_command_that_ran_but_failed_is_an_error() {
+        assert!(is_error_output(
+            "exit: 1\nstdout:\n\nstderr:\nAssertionError"
+        ));
+        assert!(is_error_output("exit: -1\nstdout:\n\nstderr:\n"));
+        assert!(!is_error_output("exit: 0\nstdout:\nok\n\nstderr:\n"));
+        assert!(!is_error_output("exit: 1 means the check failed"));
     }
 
     #[test]
@@ -2764,7 +2785,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                AgentEvent::Compacted { note } if note.contains("1 tool call")
+                AgentEvent::Compacted { note } if note.contains("1 step")
             )),
             "expected turn summary: {events:?}"
         );
@@ -3686,8 +3707,7 @@ mod tests {
             })
             .collect();
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("2 tool calls"), "{}", notes[0]);
-        assert!(notes[0].contains("about 1420 tokens"), "{}", notes[0]);
+        assert!(notes[0].contains("2 steps"), "{}", notes[0]);
     }
 
     #[test]
