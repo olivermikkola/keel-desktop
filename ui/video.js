@@ -7,6 +7,8 @@ export const VIDEO_ASPECT_RATIOS = [
   { id: "16:9", label: "Widescreen — YouTube / TV (16:9)" },
 ];
 
+const VIDEO_STATUS_LABELS = { running: "Working…", succeeded: "Finished", failed: "Did not work", cancelled: "Stopped", interrupted: "Interrupted" };
+
 export const VIDEO_MOTIONS = [
   { id: "slow_zoom", label: "Gentle zoom in" },
   { id: "pan_left", label: "Slide left" },
@@ -185,7 +187,8 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
     if (!host) return;
     const workspace = getWorkspace();
     const allFiles = getWorkspaceFiles ? getWorkspaceFiles() : [];
-    const mediaFiles = allFiles.filter((f) => /\.(png|jpe?g|webp|heic|mp4|mov|webm|mkv)$/i.test(f));
+    const made = new Set(state.jobs.filter((job) => job.workspace_path === workspace).map((job) => job.artifact_path));
+    const mediaFiles = allFiles.filter((f) => /\.(png|jpe?g|webp|heic|mp4|mov|webm|mkv)$/i.test(f) && !made.has(f));
     const audioFiles = allFiles.filter((f) => /\.(wav|mp3|m4a|aac|flac|ogg)$/i.test(f));
     const running = state.jobs.find((job) => job.status === "running");
 
@@ -287,7 +290,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             return `
             <article class="image-job card" data-video-job-card="${escapeHtml(job.id)}">
               <div class="row">
-                <span class="capability-badge">${escapeHtml(job.status)}</span>
+                <span class="capability-badge">${escapeHtml(VIDEO_STATUS_LABELS[job.status] || job.status)}</span>
                 <span class="muted">${job.plan ? `${job.plan.width} × ${job.plan.height} · ${clips.length} scenes · ${Number(job.plan.total_seconds || 0).toFixed(1)}s` : escapeHtml(job.request.path)}</span>
               </div>
               <p class="mono">${escapeHtml(job.artifact_path || job.request.path)}</p>
