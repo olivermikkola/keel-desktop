@@ -377,6 +377,8 @@ where
     let mut tool_logs = Vec::new();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
+    let mut decode_tokens = 0u64;
+    let mut decode_millis = 0.0f64;
     let mut last_step_context_tokens = 0u64;
     let mut total_thinking = String::new();
     let mut final_content = String::new();
@@ -429,6 +431,8 @@ where
 
         total_prompt_tokens += resp.prompt_tokens;
         total_completion_tokens += resp.completion_tokens;
+        decode_tokens += resp.decode_tokens;
+        decode_millis += resp.decode_millis;
         if resp.prompt_tokens > 0 || resp.completion_tokens > 0 {
             last_step_context_tokens = resp.prompt_tokens + resp.completion_tokens;
         }
@@ -586,7 +590,11 @@ where
                     "Stopped after repeated tool failures. Check the tool output above."
                         .to_string();
                 let secs = turn_start.elapsed().as_secs_f64().max(0.01);
-                let tps = total_completion_tokens as f64 / secs;
+                let tps = if decode_millis > 0.0 {
+                    decode_tokens as f64 / (decode_millis / 1000.0)
+                } else {
+                    0.0
+                };
                 let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
                 emit(AgentEvent::TurnFinished {
                     content: final_content.clone(),
@@ -646,6 +654,8 @@ where
             {
                 total_prompt_tokens += resp.prompt_tokens;
                 total_completion_tokens += resp.completion_tokens;
+                decode_tokens += resp.decode_tokens;
+                decode_millis += resp.decode_millis;
                 if resp.prompt_tokens > 0 || resp.completion_tokens > 0 {
                     last_step_context_tokens = resp.prompt_tokens + resp.completion_tokens;
                 }
@@ -666,7 +676,11 @@ where
         final_content = "I reached the step limit for this turn. The tool results and any proposed edits are available above; tell me which step to continue.".into();
     }
     let secs = turn_start.elapsed().as_secs_f64().max(0.01);
-    let tps = total_completion_tokens as f64 / secs;
+    let tps = if decode_millis > 0.0 {
+        decode_tokens as f64 / (decode_millis / 1000.0)
+    } else {
+        0.0
+    };
     let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
 
     emit(AgentEvent::TurnFinished {
@@ -1027,6 +1041,11 @@ struct StreamedCompletion {
     tool_calls: Vec<crate::guard::ParsedToolCall>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// The provider's own decode timing for this request, when it reports one
+    /// (llama.cpp sends `timings.predicted_n` / `timings.predicted_ms` in the
+    /// final stream chunk).
+    decode_tokens: u64,
+    decode_millis: f64,
     /// The reply hit the length limit instead of ending by itself.
     cut_off: bool,
 }
@@ -1180,6 +1199,9 @@ where
     let mut partial_calls: HashMap<usize, PartialToolCall> = HashMap::new();
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
+    let mut server_decode_tokens: Option<u64> = None;
+    let mut server_decode_millis: Option<f64> = None;
+    let mut fastflowlm_speed: Option<f64> = None;
 
     let mut decoder = crate::streaming::SseLines::default();
     let mut router = crate::streaming::TextRouter::default();
@@ -1218,6 +1240,21 @@ where
                 }
                 if let Some(c) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                     completion_tokens = c;
+                }
+                if let Some(tps) = usage.get("decoding_speed_tps").and_then(Value::as_f64) {
+                    if tps.is_finite() && tps > 0.0 {
+                        fastflowlm_speed = Some(tps);
+                    }
+                }
+            }
+            if let Some(timings) = val.get("timings") {
+                if let Some(tokens) = timings.get("predicted_n").and_then(Value::as_u64) {
+                    server_decode_tokens = Some(tokens);
+                }
+                if let Some(millis) = timings.get("predicted_ms").and_then(Value::as_f64) {
+                    if millis > 0.0 {
+                        server_decode_millis = Some(millis);
+                    }
                 }
             }
 
@@ -1319,12 +1356,27 @@ where
         completion_tokens = ((content.len() + reasoning_content.len()) / 4).max(1) as u64;
     }
 
+    // Keep only real provider-reported decode timing: llama.cpp's timing pair
+    // or FastFlowLM's decoding_speed_tps. Servers that report neither leave the
+    // speed unknown rather than showing a whole-turn average as a decode rate.
+    let (decode_tokens, decode_millis) = match (server_decode_tokens, server_decode_millis) {
+        (Some(tokens), Some(millis)) if tokens > 0 && millis > 0.0 => (tokens, millis),
+        _ => match fastflowlm_speed {
+            Some(tps) if completion_tokens > 0 => {
+                (completion_tokens, completion_tokens as f64 / tps * 1000.0)
+            }
+            _ => (0, 0.0),
+        },
+    };
+
     Ok(StreamedCompletion {
         content,
         reasoning_content,
         tool_calls,
         prompt_tokens,
         completion_tokens,
+        decode_tokens,
+        decode_millis,
         cut_off,
     })
 }
@@ -1560,6 +1612,123 @@ mod tests {
             assert!(outcome.content.starts_with(expected), "{}", outcome.content);
             assert_eq!(outcome.content == "Done.", expected == "Done.");
         }
+    }
+
+    #[tokio::test]
+    async fn turn_speed_uses_reported_decode_timing() {
+        let reply = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"sinki\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8},\"timings\":{\"predicted_n\":8,\"predicted_ms\":400.0}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (port, server) = answer_once(reply).await;
+        let outcome = run_agent_turn(
+            TurnParams {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model_name: "lfm3-1.7b".into(),
+                context_size: 8192,
+                app_preset: AppPreset::Chat,
+                custom_instructions: String::new(),
+                workspace_root: None,
+                auto_apply_edits: false,
+                enable_thinking: false,
+                history: vec![ChatTurnMessage::text("user", "Where?")],
+                waiting_edits: vec![],
+                mcp_config: McpConfigFile::default(),
+                mcp_tools: vec![],
+                max_steps: 1,
+                api_key: None,
+            },
+            &mut HashSet::new(),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(outcome.completion_tokens, 8);
+        assert!(
+            (outcome.tokens_per_sec - 20.0).abs() < 0.001,
+            "decode speed should come from the server's 8 tokens / 400 ms: {}",
+            outcome.tokens_per_sec
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_speed_is_unknown_without_reported_decode_timing() {
+        let (port, server) = answer_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        let outcome = run_agent_turn(
+            TurnParams {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model_name: "lfm3-1.7b".into(),
+                context_size: 8192,
+                app_preset: AppPreset::Chat,
+                custom_instructions: String::new(),
+                workspace_root: None,
+                auto_apply_edits: false,
+                enable_thinking: false,
+                history: vec![ChatTurnMessage::text("user", "Hi")],
+                waiting_edits: vec![],
+                mcp_config: McpConfigFile::default(),
+                mcp_tools: vec![],
+                max_steps: 1,
+                api_key: None,
+            },
+            &mut HashSet::new(),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(outcome.completion_tokens > 0);
+        assert_eq!(
+            outcome.tokens_per_sec, 0.0,
+            "a whole-turn average must not be reported as a decode speed"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_speed_uses_fastflowlm_reported_decode_speed() {
+        let reply = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":27,\"decoding_speed_tps\":9.0}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (port, server) = answer_once(reply).await;
+        let outcome = run_agent_turn(
+            TurnParams {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model_name: "bonsai-4b".into(),
+                context_size: 8192,
+                app_preset: AppPreset::Chat,
+                custom_instructions: String::new(),
+                workspace_root: None,
+                auto_apply_edits: false,
+                enable_thinking: false,
+                history: vec![ChatTurnMessage::text("user", "Where?")],
+                waiting_edits: vec![],
+                mcp_config: McpConfigFile::default(),
+                mcp_tools: vec![],
+                max_steps: 1,
+                api_key: None,
+            },
+            &mut HashSet::new(),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(
+            (outcome.tokens_per_sec - 9.0).abs() < 0.001,
+            "FastFlowLM's decoding_speed_tps should be reported: {}",
+            outcome.tokens_per_sec
+        );
     }
 
     /// A request that names a CSV used to lose the file tools unless it also
