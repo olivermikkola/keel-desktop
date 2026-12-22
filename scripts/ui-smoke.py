@@ -453,6 +453,8 @@ async def first_run(browser, port):
     await page.screenshot(path=str(OUTPUT / 'first-run-apps.png'))
     await page.get_by_role('button', name='Start Web Pages').click()
     await page.locator('#empty-create-folder').wait_for()
+    box = await page.locator('#prompt-input').bounding_box()
+    assert box['height'] >= 20, f'the message box is squashed after starting an app: {box}'
     await page.locator('[data-starter]').first.click()
     await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='set_workspace_folder'&&c.args.path==='/test/Creations/Web Pages demo')")
     assert await page.locator('#prompt-input').input_value() == 'Help me get started'
