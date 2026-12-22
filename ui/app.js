@@ -410,6 +410,12 @@ function previewableDraft(edit, preset = appState.session?.app_preset) {
     && typeof edit.new_content === "string" && detectViewerForPreset(preset, [edit.path]);
 }
 
+/** A new or changed file that waits for you: the panel shows it as it will be saved. */
+function waitingFile(edit) {
+  return edit.status === "pending" && typeof edit.new_content === "string"
+    && modeForPreset(appState.session?.app_preset) !== "code";
+}
+
 function renderToolOrEditHtml(tool) {
   const staged = tool.edit_id
     ? (appState.session?.staged_edits || []).find((e) => e.id === tool.edit_id)
@@ -2239,7 +2245,7 @@ function renderViewerPane() {
 }
 
 function renderViewerOptions() {
-  const draftFiles = (appState.session?.staged_edits || []).filter((edit) => previewableDraft(edit)).map((edit) => edit.path);
+  const draftFiles = (appState.session?.staged_edits || []).filter(waitingFile).map((edit) => edit.path);
   const files = [...new Set([...appState.workspaceFiles.filter((f) => !f.endsWith("/")), ...draftFiles])];
   if (!appState.viewerFile || !files.includes(appState.viewerFile)) {
     appState.viewerFile =
@@ -2314,7 +2320,13 @@ function askToFixPage(prompt) {
   els.promptInput.focus();
 }
 
+// Files load at different speeds. Only the newest request may fill the panel,
+// or a slow preview replaces what was opened after it, even in another chat.
+let viewerRequest = 0;
+
 async function loadViewerContent() {
+  const request = ++viewerRequest;
+  const outdated = () => request !== viewerRequest;
   if (appState.viewerTab === "diff") {
     const edits = appState.session?.staged_edits || [];
     const activeEdit =
@@ -2323,7 +2335,7 @@ async function loadViewerContent() {
       edits[edits.length - 1] ||
       null;
     if (modeForPreset(appState.session?.app_preset) === "code") {
-      await renderCodeWorktreePane(els.viewerContent, activeEdit);
+      await renderCodeWorktreePane(els.viewerContent, activeEdit, outdated);
       return;
     }
     renderDiffView(els.viewerContent, activeEdit, diffViewCallbacks());
@@ -2338,7 +2350,7 @@ async function loadViewerContent() {
   const file = appState.viewerFile;
   const sessionId = appState.session?.id;
   const draft = appState.viewerTab === "preview" && [...(appState.session?.staged_edits || [])].reverse()
-    .find((edit) => edit.path === file && previewableDraft(edit));
+    .find((edit) => edit.path === file && waitingFile(edit));
   if (draft) {
     if (appState.streaming) {
       els.viewerContent.innerHTML = '<div class="viewer-empty" role="status">Preparing the draft for preview…</div>';
@@ -2350,8 +2362,8 @@ async function loadViewerContent() {
           workspacePath: ws, relPath,
         }))
       : draft.new_content;
-    if (appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
-        || !appState.session.staged_edits.some((edit) => edit.id === draft.id && previewableDraft(edit))) return;
+    if (outdated() || appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
+        || !appState.session.staged_edits.some((edit) => edit.id === draft.id && waitingFile(edit))) return;
     renderViewer(els.viewerContent, file, content, { draft: true, onFixPage: askToFixPage });
     const bar = document.createElement("div");
     bar.className = "viewer-toolbar creative-draft-bar";
@@ -2361,7 +2373,7 @@ async function loadViewerContent() {
         <span class="muted" title="${escapeHtml(ws)}">${escapeHtml(shortPath(ws))}/${escapeHtml(file)}</span>
       </div>
       <button type="button" class="btn btn-primary btn-sm" id="save-creative-draft">
-        ${CREATIVE_SAVE_LABELS[appState.session.app_preset]}
+        ${CREATIVE_SAVE_LABELS[appState.session.app_preset] || "Save file"}
       </button>`;
     bar.querySelector("button").onclick = (event) => diffViewCallbacks().onApprove(draft.id, event.currentTarget);
     els.viewerContent.prepend(bar);
@@ -2371,6 +2383,7 @@ async function loadViewerContent() {
     if (/\.(png|jpe?g|webp|gif|svg)$/i.test(appState.viewerFile)) {
       const cmd = appState.viewerFile.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image";
       const src = await invoke(cmd, { workspacePath: ws, relPath: appState.viewerFile });
+      if (outdated()) return;
       if (typeof src === "string" && src.startsWith("data:image/")) {
         els.viewerContent.innerHTML = `<img class="generated-image" alt="${escapeHtml(appState.viewerFile)}" src="${escapeHtml(src)}" />`;
       } else {
@@ -2382,12 +2395,14 @@ async function loadViewerContent() {
       workspacePath: ws,
       relPath: appState.viewerFile,
     });
+    if (outdated()) return;
     if (appState.viewerTab === "code") {
       renderCodeView(els.viewerContent, appState.viewerFile, content);
     } else {
       if (/\.html?$/i.test(appState.viewerFile)) {
         content = await inlineWorkspaceImages(content, appState.viewerFile, (relPath) =>
           invoke(relPath.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image", { workspacePath: ws, relPath }));
+        if (outdated()) return;
       }
       renderViewer(els.viewerContent, appState.viewerFile, content, {
         onFixPage: askToFixPage,
@@ -2402,11 +2417,12 @@ async function loadViewerContent() {
       });
     }
   } catch (err) {
+    if (outdated()) return;
     els.viewerContent.innerHTML = `<div class="viewer-empty">${escapeHtml(String(err))}</div>`;
   }
 }
 
-async function renderCodeWorktreePane(container, activeEdit) {
+async function renderCodeWorktreePane(container, activeEdit, outdated) {
   const session = appState.session;
   const checkout = session?.code_checkout;
   const wrap = document.createElement("div");
@@ -2559,6 +2575,7 @@ async function renderCodeWorktreePane(container, activeEdit) {
     renderDiffView(stagedWrap, activeEdit, diffViewCallbacks());
     wrap.appendChild(stagedWrap);
   }
+  if (outdated()) return;
   container.innerHTML = "";
   container.appendChild(wrap);
 }
