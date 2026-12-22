@@ -915,6 +915,15 @@ async def main(port):
         await page.locator('[data-remove-photo="0"]').click()
         assert await page.locator('[data-slide-head="1"]').input_value() == 'Lake outside town'
         assert await page.locator('[data-slide-body="1"]').input_value() == ''
+        # Rewrite changes the deck on screen, in the same file.
+        await page.locator('#slides-change-input').fill('Make it funnier')
+        await page.locator('#slides-apply-change').click()
+        await page.wait_for_function("window.__test.calls.filter(c => c.cmd === 'build_photo_slides').length === 2")
+        builds = await page.evaluate("window.__test.calls.filter(c => c.cmd === 'build_photo_slides').map(c => c.args.request)")
+        assert [(b['path'], b['replace']) for b in builds] == [
+            ('photo-slides/weekend-trip-to-porvoo.html', False), ('photo-slides/weekend-trip-to-porvoo.html', True)
+        ], builds
+        assert builds[1]['slides'][0]['headline'] == 'Weekend in Porvoo', builds[1]
         await page.locator('#apps-back').click()
         await page.locator('#tool-decide-open').click()
         await page.locator('#check-toggle-paste').click()

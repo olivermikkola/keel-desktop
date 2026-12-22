@@ -68,6 +68,10 @@ pub struct CarouselBuildRequest {
     pub slides: Vec<CarouselSlide>,
     #[serde(default)]
     pub accent: Option<String>,
+    /// True when `path` is the deck being edited. Otherwise a taken name gets
+    /// a number, so a new deck never replaces an earlier one.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +441,28 @@ show(0);\n\
     )
 }
 
+fn manifest_path(html_rel: &str) -> String {
+    format!("{}.json", html_rel.trim_end_matches(".html"))
+}
+
+/// `photo-slides/trip.html`, or `photo-slides/trip-2.html` when that name is taken.
+fn free_deck_path(root: &Path, wanted: &str) -> Result<String> {
+    let stem = wanted.trim_end_matches(".html");
+    for number in 1..1000 {
+        let candidate = if number == 1 {
+            wanted.to_string()
+        } else {
+            format!("{stem}-{number}.html")
+        };
+        let taken = crate::tools::confine_path(root, &candidate)?.exists()
+            || crate::tools::confine_path(root, &manifest_path(&candidate))?.exists();
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    bail!("Too many decks are called {wanted}. Describe this one differently.")
+}
+
 /// Builds and saves a Photo Slides HTML deck and its JSON manifest in the workspace.
 pub fn build_carousel_deck(
     workspace_root: &Path,
@@ -470,13 +496,18 @@ pub fn build_carousel_deck(
         .unwrap_or_else(|| "Photo Slides".to_string());
     let html = render_deck_html(&title, &rendered_slides, req.accent.as_deref());
 
-    let html_full = crate::tools::confine_path(workspace_root, html_rel)?;
+    let html_rel = if req.replace {
+        html_rel.to_string()
+    } else {
+        free_deck_path(workspace_root, html_rel)?
+    };
+    let html_full = crate::tools::confine_path(workspace_root, &html_rel)?;
     if let Some(parent) = html_full.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&html_full, html)?;
 
-    let manifest_rel = format!("{}.json", html_rel.trim_end_matches(".html"));
+    let manifest_rel = manifest_path(&html_rel);
     let manifest_full = crate::tools::confine_path(workspace_root, &manifest_rel)?;
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -486,7 +517,7 @@ pub fn build_carousel_deck(
         id: uuid::Uuid::new_v4().to_string(),
         title,
         description: req.description.trim().to_string(),
-        html_path: html_rel.to_string(),
+        html_path: html_rel,
         manifest_path: manifest_rel,
         workspace_path: workspace_root.to_string_lossy().into_owned(),
         slide_count: req.slides.len(),
@@ -670,6 +701,7 @@ mod tests {
                 },
             ],
             accent: None,
+            replace: false,
         };
         let built = build_carousel_deck(&root, &req).unwrap();
         assert_eq!(built.slide_count, 2);
@@ -679,6 +711,29 @@ mod tests {
         let listed = list_workspace_carousels(&root);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].html_path, "photo-slides/demo.html");
+
+        // The same name again is a second deck; the first stays as it was.
+        let first = std::fs::read(root.join("photo-slides/demo.html")).unwrap();
+        let mut other = req.clone();
+        other.slides[0].headline = "Another trip".into();
+        let second = build_carousel_deck(&root, &other).unwrap();
+        assert_eq!(second.html_path, "photo-slides/demo-2.html");
+        assert_eq!(second.manifest_path, "photo-slides/demo-2.json");
+        assert_eq!(
+            std::fs::read(root.join("photo-slides/demo.html")).unwrap(),
+            first
+        );
+        // Editing that deck updates it in place.
+        other.path = second.html_path;
+        other.replace = true;
+        other.slides[0].headline = "Edited trip".into();
+        build_carousel_deck(&root, &other).unwrap();
+        assert_eq!(list_workspace_carousels(&root).len(), 2);
+        assert!(
+            std::fs::read_to_string(root.join("photo-slides/demo-2.html"))
+                .unwrap()
+                .contains("Edited trip")
+        );
 
         // Reject traversal output path.
         let bad = CarouselBuildRequest {

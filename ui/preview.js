@@ -2,10 +2,12 @@ const PREVIEW_DOCUMENT = "preview-frame.html";
 
 export function mountHtmlPreview(frame, html) {
   function receiveReady(event) {
-    if (event.source !== frame.contentWindow || event.origin !== "null" || event.data !== "keel:preview-ready") return;
+    // A removed frame has no window, and neither does a late message from one.
+    const target = frame.contentWindow;
+    if (!target || event.source !== target || event.origin !== "null" || event.data !== "keel:preview-ready") return;
     clearTimeout(timeout);
     window.removeEventListener("message", receiveReady);
-    frame.contentWindow.postMessage({ type: "keel:preview-html", html }, "*");
+    target.postMessage({ type: "keel:preview-html", html }, "*");
   }
 
   window.addEventListener("message", receiveReady);
