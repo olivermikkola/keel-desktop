@@ -40,6 +40,7 @@ import {
   formatContextMeter,
   formatLiveTelemetry,
   pickInitialSession,
+  upsertStagedEdit,
   formatRelativeTime,
   formatTokenCount,
   formatActiveSubagentsSummary,
@@ -2089,7 +2090,7 @@ function handleAgentEvent(ev) {
     });
   } else if (ev.type === "staged_edit_added") {
     if (appState.session) {
-      appState.session.staged_edits.push(ev.edit);
+      upsertStagedEdit(appState.session.staged_edits, ev.edit);
       appState.selectedEditId = ev.edit.id;
       appState.viewerFile = ev.edit.path;
       renderHeader();

@@ -81,6 +81,14 @@ pub struct StagedEdit {
     pub status: StagedEditStatus,
 }
 
+/// Add an edit, or replace the earlier version of the same edit.
+pub fn upsert_staged_edit(edits: &mut Vec<StagedEdit>, edit: StagedEdit) {
+    match edits.iter_mut().find(|saved| saved.id == edit.id) {
+        Some(saved) => *saved = edit,
+        None => edits.push(edit),
+    }
+}
+
 /// Validates that `rel` stays strictly inside `root` without escaping via `..` or symlinks.
 pub fn confine_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let trimmed = rel.trim();

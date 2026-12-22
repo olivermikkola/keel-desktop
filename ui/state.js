@@ -292,6 +292,13 @@ export function findReusableEmptySession(
   return match ? match.id : null;
 }
 
+/** Add an edit, or replace the earlier version of the same edit. */
+export function upsertStagedEdit(edits, edit) {
+  const index = edits.findIndex((saved) => saved.id === edit.id);
+  if (index < 0) edits.push(edit);
+  else edits[index] = edit;
+}
+
 export function pickInitialSession(sessions = [], initialWorkspace = null) {
   const list = Array.isArray(sessions) ? sessions : [];
   if (initialWorkspace) {

@@ -96,7 +96,7 @@ impl TurnRecorder {
                 true
             }
             AgentEvent::StagedEditAdded { edit } => {
-                self.session.staged_edits.push(edit.clone());
+                crate::tools::upsert_staged_edit(&mut self.session.staged_edits, edit.clone());
                 true
             }
             AgentEvent::TurnFinished {

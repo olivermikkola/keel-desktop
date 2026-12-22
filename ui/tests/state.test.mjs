@@ -23,6 +23,7 @@ import {
   normalizeAppearance,
   parseDiffLines,
   pickInitialSession,
+  upsertStagedEdit,
   reduceSubagentEvent,
   shortPath,
 } from "../state.js";
@@ -275,4 +276,11 @@ test("subagent lifecycle reducer tracks parallel workers cleanly", () => {
   active = reduceSubagentEvent(active, { type: "subagent_end", label: "auditor: check permissions" });
   assert.deepEqual(active, []);
   assert.equal(formatActiveSubagentsSummary(active), "");
+});
+
+test("a newer version of an edit replaces the old one in place", () => {
+  const edits = [{ id: "a", added_lines: 1 }, { id: "b", added_lines: 1 }];
+  upsertStagedEdit(edits, { id: "a", added_lines: 3 });
+  upsertStagedEdit(edits, { id: "c", added_lines: 1 });
+  assert.deepEqual(edits.map((e) => [e.id, e.added_lines]), [["a", 3], ["b", 1], ["c", 1]]);
 });
