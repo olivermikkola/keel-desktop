@@ -4,6 +4,27 @@ import { formatRelativeTime } from "./state.js";
 
 const MODE_LABELS = { chat: "Chat", work: "Work", code: "Code" };
 
+const SEVEN_DAYS = 7 * 24 * 60 * 60;
+
+/** A failed or stopped chat needs attention for 7 days after it last updated.
+ *  Pending edits and streaming work need attention no matter how old. */
+export function needsAttention(session, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (session.pending_edits || session.latest_reply_status === "streaming") return true;
+  if (!["stopped", "failed"].includes(session.latest_reply_status)) return false;
+  return nowSecs - session.updated_at < SEVEN_DAYS;
+}
+
+/** Split eligible sessions into "Needs attention" and "Recent work", both sorted by
+ *  updated_at (newest first). A single shared `nowSecs` is used for every session so
+ *  the age window is computed against the same clock (never the array index).
+ *  The recent list is capped at 8. */
+export function splitSessions(sessions, nowSecs = Math.floor(Date.now() / 1000)) {
+  const byTime = (a, b) => b.updated_at - a.updated_at;
+  const attention = sessions.filter((session) => needsAttention(session, nowSecs)).sort(byTime);
+  const recent = sessions.filter((session) => !needsAttention(session, nowSecs)).sort(byTime).slice(0, 8);
+  return { attention, recent };
+}
+
 /** Same grouping as the sidebar: every app preset other than Chat/Code is Work. */
 export function modeLabel(preset) {
   return MODE_LABELS[modeForPreset(preset)];
@@ -35,11 +56,8 @@ export function renderHome(container, { sessions, activeRun, open, stop, apps, l
   const eligible = sessions.filter((session) =>
     session.id !== activeRun?.id && (session.latest_reply_status || session.pending_edits),
   );
-  const byTime = (a, b) => b.updated_at - a.updated_at;
-  const needsAttention = (session) => session.pending_edits
-    || ["stopped", "failed", "streaming"].includes(session.latest_reply_status);
-  const attention = eligible.filter(needsAttention).sort(byTime);
-  const recent = eligible.filter((session) => !needsAttention(session)).sort(byTime).slice(0, 8);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const { attention, recent } = splitSessions(eligible, nowSecs);
   const rows = (items) => items.map((session) => `
     <li class="home-run">
       <div><strong>${title(session)}</strong><p class="muted">${escapeHtml(homeRowSummary(session))}</p></div>
