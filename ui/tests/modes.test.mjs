@@ -27,8 +27,7 @@ test("capability library marks Settings audio packs/try-run and Short Video avai
   assert.equal(CAPABILITIES.find((c) => c.id === "images").state, "available");
   const audio = CAPABILITIES.find((c) => c.id === "audio");
   assert.equal(audio.state, "available");
-  assert.match(audio.detail, /Try STT|Try TTS|Settings packs/i);
-  assert.match(audio.detail, /Not a chat-mode audio product/i);
+  assert.doesNotMatch(audio.detail, /STT|TTS|packs|chat-mode/i);
   const video = CAPABILITIES.find((c) => c.id === "video");
   assert.equal(video.state, "available");
   assert.match(video.detail, /narrated video/i);

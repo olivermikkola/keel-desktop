@@ -393,6 +393,10 @@ async def open_apps_at_minimum_size(browser, port):
         assert 48 <= heading['y'] < 180, (title, heading)
         if tool == 'decide':
             await page.screenshot(path=str(OUTPUT / 'apps-open-documents-compact.png'))
+        # The app has the page to itself; going back lands on its card.
+        assert await page.locator('[data-open-preset]').count() == 0
+        await page.locator('#apps-back').click()
+        assert await page.evaluate('document.activeElement.id') == f'tool-{tool}-open'
     assert not page.errors, page.errors
     await page.close()
 
@@ -855,15 +859,18 @@ async def main(port):
         apps_hub_text = await page.locator('#view-tools').inner_text()
         for jargon in ('GGUF', 'Safetensors', 'loopback', 'Ken Burns', 'FFmpeg'):
             assert jargon not in apps_hub_text, (jargon, apps_hub_text)
+        assert await page.locator('#app-workspace').count() == 0
+        await page.locator('#tool-images-open').click()
         await page.locator('#image-connect').click()
         await page.get_by_text('Image server connected. Choose a checkpoint and output folder.',exact=True).wait_for()
         await page.locator('#image-prompt').fill('A lakeside cabin')
         await page.evaluate('window.__test.includeSlidePhotos = true')
         await page.locator('#image-generate').click()
-        await page.get_by_text('succeeded',exact=True).wait_for()
+        await page.get_by_text('Finished',exact=True).wait_for()
         await page.wait_for_function("document.querySelector('.generated-image')?.naturalWidth > 0")
         await page.locator('#view-tools').evaluate('(el) => { el.scrollTop = 0; }')
         await page.screenshot(path=str(OUTPUT / 'tools.png'))
+        await page.locator('#apps-back').click()
         await page.locator('#tool-video-open').click()
         await page.locator('#video-render').wait_for()
         # Nothing is made up: no scenes until the user adds a photo and a line.
@@ -876,6 +883,7 @@ async def main(port):
         await page.locator('#video-render').click()
         await page.locator('[data-load-storyboard]').first.wait_for()
         await page.screenshot(path=str(OUTPUT / 'tools-video.png'))
+        await page.locator('#apps-back').click()
         await page.locator('#tool-carousels-open').click()
         # The folder comes first, and slides without a photo cannot be built.
         folder, about = [await page.locator(at).bounding_box() for at in ('#slides-folder', '#slides-about')]
@@ -902,6 +910,7 @@ async def main(port):
         await page.locator('[data-remove-photo="0"]').click()
         assert await page.locator('[data-slide-head="1"]').input_value() == 'Lake outside town'
         assert await page.locator('[data-slide-body="1"]').input_value() == ''
+        await page.locator('#apps-back').click()
         await page.locator('#tool-decide-open').click()
         await page.locator('#check-toggle-paste').click()
         await page.locator('#check-paste-text').fill('Electricity Bill\nAmount due: 68 EUR\nDue by Friday.')
@@ -975,6 +984,7 @@ async def main(port):
         ], photos
         await document_check.evaluate("(el) => el.scrollIntoView({block: 'start'})")
         await page.screenshot(path=str(OUTPUT / 'tools-check-unreadable-photo.png'))
+        await page.locator('#apps-back').click()
         await page.locator('#tool-images-open').click()
         await page.locator('#image-prompt').wait_for()
         assert await page.locator('.topbar').evaluate('(el) => el.getBoundingClientRect().top') >= 0

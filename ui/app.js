@@ -317,6 +317,7 @@ async function showFirstRunApps() {
       || session.messages.length || els.promptInput.value.trim()
       || appState.pendingDocuments.length || appState.sendWhenReady) return false;
   firstRunSessionId = null;
+  images.showHub();
   await setActiveView("tools");
   els.viewTools.querySelector("[data-open-preset]")?.focus({ preventScroll: true });
   return true;
@@ -957,7 +958,7 @@ function renderHomeView() {
       ? setActiveView(modeForPreset(appState.session.app_preset))
       : loadSession(id),
     stop: stopGeneration,
-    apps: () => setActiveView("tools"),
+    apps: () => { images.showHub(); return setActiveView("tools"); },
     library: () => setActiveView("library"),
   });
 }
@@ -4970,7 +4971,11 @@ function wireUi() {
   });
 
   document.querySelectorAll(".mode-nav-item").forEach((btn) => {
-    btn.onclick = () => { closeModelSwitcher(); setActiveView(btn.getAttribute("data-view")); };
+    btn.onclick = () => {
+      closeModelSwitcher();
+      if (btn.getAttribute("data-view") === "tools") images.showHub();
+      setActiveView(btn.getAttribute("data-view"));
+    };
   });
 
   document.querySelectorAll("[data-viewer-tab]").forEach((tab) => {

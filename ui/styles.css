@@ -2003,7 +2003,6 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .apps-section-head p { margin: 0; font-size: 13px; }
 .apps-preset-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 28px; }
 .capability-card { border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
-.capability-card.selected { border-color: var(--accent); }
 .capability-card h2, .capability-card h3, .image-workspace h2 { font-size: 15px; margin: 0; }
 .capability-card .app-example { font-size: 12px; margin: 0; }
 .capability-card button { align-self: flex-start; margin-top: auto; }
@@ -2012,6 +2011,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .advanced-disclosure-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .capability-badge { font-size: 10px; color: var(--accent); border: 1px solid var(--border); padding: 4px 7px; border-radius: 20px; white-space: nowrap; }
 .capability-card .row { justify-content: space-between; }
+#apps-back { margin: 0 0 12px -10px; }
 #app-workspace { scroll-margin-block-start: 24px; }
 #app-workspace:focus { outline: none; }
 #app-workspace:focus-visible :is(.image-controls, .document-check-toolbar) h2 {
