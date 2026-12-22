@@ -1,5 +1,5 @@
 import { mountHtmlPreview } from "./preview.js";
-import { escapeHtml, isStudyChoiceCorrect, parseCsv, parseStudyDeck, renderMarkdown } from "./markdown.js";
+import { csvTable, escapeHtml, isStudyChoiceCorrect, parseStudyDeck, renderMarkdown } from "./markdown.js";
 import { parseDiffLines } from "./state.js";
 
 export function renderDiffHtml(diffText = "") {
@@ -185,13 +185,11 @@ export function renderViewer(container, fileName, content, { onExportHtml, onFix
   }
 
   if (lower.endsWith(".csv")) {
-    const rows = parseCsv(content);
-    if (rows.length === 0) {
+    const { title, headers, body } = csvTable(content);
+    if (headers.length === 0) {
       container.innerHTML = `<div class="viewer-empty">CSV file is empty.</div>`;
       return;
     }
-    const headers = rows[0];
-    const body = rows.slice(1);
     const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("");
     container.innerHTML = "";
     const toolbar = document.createElement("div");
@@ -211,15 +209,15 @@ export function renderViewer(container, fileName, content, { onExportHtml, onFix
         ? body.filter((row) => row.some((cell) => String(cell ?? "").toLowerCase().includes(needle)))
         : body;
       countSpan.textContent = needle
-        ? `${visible.length} of ${body.length} rows · ${headers.length} columns`
-        : `${body.length} rows · ${headers.length} columns`;
+        ? `${visible.length} of ${body.length} rows · ${headers.length} column${headers.length === 1 ? "" : "s"}`
+        : `${body.length} rows · ${headers.length} column${headers.length === 1 ? "" : "s"}`;
       const trs = visible
         .map(
           (row) =>
             `<tr>${headers.map((_, i) => `<td>${escapeHtml(row[i] ?? "")}</td>`).join("")}</tr>`,
         )
         .join("");
-      scrollWrap.innerHTML = `<table class="csv-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+      scrollWrap.innerHTML = `<table class="csv-table">${title ? `<caption>${escapeHtml(title)}</caption>` : ""}<thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
     };
     filterInput.addEventListener("input", () => drawTable(filterInput.value));
     drawTable();

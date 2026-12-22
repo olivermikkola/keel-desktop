@@ -294,27 +294,35 @@ enum ColType {
     Text,
 }
 
-/// Picks the separator from the header row. Excel in Finnish, German, French and most other
-/// European locales writes `;` because the comma is the decimal mark there.
-fn csv_delimiter(raw: &str) -> u8 {
-    let header = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let (mut commas, mut semicolons, mut tabs, mut quoted) = (0, 0, 0, false);
-    for c in header.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' if !quoted => commas += 1,
-            ';' if !quoted => semicolons += 1,
-            '\t' if !quoted => tabs += 1,
-            _ => {}
+/// Finds the header row and its separator, and returns the text from there on. Excel in Finnish,
+/// German, French and most other European locales writes `;` because the comma is the decimal mark.
+fn csv_table(raw: &str) -> (&str, u8) {
+    let mut start = 0;
+    for line in raw.split_inclusive('\n') {
+        let (mut commas, mut semicolons, mut tabs, mut quoted) = (0, 0, 0, false);
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ',' if !quoted => commas += 1,
+                ';' if !quoted => semicolons += 1,
+                '\t' if !quoted => tabs += 1,
+                _ => {}
+            }
         }
+        if commas + semicolons + tabs > 0 {
+            let delimiter = if semicolons > commas && semicolons >= tabs {
+                b';'
+            } else if tabs > commas {
+                b'\t'
+            } else {
+                b','
+            };
+            return (&raw[start..], delimiter);
+        }
+        // No separator: a title line above the table, unless the whole file is one column.
+        start += line.len();
     }
-    if semicolons > commas && semicolons >= tabs {
-        b';'
-    } else if tabs > commas {
-        b'\t'
-    } else {
-        b','
-    }
+    (raw, b',')
 }
 
 /// `digits` split into thousands by `sep`: "1 850", "24 000 000". Not "12 34" or "0101 555".
@@ -456,11 +464,11 @@ fn infer_column_types(col_count: usize, records: &[Vec<String>]) -> Vec<ColType>
 fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result<Option<String>> {
     // Strip a UTF-8 BOM (common in Excel/Numbers exports) so the first column name matches SQL queries.
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let delimiter = csv_delimiter(clean);
+    let (table, delimiter) = csv_table(clean);
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .delimiter(delimiter)
-        .from_reader(clean.as_bytes());
+        .from_reader(table.as_bytes());
     let headers = reader.headers()?.clone();
     if headers.is_empty() {
         return Ok(None);
@@ -613,6 +621,15 @@ mod tests {
             late.contains("Note: in pipeline.csv, dates in Close are YYYY-MM-DD; Value EUR, Paid are plain numbers."),
             "{late}"
         );
+    }
+
+    #[test]
+    fn skips_a_title_line_above_the_table() {
+        let csv = "# Kulukirja 2027\nid;summa\nK-101;38,90\nK-102;52,10\n";
+        let out = query_csv("k.csv", csv, "SELECT COUNT(*), SUM(summa) FROM k");
+        assert!(out.contains("2 | 91"), "{out}");
+        let one = query_csv("n.csv", "name\nAda\nBo\n", "SELECT MAX(name) FROM n");
+        assert!(one.contains("Bo"), "{one}");
     }
 
     #[test]
