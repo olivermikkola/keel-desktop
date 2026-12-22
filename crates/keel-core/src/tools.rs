@@ -201,7 +201,16 @@ pub fn list_workspace_files_bounded(
         Some(s) if !s.trim().is_empty() && s.trim() != "." => confine_path(root, s)?,
         _ => validate_workspace_root(root)?,
     };
+    // Without this a mistyped folder reads as an empty workspace.
+    if !start.is_dir() {
+        let asked = subdir.unwrap_or_default().trim();
+        if start.is_file() {
+            bail!("`{asked}` is a file, not a folder. Read it with read_file.");
+        }
+        bail!("There is no folder `{asked}` in the workspace. List `.` to see what is there.");
+    }
     let canon_root = root.canonicalize()?;
+    let start_is_root = start == canon_root;
     let limit = max_entries.max(1);
     let mut files = Vec::new();
     let mut truncated = false;
@@ -255,7 +264,11 @@ pub fn list_workspace_files_bounded(
         ));
     }
     if out.is_empty() {
-        out = "(workspace is empty)".to_string();
+        out = if start_is_root {
+            "(workspace is empty)".to_string()
+        } else {
+            "(this folder is empty)".to_string()
+        };
     }
     Ok(out)
 }
@@ -1305,6 +1318,25 @@ mod tests {
             removed_lines: 0,
             status: StagedEditStatus::Applied,
         }
+    }
+
+    #[test]
+    fn listing_a_missing_folder_does_not_claim_the_workspace_is_empty() {
+        let root = std::env::temp_dir().join(format!("keel_list_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let missing = list_workspace_files_for_agent(&root, Some("nope"), None);
+        let file = list_workspace_files_for_agent(&root, Some("a.txt"), None);
+        let empty = list_workspace_files_for_agent(&root, Some("empty"), None);
+        let all = list_workspace_files_for_agent(&root, None, None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(missing
+            .unwrap_err()
+            .to_string()
+            .contains("no folder `nope`"));
+        assert!(file.unwrap_err().to_string().contains("is a file"));
+        assert_eq!(empty.unwrap(), "(this folder is empty)");
+        assert_eq!(all.unwrap(), "a.txt\nempty/");
     }
 
     #[test]
