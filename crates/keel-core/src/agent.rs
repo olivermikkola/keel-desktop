@@ -447,7 +447,12 @@ where
         };
 
         if tool_calls.is_empty() {
-            final_content = visible_text;
+            // Empty after tool use: the closing pass below still writes an answer.
+            final_content = if visible_text.trim().is_empty() && !tool_logs.is_empty() {
+                visible_text
+            } else {
+                mark_if_cut(visible_text, resp.cut_off)
+            };
             break;
         }
 
@@ -651,7 +656,7 @@ where
                     total_thinking.push_str(&step_thinking);
                 }
                 if !clean_content.trim().is_empty() {
-                    final_content = clean_content;
+                    final_content = mark_if_cut(clean_content, resp.cut_off);
                 }
             }
         }
@@ -1022,6 +1027,8 @@ struct StreamedCompletion {
     tool_calls: Vec<crate::guard::ParsedToolCall>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// The reply hit the length limit instead of ending by itself.
+    cut_off: bool,
 }
 
 #[derive(Default)]
@@ -1179,6 +1186,7 @@ where
     let mut stream = resp.bytes_stream();
     let mut received = false;
     let mut finished = false;
+    let mut cut_off = false;
 
     loop {
         let data_lines = match stream.next().await {
@@ -1220,6 +1228,7 @@ where
             else {
                 continue;
             };
+            cut_off |= choice.get("finish_reason").and_then(Value::as_str) == Some("length");
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
@@ -1316,7 +1325,28 @@ where
         tool_calls,
         prompt_tokens,
         completion_tokens,
+        cut_off,
     })
+}
+
+/// Tells the person that a reply is incomplete; without this it just stops mid-sentence.
+fn mark_if_cut(text: String, cut_off: bool) -> String {
+    if !cut_off {
+        text
+    } else if text.trim().is_empty() {
+        "The model used all its space thinking and wrote no answer. Ask for a smaller step, or turn Thinking off.".into()
+    } else {
+        let text = text.trim_end();
+        // Close an open code block, or the note would end up inside it.
+        let open_fence = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+            % 2
+            == 1;
+        let close = if open_fence { "\n```" } else { "" };
+        format!("{text}{close}\n\n*This reply hit the length limit and stops here. Write \u{201c}continue\u{201d} to get the rest.*")
+    }
 }
 
 fn combine_thinking(reasoning_field: &str, inline_think: &str) -> String {
@@ -1445,10 +1475,8 @@ mod tests {
         }
     }
 
-    /// A request that names a CSV used to lose the file tools unless it also
-    /// held an English word such as "save".
-    #[tokio::test]
-    async fn a_csv_request_in_finnish_is_offered_the_file_tools() {
+    /// Serves one streamed chat reply and hands back the request it got.
+    async fn answer_once(reply: &'static str) -> (u16, tokio::task::JoinHandle<Value>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1475,7 +1503,6 @@ mod tests {
                     })
                     .unwrap();
                 if read == 0 || body.len() >= length {
-                    let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Valmis\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         reply.len()
@@ -1486,6 +1513,63 @@ mod tests {
                 }
             }
         });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_hits_the_length_limit_says_so() {
+        for (reply, expected) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"First point. Sec\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                "First point. Sec\n\n*This reply hit the length limit",
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Hmm\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                "The model used all its space thinking",
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                "Done.",
+            ),
+        ] {
+            let (port, server) = answer_once(reply).await;
+            let outcome = run_agent_turn(
+                TurnParams {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model_name: "qwen4-35b".into(),
+                    context_size: 32768,
+                    app_preset: AppPreset::Chat,
+                    custom_instructions: String::new(),
+                    workspace_root: None,
+                    auto_apply_edits: false,
+                    enable_thinking: true,
+                    history: vec![ChatTurnMessage::text("user", "Tell me everything")],
+                    waiting_edits: vec![],
+                    mcp_config: McpConfigFile::default(),
+                    mcp_tools: vec![],
+                    max_steps: 1,
+                    api_key: None,
+                },
+                &mut HashSet::new(),
+                |_| {},
+                |_, _, _, _| async { ApprovalDecision::Deny },
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            assert!(outcome.content.starts_with(expected), "{}", outcome.content);
+            assert_eq!(outcome.content == "Done.", expected == "Done.");
+        }
+    }
+
+    /// A request that names a CSV used to lose the file tools unless it also
+    /// held an English word such as "save".
+    #[tokio::test]
+    async fn a_csv_request_in_finnish_is_offered_the_file_tools() {
+        let (port, server) = answer_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Valmis\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
         let workspace =
             std::env::temp_dir().join(format!("keel_csv_tools_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
