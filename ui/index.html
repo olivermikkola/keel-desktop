@@ -38,6 +38,11 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8v9h-6v-6H9v6H3z"/></svg>
             <span>Home</span>
           </button>
+          <button class="mode-nav-item" data-view="keelbot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2.5C8 4 3 13 3 18c0 2.500 3.500 3.500 8 3.500 4 0 7.500-1.500 10-4.500M14.500 2.500C13 8 13.500 15 16 20M15 6c3 3 5 7 6 11"/><rect x="5" y="12.500" width="7.500" height="6.500" rx="2.500"/></svg>
+            <span>Keelbot</span>
+            <span id="keelbot-dot" class="nav-dot hidden" role="img" aria-label="Something new"></span>
+          </button>
           <button class="mode-nav-item active" data-view="chat">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
             <span>Chat</span>
@@ -210,6 +215,7 @@
         </div>
 
         <div id="view-home" class="tools-workspace hidden"></div>
+        <div id="view-keelbot" class="tools-workspace hidden"></div>
         <div id="view-library" class="tools-workspace hidden"></div>
 
         <div id="view-tools" class="tools-workspace hidden"></div>

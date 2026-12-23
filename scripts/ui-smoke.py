@@ -333,6 +333,28 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   window.__audioArtifacts.unshift({kind:'tts_output',path:out,created_at:Date.now()/1000,text_preview:args.text||''});
   result=out; break;
  }
+ case 'list_host_schedules': result=(window.__jobs ||= []);break;
+ case 'save_host_schedule': {
+  const now=Math.floor(Date.now()/1000);
+  const old=window.__jobs.find(j=>j.id===args.id);
+  result={id:crypto.randomUUID(),enabled:true,runs:[],pending_approvals:[],pending_edits:0,last_thread_id:null,next_run_at:now+3600,...old,...args.input};
+  window.__jobs=old ? window.__jobs.map(j=>j.id===args.id?result:j) : [...window.__jobs,result];break;
+ }
+ case 'set_host_schedule_enabled': window.__jobs.find(j=>j.id===args.id).enabled=args.enabled;result=null;break;
+ case 'delete_host_schedule': window.__jobs=window.__jobs.filter(j=>j.id!==args.id);result=true;break;
+ case 'trigger_host_schedule': {
+  const job=window.__jobs.find(j=>j.id===args.id);
+  job.last_thread_id='job-thread';
+  job.runs=[{id:'run-1',thread_id:'job-thread',status:'running',started_at:Math.floor(Date.now()/1000)}];
+  job.pending_approvals=[{id:'ask-1',tool:'web_search',summary:'Search the web for: `Turku news`',arguments_json:'{}'}];
+  result='job-thread';break;
+ }
+ case 'respond_host_approval': {
+  const job=window.__jobs[0];
+  job.pending_approvals=[];
+  job.runs=[{...job.runs[0],status:'done',finished_at:Math.floor(Date.now()/1000),summary:'**Two things** today:\n\n- The invoice from Kone is due Friday\n- Nothing else is new'}];
+  result=null;break;
+ }
  default: throw new Error('Unexpected command '+cmd);
  }
  return structuredClone(result);
@@ -571,6 +593,43 @@ async def side_panel(browser, port):
     await page.wait_for_function("window.__slowReadDone === true")
     await page.wait_for_timeout(50)
     assert await page.locator('#viewer-content').inner_text() == 'Opened last'
+    assert not page.errors, page.errors
+    await page.close()
+
+async def keelbot_jobs(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('[data-view=keelbot]').click()
+    view = page.locator('#view-keelbot')
+    await view.get_by_text('No jobs yet', exact=True).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-empty.png'))
+    await view.get_by_role('button', name='New job').click()
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Write what the job should do.', exact=True).wait_for()
+    await view.locator('[name=prompt]').fill('Tell me <b>what is new</b>')
+    await view.locator('[name=name]').fill('Morning check')
+    await view.locator('[name=time]').fill('8.05')
+    # Changing a choice redraws the form and must keep what was typed.
+    await view.locator('[name=when]').select_option('weekdays')
+    assert await view.locator('[name=name]').input_value() == 'Morning check'
+    await page.screenshot(path=str(OUTPUT / 'keelbot-form.png'))
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Weekdays at 08:05').wait_for()
+    await view.get_by_role('button', name='Run now').click()
+    await view.get_by_text('One job needs you', exact=True).wait_for()
+    assert await page.locator('#keelbot-dot').is_visible()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-needs-you.png'))
+    await view.get_by_role('button', name='Allow once').click()
+    await view.get_by_text('The invoice from Kone is due Friday').wait_for()
+    assert not await page.locator('#keelbot-dot').is_visible()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-result.png'))
+    await view.get_by_role('button', name='Change', exact=True).click()
+    assert await view.locator('[name=time]').input_value() == '08:05'
+    await view.get_by_role('button', name='Cancel').click()
+    await view.get_by_role('button', name='Pause').click()
+    await view.get_by_text('All jobs are paused', exact=True).wait_for()
+    page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
+    await view.get_by_role('button', name='Delete').click()
+    await view.get_by_text('No jobs yet', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -1098,6 +1157,7 @@ async def main(port):
         await second_launch(browser, port)
         await side_panel(browser, port)
         await home_activity(browser, port)
+        await keelbot_jobs(browser, port)
         await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)
         sample = await new_page(browser, port)

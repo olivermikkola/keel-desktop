@@ -72,6 +72,9 @@ pub struct AppState {
     pub config: Arc<Mutex<DesktopConfig>>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
     pub mobile_host: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>>,
+    /// Keelbot's jobs and the chats phones start. Exists whether or not a
+    /// phone is allowed to connect.
+    pub keelbot: Arc<keel_core::mobile_host::MobileHostRuntime>,
     pub lan_host: Arc<Mutex<LanHostManager>>,
     pub approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub always_allowed: Arc<Mutex<HashMap<String, HashSet<String>>>>,
@@ -3960,32 +3963,6 @@ pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<Str
     keel_core::voice::wav_data_url(std::path::Path::new(&path)).map_err(|error| error.to_string())
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateHostScheduleInput {
-    pub name: String,
-    pub prompt: String,
-    #[serde(default)]
-    pub app_preset: AppPreset,
-    #[serde(default)]
-    pub workspace_path: Option<String>,
-    #[serde(default = "default_sched_interval")]
-    pub interval_minutes: u64,
-    #[serde(default = "default_sched_repeat")]
-    pub repeat: bool,
-    #[serde(default)]
-    pub next_run_at: Option<u64>,
-    #[serde(default)]
-    pub watch_path: Option<String>,
-}
-
-fn default_sched_interval() -> u64 {
-    60
-}
-
-fn default_sched_repeat() -> bool {
-    true
-}
-
 #[tauri::command]
 pub async fn get_mobile_host_status(
     state: State<'_, AppState>,
@@ -4022,7 +3999,6 @@ pub async fn allow_mobile_host_firewall(
 
 #[tauri::command]
 pub async fn set_mobile_host_enabled(
-    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     port: Option<u16>,
@@ -4057,17 +4033,9 @@ pub async fn set_mobile_host_enabled(
     }
 
     let bind: std::net::SocketAddr = ([0, 0, 0, 0], chosen_port).into();
-    let handle = keel_core::mobile_host::start_mobile_host(
-        bind,
-        state.data_dir.clone(),
-        Arc::clone(&state.config),
-        Arc::clone(&state.runtime),
-        None,
-        None,
-        Some(model_starter(app)),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let handle = keel_core::mobile_host::serve_mobile_host(bind, Arc::clone(&state.keelbot), None)
+        .await
+        .map_err(|e| e.to_string())?;
     let status = handle.status().await;
     *guard = Some(handle);
     Ok(status)
@@ -4091,48 +4059,42 @@ pub async fn rotate_mobile_host_token(
 #[tauri::command]
 pub async fn list_host_schedules(
     state: State<'_, AppState>,
-) -> Result<Vec<keel_core::mobile_host::HostSchedule>, String> {
-    let guard = state.mobile_host.lock().await;
-    if let Some(ref handle) = *guard {
-        Ok(handle.runtime.list_schedules().await)
-    } else {
-        Ok(Vec::new())
+) -> Result<Vec<keel_core::mobile_host::ScheduleOverview>, String> {
+    Ok(state.keelbot.schedule_overview().await)
+}
+
+/// Adds a job, or changes the one with `id`.
+#[tauri::command]
+pub async fn save_host_schedule(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    input: keel_core::mobile_host::ScheduleInput,
+) -> Result<keel_core::mobile_host::HostSchedule, String> {
+    match id {
+        Some(id) => state.keelbot.update_schedule(&id, input).await,
+        None => state.keelbot.create_schedule(input).await,
     }
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn create_host_schedule(
+pub async fn set_host_schedule_enabled(
     state: State<'_, AppState>,
-    input: CreateHostScheduleInput,
-) -> Result<keel_core::mobile_host::HostSchedule, String> {
-    let guard = state.mobile_host.lock().await;
-    let handle = guard
-        .as_ref()
-        .ok_or_else(|| "Turn on Connect Keel Mobile first to add 24/7 schedules.".to_string())?;
-    handle
-        .runtime
-        .create_schedule(
-            input.name,
-            input.prompt,
-            input.app_preset,
-            input.workspace_path,
-            input.interval_minutes,
-            input.repeat,
-            input.next_run_at,
-            input.watch_path,
-        )
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    state
+        .keelbot
+        .set_schedule_enabled(&id, enabled)
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn delete_host_schedule(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let guard = state.mobile_host.lock().await;
-    let Some(ref handle) = *guard else {
-        return Ok(false);
-    };
-    handle
-        .runtime
+    state
+        .keelbot
         .delete_schedule(&id)
         .await
         .map_err(|e| e.to_string())
@@ -4143,13 +4105,29 @@ pub async fn trigger_host_schedule(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<String, String> {
-    let guard = state.mobile_host.lock().await;
-    let handle = guard
-        .as_ref()
-        .ok_or_else(|| "Turn on Connect Keel Mobile first.".to_string())?;
-    handle
-        .runtime
+    state
+        .keelbot
         .trigger_schedule(&id, false)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stop_host_schedule(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    Ok(state.keelbot.stop_schedule_run(&id).await)
+}
+
+/// Answers a question a job is waiting on.
+#[tauri::command]
+pub async fn respond_host_approval(
+    state: State<'_, AppState>,
+    thread_id: String,
+    approval_id: String,
+    decision: ApprovalDecision,
+) -> Result<(), String> {
+    state
+        .keelbot
+        .resolve_approval(&thread_id, &approval_id, decision)
         .await
         .map_err(|e| e.to_string())
 }
@@ -4313,7 +4291,18 @@ mod audio_prepare_pack_vram_wiring {
         let config_dir = root.join("config");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&config_dir).unwrap();
+        let config = Arc::new(Mutex::new(DesktopConfig::default()));
+        let runtime = Arc::new(Mutex::new(RuntimeManager::new(19191)));
         AppState {
+            keelbot: keel_core::mobile_host::MobileHostRuntime::new(
+                data_dir.clone(),
+                Arc::clone(&config),
+                Arc::clone(&runtime),
+                "test-host".to_string(),
+                String::new(),
+                None,
+                None,
+            ),
             images: keel_core::images::ImageService::new(&data_dir).expect("image service"),
             videos: keel_core::video::VideoService::new(&data_dir).expect("video service"),
             turn_lock: Arc::new(Mutex::new(())),
@@ -4321,8 +4310,8 @@ mod audio_prepare_pack_vram_wiring {
             data_dir,
             initial_workspace: None,
             setup_request: std::sync::Mutex::new(None),
-            config: Arc::new(Mutex::new(DesktopConfig::default())),
-            runtime: Arc::new(Mutex::new(RuntimeManager::new(19191))),
+            config,
+            runtime,
             mobile_host: Arc::new(Mutex::new(None)),
             lan_host: Arc::new(Mutex::new(LanHostManager::default())),
             approvals: Arc::new(Mutex::new(HashMap::new())),

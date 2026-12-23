@@ -32,6 +32,7 @@ pub fn version() -> &'static str {
 }
 
 pub mod images;
+pub mod job_clock;
 
 pub mod context;
 pub mod documents;

@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
 use crate::apps::AppPreset;
 use crate::compaction::ChatTurnMessage;
+use crate::job_clock::{next_daily_run, normalize_time, unattended_note};
 use crate::mcp::McpConfigFile;
 use crate::models::list_models;
 use crate::remote::load_external_api_key;
@@ -61,6 +62,7 @@ const MAX_BUFFERED_EVENTS: usize = 2000;
 const MAX_ACCEPTED_REQUESTS: usize = 32;
 const MAX_WATCH_ENTRIES: usize = 500;
 const MAX_SCHEDULE_RUNS: usize = 20;
+const MAX_RUN_SUMMARY_CHARS: usize = 4_000;
 
 fn now_epoch() -> u64 {
     SystemTime::now()
@@ -221,6 +223,9 @@ pub struct ScheduleRun {
     pub thread_id: Option<String>,
     pub status: ScheduleRunStatus,
     pub error: Option<String>,
+    /// The start of the job's answer, so a list of results needs no chat file.
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +239,14 @@ pub struct HostSchedule {
     pub workspace_path: Option<String>,
     #[serde(default = "default_interval_minutes")]
     pub interval_minutes: u64,
+    /// `HH:MM` on this computer's clock. When set, `interval_minutes` is unused.
+    #[serde(default)]
+    pub daily_at: Option<String>,
+    #[serde(default)]
+    pub weekdays_only: bool,
+    /// The user let this job search the web without asking each time.
+    #[serde(default)]
+    pub allow_web: bool,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default = "default_true")]
@@ -252,6 +265,111 @@ pub struct HostSchedule {
     pub last_status: String,
     #[serde(default)]
     pub runs: Vec<ScheduleRun>,
+}
+
+impl HostSchedule {
+    fn next_run_after(&self, now: u64) -> Result<u64> {
+        match self.daily_at.as_deref() {
+            Some(time) => next_daily_run(&chrono::Local, now, time, self.weekdays_only),
+            None => Ok(now.saturating_add(self.interval_minutes.max(1).saturating_mul(60))),
+        }
+    }
+}
+
+/// What a person chooses when adding or changing a job.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleInput {
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub app_preset: AppPreset,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default = "default_interval_minutes")]
+    pub interval_minutes: u64,
+    #[serde(default)]
+    pub daily_at: Option<String>,
+    #[serde(default)]
+    pub weekdays_only: bool,
+    #[serde(default)]
+    pub allow_web: bool,
+    #[serde(default = "default_true")]
+    pub repeat: bool,
+    #[serde(default)]
+    pub next_run_at: Option<u64>,
+    #[serde(default)]
+    pub watch_path: Option<String>,
+}
+
+impl ScheduleInput {
+    fn checked(mut self) -> Result<Self> {
+        self.name = self.name.trim().to_string();
+        self.prompt = self.prompt.trim().to_string();
+        if self.name.is_empty() || self.prompt.is_empty() {
+            bail!("Schedule name and prompt are required");
+        }
+        self.daily_at = self.daily_at.as_deref().map(normalize_time).transpose()?;
+        self.interval_minutes = self.interval_minutes.max(1);
+        self.watch_path = self.watch_path.filter(|path| !path.trim().is_empty());
+        self.workspace_path = self.workspace_path.filter(|path| !path.trim().is_empty());
+        // A page can carry instructions meant for the model. With files in
+        // reach and nobody watching, its next search could give them away.
+        if self.allow_web && self.app_preset != AppPreset::Chat {
+            bail!("A job that uses a folder has to ask before it searches the web");
+        }
+        Ok(self)
+    }
+}
+
+/// A job plus what it needs from the user right now.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduleOverview {
+    #[serde(flatten)]
+    pub schedule: HostSchedule,
+    pub pending_approvals: Vec<HostApprovalInfo>,
+    /// Drafts in the job's chat that wait for review.
+    pub pending_edits: usize,
+}
+
+/// The parts of a job that its turn needs.
+struct JobRun {
+    run_id: String,
+    watch_hash: Option<String>,
+    allow_web: bool,
+}
+
+/// Runs due jobs until dropped.
+pub struct SchedulerHandle(AbortHandle);
+
+impl Drop for SchedulerHandle {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Must be called inside a Tokio runtime.
+pub fn start_scheduler(runtime: Arc<MobileHostRuntime>) -> SchedulerHandle {
+    let task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            runtime.run_due_schedules_once().await;
+        }
+    });
+    SchedulerHandle(task.abort_handle())
+}
+
+fn run_summary(content: &str) -> Option<String> {
+    let text = content.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut summary: String = text.chars().take(MAX_RUN_SUMMARY_CHARS).collect();
+    if summary.len() < text.len() {
+        summary.push('…');
+    }
+    Some(summary)
 }
 
 fn default_interval_minutes() -> u64 {
@@ -481,6 +599,8 @@ pub struct MobileHostHandle {
     pub urls: Vec<String>,
     pub fingerprint: String,
     shutdown_tx: watch::Sender<bool>,
+    /// Set when this host also runs the jobs (`keel-desktop-cli host`).
+    _scheduler: Option<SchedulerHandle>,
 }
 
 impl MobileHostHandle {
@@ -1350,15 +1470,8 @@ impl MobileHostRuntime {
         enable_thinking: bool,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
-        self.start_thread_turn_for_schedule(
-            thread_id,
-            prompt,
-            enable_thinking,
-            None,
-            None,
-            request_id,
-        )
-        .await
+        self.start_thread_turn_for_schedule(thread_id, prompt, enable_thinking, None, request_id)
+            .await
     }
 
     async fn start_thread_turn_for_schedule(
@@ -1366,10 +1479,13 @@ impl MobileHostRuntime {
         thread_id: &str,
         prompt: String,
         enable_thinking: bool,
-        schedule_run_id: Option<String>,
-        watch_hash: Option<String>,
+        job: Option<JobRun>,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
+        let (schedule_run_id, watch_hash, web_allowed_by_job) = match job {
+            Some(job) => (Some(job.run_id), job.watch_hash, job.allow_web),
+            None => (None, None, false),
+        };
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
             bail!("Prompt must not be empty");
@@ -1484,16 +1600,30 @@ impl MobileHostRuntime {
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| ChatTurnMessage::text(&m.role, &m.content))
             .collect();
+        if schedule_run_id.is_some() {
+            // Every run starts fresh. Earlier runs would fill the context after
+            // a few weeks, and a small model repeats yesterday's answer.
+            history.drain(..history.len().saturating_sub(1));
+        }
         crate::context::push_edit_note(&session, &mut history);
 
         let workspace_root = session.active_workspace();
         let app_preset = session.app_preset;
-        let custom_instructions = if cfg.personal_context.trim().is_empty() {
+        // A job that may browse on its own gets nothing private to give away.
+        let custom_instructions = if web_allowed_by_job || cfg.personal_context.trim().is_empty() {
             cfg.custom_instructions.clone()
         } else if cfg.custom_instructions.trim().is_empty() {
             cfg.personal_context.clone()
         } else {
             format!("{}\n\n{}", cfg.custom_instructions, cfg.personal_context)
+        };
+        let custom_instructions = if schedule_run_id.is_some() {
+            let note = unattended_note(&chrono::Local::now());
+            format!("{custom_instructions}\n\n{note}")
+                .trim()
+                .to_string()
+        } else {
+            custom_instructions
         };
         let auto_apply_edits = cfg.auto_apply_edits;
         let host = Arc::clone(self);
@@ -1508,6 +1638,15 @@ impl MobileHostRuntime {
                     .map(|s| s.always_allowed.clone())
                     .unwrap_or_default()
             };
+            // Only for this run: later messages in the same chat ask again.
+            let mut lent = Vec::new();
+            if web_allowed_by_job {
+                for tool in ["web_search", "read_url"] {
+                    if allowed.insert(tool.to_string()) {
+                        lent.push(tool);
+                    }
+                }
+            }
             let resolved = host.resolve_endpoint().await;
             if resolved.is_ok() {
                 let mut guard = host.lock_turns();
@@ -1690,7 +1829,7 @@ impl MobileHostRuntime {
                     Err(error) => Err(error),
                 };
 
-            let (status, error) = {
+            let (status, error, summary) = {
                 let mut guard = host.lock_turns();
                 let Some(st) = guard
                     .get_mut(&tid)
@@ -1698,8 +1837,9 @@ impl MobileHostRuntime {
                 else {
                     return;
                 };
-                let (result, stats) = match outcome {
+                let (result, stats, summary) = match outcome {
                     Ok(out) => {
+                        let summary = run_summary(&out.content);
                         let stats = json!({
                             "prompt_tokens": out.prompt_tokens,
                             "completion_tokens": out.completion_tokens,
@@ -1721,14 +1861,17 @@ impl MobileHostRuntime {
                             fresh.updated_at = now_epoch();
                             save_session(&host.data_dir, &fresh)
                         });
-                        (saved, Some(stats))
+                        (saved, Some(stats), summary)
                     }
-                    Err(error) => (Err(error), None),
+                    Err(error) => (Err(error), None, None),
                 };
                 let (status, error) = match result {
                     Ok(()) => (ScheduleRunStatus::Done, None),
                     Err(error) => (ScheduleRunStatus::Error, Some(error.to_string())),
                 };
+                for tool in lent {
+                    allowed.remove(tool);
+                }
                 st.always_allowed = allowed;
                 st.abort = None;
                 st.schedule_run_id = None;
@@ -1747,11 +1890,11 @@ impl MobileHostRuntime {
                 // then clear the active turn.
                 st.turn_id = None;
                 st.turn_start_seq = None;
-                (status, error)
+                (status, error, summary)
             };
             if let Some(run_id) = schedule_run_id {
                 if let Err(error) = host
-                    .finish_schedule_run(&run_id, status, error, watch_hash)
+                    .finish_schedule_run(&run_id, status, error, summary, watch_hash)
                     .await
                 {
                     eprintln!("Could not save schedule run outcome: {error}");
@@ -1795,7 +1938,7 @@ impl MobileHostRuntime {
         };
         if let Some(run_id) = schedule_run_id {
             if let Err(error) = self
-                .finish_schedule_run(&run_id, ScheduleRunStatus::Stopped, None, None)
+                .finish_schedule_run(&run_id, ScheduleRunStatus::Stopped, None, None, None)
                 .await
             {
                 eprintln!("Could not save stopped schedule run: {error}");
@@ -1875,55 +2018,165 @@ impl MobileHostRuntime {
         self.schedules.lock().await.clone()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_schedule(
-        &self,
-        name: String,
-        prompt: String,
-        app_preset: AppPreset,
-        workspace_path: Option<String>,
-        interval_minutes: u64,
-        repeat: bool,
-        next_run_at: Option<u64>,
-        watch_path: Option<String>,
-    ) -> Result<HostSchedule> {
-        let clean_name = name.trim().to_string();
-        let clean_prompt = prompt.trim().to_string();
-        if clean_name.is_empty() || clean_prompt.is_empty() {
-            bail!("Schedule name and prompt are required");
-        }
-        let interval = interval_minutes.max(1);
-        let now = now_epoch();
-        let sched = HostSchedule {
+    /// Every job with what it is waiting for, for the Keelbot page.
+    pub async fn schedule_overview(&self) -> Vec<ScheduleOverview> {
+        self.list_schedules()
+            .await
+            .into_iter()
+            .map(|schedule| {
+                let thread_id = schedule.last_thread_id.as_deref();
+                let mut pending_approvals: Vec<HostApprovalInfo> = {
+                    let turns = self.lock_turns();
+                    thread_id
+                        .and_then(|id| turns.get(id))
+                        .map(|t| t.pending_approvals.values().map(|p| p.info.clone()))
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                pending_approvals.sort_by(|a, b| a.id.cmp(&b.id));
+                let pending_edits = thread_id
+                    .and_then(|id| load_session(&self.data_dir, id).ok())
+                    .map_or(0, |session| {
+                        session
+                            .staged_edits
+                            .iter()
+                            .filter(|edit| edit.status == StagedEditStatus::Pending)
+                            .count()
+                    });
+                ScheduleOverview {
+                    schedule,
+                    pending_approvals,
+                    pending_edits,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn create_schedule(&self, input: ScheduleInput) -> Result<HostSchedule> {
+        let input = input.checked()?;
+        let mut sched = HostSchedule {
             id: uuid::Uuid::new_v4().to_string(),
-            name: clean_name,
-            prompt: clean_prompt,
-            app_preset,
-            workspace_path,
-            interval_minutes: interval,
-            repeat,
+            name: input.name,
+            prompt: input.prompt,
+            app_preset: input.app_preset,
+            workspace_path: input.workspace_path,
+            interval_minutes: input.interval_minutes,
+            daily_at: input.daily_at,
+            weekdays_only: input.weekdays_only,
+            allow_web: input.allow_web,
+            repeat: input.repeat,
             enabled: true,
-            watch_path: watch_path.filter(|s| !s.trim().is_empty()),
+            watch_path: input.watch_path,
             last_watch_hash: None,
             last_run_at: None,
-            next_run_at: next_run_at.unwrap_or(now.saturating_add(interval.saturating_mul(60))),
+            next_run_at: 0,
             last_thread_id: None,
-            last_status: "idle".to_string(),
+            last_status: default_idle(),
             runs: Vec::new(),
         };
+        sched.next_run_at = match input.next_run_at {
+            Some(at) => at,
+            None => sched.next_run_after(now_epoch())?,
+        };
         let mut guard = self.schedules.lock().await;
-        guard.push(sched.clone());
-        save_schedules_to_disk(&self.data_dir, &guard)?;
+        let mut updated = guard.clone();
+        updated.push(sched.clone());
+        save_schedules_to_disk(&self.data_dir, &updated)?;
+        *guard = updated;
         Ok(sched)
     }
 
-    pub async fn delete_schedule(&self, id: &str) -> Result<bool> {
+    /// Changes one job and saves, or leaves everything as it was.
+    async fn edit_schedule(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut HostSchedule) -> Result<()>,
+    ) -> Result<HostSchedule> {
         let mut guard = self.schedules.lock().await;
-        let before = guard.len();
-        guard.retain(|s| s.id != id);
-        let removed = guard.len() != before;
+        let mut updated = guard.clone();
+        let schedule = updated
+            .iter_mut()
+            .find(|schedule| schedule.id == id)
+            .context("Schedule not found")?;
+        change(schedule)?;
+        let changed = schedule.clone();
+        save_schedules_to_disk(&self.data_dir, &updated)?;
+        *guard = updated;
+        Ok(changed)
+    }
+
+    pub async fn update_schedule(&self, id: &str, input: ScheduleInput) -> Result<HostSchedule> {
+        let input = input.checked()?;
+        self.edit_schedule(id, |schedule| {
+            // A chat belongs to one folder, so a job that moves starts a new one.
+            if schedule.app_preset != input.app_preset
+                || schedule.workspace_path != input.workspace_path
+            {
+                schedule.last_thread_id = None;
+            }
+            if schedule.watch_path != input.watch_path {
+                schedule.last_watch_hash = None;
+            }
+            schedule.name = input.name;
+            schedule.prompt = input.prompt;
+            schedule.app_preset = input.app_preset;
+            schedule.workspace_path = input.workspace_path;
+            schedule.interval_minutes = input.interval_minutes;
+            schedule.daily_at = input.daily_at;
+            schedule.weekdays_only = input.weekdays_only;
+            schedule.allow_web = input.allow_web;
+            schedule.repeat = input.repeat;
+            schedule.watch_path = input.watch_path;
+            schedule.next_run_at = match input.next_run_at {
+                Some(at) => at,
+                None => schedule.next_run_after(now_epoch())?,
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    /// Pause or resume. A resumed job waits for its next time instead of
+    /// catching up on what it missed while paused.
+    pub async fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<HostSchedule> {
+        self.edit_schedule(id, |schedule| {
+            schedule.enabled = enabled;
+            let now = now_epoch();
+            if enabled && schedule.next_run_at <= now {
+                schedule.next_run_at = schedule.next_run_after(now)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stops the run that is going on now, if there is one.
+    pub async fn stop_schedule_run(&self, id: &str) -> bool {
+        let running = self
+            .schedules
+            .lock()
+            .await
+            .iter()
+            .find(|schedule| schedule.id == id)
+            .and_then(|schedule| schedule.runs.first())
+            .filter(|run| run.status == ScheduleRunStatus::Running)
+            .and_then(|run| run.thread_id.clone());
+        match running {
+            Some(thread_id) => self.cancel_thread(&thread_id).await,
+            None => false,
+        }
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<bool> {
+        self.stop_schedule_run(id).await;
+        let mut guard = self.schedules.lock().await;
+        let mut updated = guard.clone();
+        updated.retain(|s| s.id != id);
+        let removed = updated.len() != guard.len();
         if removed {
-            save_schedules_to_disk(&self.data_dir, &guard)?;
+            save_schedules_to_disk(&self.data_dir, &updated)?;
+            *guard = updated;
         }
         Ok(removed)
     }
@@ -1933,6 +2186,7 @@ impl MobileHostRuntime {
         id: &str,
         status: ScheduleRunStatus,
         error: Option<String>,
+        summary: Option<String>,
         watch_hash: Option<String>,
     ) -> Result<()> {
         let mut guard = self.schedules.lock().await;
@@ -1949,6 +2203,7 @@ impl MobileHostRuntime {
         }
         run.status = status;
         run.error = error;
+        run.summary = summary;
         run.finished_at = Some(now_epoch());
         if index == 0 {
             schedule.last_status = status.label().to_string();
@@ -2007,8 +2262,7 @@ impl MobileHostRuntime {
             item.last_run_at = Some(now);
             item.last_status = status.label().to_string();
             if item.repeat {
-                item.next_run_at =
-                    now.saturating_add(item.interval_minutes.max(1).saturating_mul(60));
+                item.next_run_at = item.next_run_after(now)?;
             } else {
                 item.enabled = false;
             }
@@ -2021,6 +2275,7 @@ impl MobileHostRuntime {
                     thread_id: None,
                     status,
                     error: None,
+                    summary: None,
                 },
             );
             item.runs.truncate(MAX_SCHEDULE_RUNS);
@@ -2036,6 +2291,7 @@ impl MobileHostRuntime {
                 &run_id,
                 ScheduleRunStatus::Error,
                 Some(error.to_string()),
+                None,
                 None,
             )
             .await?;
@@ -2084,8 +2340,11 @@ impl MobileHostRuntime {
             &thread_id,
             sched.prompt.clone(),
             false,
-            Some(run_id.to_string()),
-            watch_hash,
+            Some(JobRun {
+                run_id: run_id.to_string(),
+                watch_hash,
+                allow_web: sched.allow_web,
+            }),
             None,
         )
         .await?;
@@ -2108,6 +2367,7 @@ impl MobileHostRuntime {
     }
 }
 
+/// Phone access and jobs in one, for a computer without the Desktop window.
 pub async fn start_mobile_host(
     bind_addr: SocketAddr,
     data_dir: PathBuf,
@@ -2116,6 +2376,27 @@ pub async fn start_mobile_host(
     override_endpoint: Option<EndpointOverride>,
     advertised_urls: Option<Vec<String>>,
     ensure_model: Option<EnsureModel>,
+) -> Result<MobileHostHandle> {
+    let host_runtime = MobileHostRuntime::new(
+        data_dir,
+        config,
+        runtime,
+        detect_host_name(),
+        String::new(),
+        override_endpoint,
+        ensure_model,
+    );
+    let mut handle =
+        serve_mobile_host(bind_addr, Arc::clone(&host_runtime), advertised_urls).await?;
+    handle._scheduler = Some(start_scheduler(host_runtime));
+    Ok(handle)
+}
+
+/// Lets paired phones reach `host_runtime`. Its jobs are run by whoever owns it.
+pub async fn serve_mobile_host(
+    bind_addr: SocketAddr,
+    host_runtime: Arc<MobileHostRuntime>,
+    advertised_urls: Option<Vec<String>>,
 ) -> Result<MobileHostHandle> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -2132,7 +2413,8 @@ pub async fn start_mobile_host(
         }
     }
 
-    let identity = load_or_create_identity(&data_dir, &sans)?;
+    let identity = load_or_create_identity(&host_runtime.data_dir, &sans)?;
+    *host_runtime.token.lock().await = identity.token.clone();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = vec![CertificateDer::from(identity.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
@@ -2142,37 +2424,7 @@ pub async fn start_mobile_host(
         .context("build TLS server configuration")?;
     let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
 
-    let host_name = detect_host_name();
-    let host_runtime = MobileHostRuntime::new(
-        data_dir,
-        config,
-        runtime,
-        host_name,
-        identity.token,
-        override_endpoint,
-        ensure_model,
-    );
-
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-    // Background 24/7 schedule ticker
-    let sched_runtime = Arc::clone(&host_runtime);
-    let mut sched_shutdown = shutdown_rx.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    sched_runtime.run_due_schedules_once().await;
-                }
-                _ = sched_shutdown.changed() => {
-                    if *sched_shutdown.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
 
     // TLS accept loop
     let server_runtime = Arc::clone(&host_runtime);
@@ -2218,6 +2470,7 @@ pub async fn start_mobile_host(
         urls,
         fingerprint: identity.fingerprint,
         shutdown_tx,
+        _scheduler: None,
     })
 }
 
@@ -2644,54 +2897,38 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         }
         ("POST", ["api", "v1", "schedules"]) => {
             let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
-            let name = payload
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let prompt = payload
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let preset: AppPreset = payload
-                .get("app_preset")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(AppPreset::Chat);
-            let workspace_path = payload
-                .get("workspace_path")
-                .and_then(Value::as_str)
-                .map(String::from);
-            let interval_minutes = payload
-                .get("interval_minutes")
-                .and_then(Value::as_u64)
-                .unwrap_or(60);
-            let repeat = payload
-                .get("repeat")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let next_run_at = payload.get("next_run_at").and_then(Value::as_u64);
-            let watch_path = payload
-                .get("watch_path")
-                .and_then(Value::as_str)
-                .map(String::from);
+            let text = |key: &str| payload.get(key).and_then(Value::as_str).map(String::from);
+            let input = ScheduleInput {
+                name: text("name").unwrap_or_default(),
+                prompt: text("prompt").unwrap_or_default(),
+                app_preset: payload
+                    .get("app_preset")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(AppPreset::Chat),
+                workspace_path: text("workspace_path"),
+                interval_minutes: payload
+                    .get("interval_minutes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(default_interval_minutes),
+                daily_at: text("daily_at"),
+                weekdays_only: payload
+                    .get("weekdays_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                // Browsing without asking is granted at the computer only.
+                allow_web: false,
+                repeat: payload
+                    .get("repeat")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                next_run_at: payload.get("next_run_at").and_then(Value::as_u64),
+                watch_path: text("watch_path"),
+            };
             let created = match rt
-                .check_phone_paths(workspace_path.as_deref(), watch_path.as_deref())
+                .check_phone_paths(input.workspace_path.as_deref(), input.watch_path.as_deref())
                 .await
             {
-                Ok(()) => {
-                    rt.create_schedule(
-                        name,
-                        prompt,
-                        preset,
-                        workspace_path,
-                        interval_minutes,
-                        repeat,
-                        next_run_at,
-                        watch_path,
-                    )
-                    .await
-                }
+                Ok(()) => rt.create_schedule(input).await,
                 Err(err) => Err(err),
             };
             match created {
@@ -2714,6 +2951,18 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     .await?;
                 }
             }
+        }
+        ("POST", ["api", "v1", "schedules", sid, "enabled"]) => {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let result = match payload.get("enabled").and_then(Value::as_bool) {
+                Some(enabled) => rt.set_schedule_enabled(sid, enabled).await,
+                None => Err(anyhow::anyhow!("`enabled` must be true or false")),
+            };
+            let (code, reason, body) = match result {
+                Ok(schedule) => (200, "OK", serde_json::to_value(schedule)?),
+                Err(err) => (400, "Bad Request", json!({ "error": err.to_string() })),
+            };
+            write_json_response(&mut write_half, code, reason, &body).await?;
         }
         ("DELETE", ["api", "v1", "schedules", sid]) => match rt.delete_schedule(sid).await {
             Ok(deleted) => {
@@ -3219,6 +3468,186 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn job(value: Value) -> ScheduleInput {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// Answers every request with `reply` and keeps the request bodies.
+    async fn recording_model(reply: &'static str) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let body = loop {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..read]);
+                    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&raw[split + 4..]) {
+                        break Some(body);
+                    }
+                };
+                let Some(body) = body else { continue };
+                log.lock().unwrap().push(body);
+                let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    async fn wait_until_done(host: &Arc<MobileHostRuntime>, runs: usize) -> HostSchedule {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let schedule = host.list_schedules().await.remove(0);
+                if schedule.runs.len() == runs
+                    && schedule.runs[0].status != ScheduleRunStatus::Running
+                {
+                    return schedule;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_due_job_runs_without_a_phone_and_each_run_starts_fresh() {
+        let dir = temp_dir("job_fresh");
+        let (base_url, seen) = recording_model("Two new invoices.").await;
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig {
+                personal_context: "My name is Private Person".to_string(),
+                ..DesktopConfig::default()
+            })),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            Some(EndpointOverride {
+                base_url,
+                model_name: "test".to_string(),
+                model_id: None,
+                api_key: None,
+            }),
+            None,
+        );
+        let created = host
+            .create_schedule(job(json!({
+                "name": "Briefing", "prompt": "What is new?", "daily_at": "8:05",
+                "allow_web": true, "next_run_at": 1
+            })))
+            .await
+            .unwrap();
+        assert_eq!(created.daily_at.as_deref(), Some("08:05"));
+
+        let _scheduler = start_scheduler(Arc::clone(&host));
+        let first = wait_until_done(&host, 1).await;
+        assert_eq!(first.runs[0].status, ScheduleRunStatus::Done);
+        assert_eq!(first.runs[0].summary.as_deref(), Some("Two new invoices."));
+        assert!(first.next_run_at > now_epoch());
+
+        let thread_id = host.trigger_schedule(&created.id, false).await.unwrap();
+        wait_until_done(&host, 2).await;
+        // The chat keeps both runs, but the model only saw the new request.
+        assert_eq!(load_session(&dir, &thread_id).unwrap().messages.len(), 4);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            let system = messages[0]["content"].as_str().unwrap();
+            assert!(system.contains("This is a scheduled job"), "{system}");
+            assert!(!system.contains("Private Person"), "{system}");
+        }
+        // The web permission belongs to the job, not to the chat it wrote in.
+        assert!(host.lock_turns()[&thread_id].always_allowed.is_empty());
+
+        // A normal message in the same chat sees everything, and is no job.
+        host.start_thread_turn(&thread_id, "Tell me more".to_string(), false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let last = seen.lock().unwrap()[2]["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(last.len(), 6);
+        let system = last[0]["content"].as_str().unwrap();
+        assert!(!system.contains("This is a scheduled job"));
+        assert!(system.contains("Private Person"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jobs_can_be_paused_changed_and_refused() {
+        let dir = temp_dir("job_edit");
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            None,
+            None,
+        );
+        for bad in [
+            json!({ "name": "x", "prompt": " " }),
+            json!({ "name": "x", "prompt": "x", "daily_at": "25:00" }),
+            // Files in reach, nobody watching, and the web: never without asking.
+            json!({ "name": "x", "prompt": "x", "app_preset": "general", "allow_web": true }),
+        ] {
+            assert!(
+                host.create_schedule(job(bad.clone())).await.is_err(),
+                "{bad}"
+            );
+        }
+        assert!(host.list_schedules().await.is_empty());
+
+        let made = host
+            .create_schedule(job(json!({ "name": "a", "prompt": "b", "next_run_at": 1 })))
+            .await
+            .unwrap();
+        host.set_schedule_enabled(&made.id, false).await.unwrap();
+        host.run_due_schedules_once().await;
+        assert!(host.list_schedules().await[0].runs.is_empty());
+        // Resuming waits for the next time; it does not catch up.
+        let resumed = host.set_schedule_enabled(&made.id, true).await.unwrap();
+        assert!(resumed.next_run_at > now_epoch());
+
+        host.update_schedule(
+            &made.id,
+            job(json!({ "name": "New name", "prompt": "b", "daily_at": "06:30", "weekdays_only": true })),
+        )
+        .await
+        .unwrap();
+        let saved = load_schedules_from_disk(&dir);
+        assert_eq!(saved[0].name, "New name");
+        assert_eq!(saved[0].daily_at.as_deref(), Some("06:30"));
+        assert!(saved[0].weekdays_only);
+        assert!(host.set_schedule_enabled("missing", true).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn schedule_history_distinguishes_start_failure_and_restart() {
         let dir = temp_dir("schedule_recovery");
@@ -3235,16 +3664,9 @@ mod tests {
         };
         let host = make_host();
         let schedule = host
-            .create_schedule(
-                "Local notes".to_string(),
-                "Summarize".to_string(),
-                AppPreset::Chat,
-                None,
-                5,
-                true,
-                None,
-                None,
-            )
+            .create_schedule(job(json!({
+                "name": "Local notes", "prompt": "Summarize", "interval_minutes": 5
+            })))
             .await
             .unwrap();
         assert!(host.trigger_schedule(&schedule.id, false).await.is_err());

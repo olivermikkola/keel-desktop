@@ -12,6 +12,7 @@ path = "src/bin/keel_desktop_cli.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 csv = "1"
 flate2 = "1"
 pdf-extract = "0.12"
@@ -43,4 +44,5 @@ rust_xlsxwriter = "0.107"
 libc = "0.2"
 
 [dev-dependencies]
+chrono-tz = "0.10"
 tokio = { version = "1", features = ["full", "test-util"] }
