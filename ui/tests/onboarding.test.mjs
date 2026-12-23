@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantStatus, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatMeasuredSpeed, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
+import { assistantStatus, billingNote, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatMeasuredSpeed, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
 
 const MB = 1024 * 1024;
 
@@ -217,4 +217,10 @@ test("settings don't claim where an external server runs the model", () => {
   assert.doesNotMatch(note, /runs on the processor/);
   assert.match(externalRunWhereNote("<b>x</b>"), /&lt;b&gt;/);
   assert.match(externalRunWhereNote(""), /your own AI app/);
+});
+
+test("a model server on this computer is never described as billed", () => {
+  assert.equal(billingNote("http://127.0.0.1:20129/v1"), "");
+  assert.equal(billingNote("http://localhost:11434/v1"), "");
+  assert.match(billingNote("https://models.example.com/v1"), /Billed by that provider/);
 });

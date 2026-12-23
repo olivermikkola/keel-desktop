@@ -277,6 +277,13 @@ export function serverDataNotice(address) {
     : "Keel sends prompts and relevant files to the model server on this computer.";
 }
 
+/** Only a server elsewhere can cost money; one on this computer never bills. */
+export function billingNote(address) {
+  return isRemoteModelServer(address)
+    ? "Billed by that provider on your own key. Keel does not see or track your spending."
+    : "";
+}
+
 export function assistantStatus({ runtime, waking, setup }) {
   if (setup?.busy) return { key: "setup", label: `Setting up… ${Math.round((setup.fraction || 0) * 100)}%` };
   if (setup?.paused) return { key: "paused", label: "Download paused" };
