@@ -25,6 +25,7 @@ import {
   modelFitLabel,
   normalizeAppearance,
   parseDiffLines,
+  chatsToOpen,
   pickInitialSession,
   upsertStagedEdit,
   reduceSubagentEvent,
@@ -222,6 +223,18 @@ test("picks initial session matching startup workspace when provided", () => {
   assert.equal(pickInitialSession(sessions, null), "recent-other");
   assert.equal(pickInitialSession(sessions, "/target"), "ws-work");
   assert.equal(pickInitialSession(sessions, "/new-folder"), null);
+});
+
+test("Keel does not open a Keelbot job's chat by itself", () => {
+  const sessions = [
+    { id: "job", title: "Renamed", scheduled: true, app_preset: "general", workspace_path: "/reports" },
+    { id: "old-job", title: "Scheduled: Folder check", app_preset: "general", workspace_path: "/reports" },
+    { id: "mine", title: "Scheduled maintenance", app_preset: "general", workspace_path: "/target" },
+  ];
+  assert.deepEqual(chatsToOpen(sessions).map((s) => s.id), ["mine"]);
+  assert.equal(pickInitialSession(sessions, null), "mine");
+  assert.equal(pickInitialSession(sessions, "/reports"), null);
+  assert.deepEqual(chatsToOpen(undefined), []);
 });
 
 test("preserves speed and token counts in live telemetry status line", () => {

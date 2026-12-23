@@ -43,6 +43,7 @@ import {
   formatBytes,
   formatContextMeter,
   formatLiveTelemetry,
+  chatsToOpen,
   pickInitialSession,
   upsertStagedEdit,
   formatRelativeTime,
@@ -244,7 +245,7 @@ const everyday = createEveryday({
     const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : kind === "md" ? "docs" : "general";
     const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
     const existing = (appState.bootstrap?.sessions || []).find((session) => session.id === item.conversation_id)
-      || (appState.bootstrap?.sessions || []).find((session) =>
+      || chatsToOpen(appState.bootstrap?.sessions).find((session) =>
         session.workspace_path === item.workspace_path && modeForPreset(session.app_preset) === "work",
       );
     if (existing) await loadSession(existing.id);
@@ -526,7 +527,7 @@ async function setActiveView(view) {
     const currentPreset = appState.session?.app_preset;
     const returningFromWorkSubApp = view === "work" && appState.activeView === "work" && currentPreset && currentPreset !== "general";
     if (modeForPreset(currentPreset) !== view || returningFromWorkSubApp) {
-      const recent = appState.bootstrap.sessions.find((s) =>
+      const recent = chatsToOpen(appState.bootstrap.sessions).find((s) =>
         returningFromWorkSubApp
           ? s.app_preset === "general" && (s.project_id || null) === appState.activeProjectId
           : modeForPreset(s.app_preset) === view && (s.project_id || null) === appState.activeProjectId,
@@ -1057,7 +1058,7 @@ function renderSidebar() {
     appState.activeProjectId = button.dataset.project || null; appState.searchResults = null;
     const searchInput = document.getElementById("thread-search");
     if (searchInput) searchInput.value = "";
-    const recent = b.sessions.find((session) => (session.project_id || null) === appState.activeProjectId);
+    const recent = chatsToOpen(b.sessions).find((session) => (session.project_id || null) === appState.activeProjectId);
     if (recent) await loadSession(recent.id);
     else {
       const project = b.projects?.find((p) => p.id === appState.activeProjectId);

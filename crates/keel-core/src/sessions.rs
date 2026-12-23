@@ -207,6 +207,9 @@ pub struct ChatSession {
     /// [`crate::accounts`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<crate::accounts::Account>,
+    /// Made by a timed Keelbot job, so Chat and Work don't open it by themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled: bool,
 }
 
 impl ChatSession {
@@ -258,6 +261,8 @@ pub struct SessionSummary {
     pub latest_reply_status: Option<String>,
     #[serde(default)]
     pub pending_edits: usize,
+    #[serde(default)]
+    pub scheduled: bool,
 }
 
 impl From<ChatSession> for SessionSummary {
@@ -284,6 +289,7 @@ impl From<ChatSession> for SessionSummary {
             updated_at: session.updated_at,
             latest_reply_status,
             pending_edits,
+            scheduled: session.scheduled,
         }
     }
 }
@@ -418,6 +424,8 @@ struct SessionIndexEntry {
     latest_reply_status: Option<String>,
     #[serde(default)]
     pending_edits: usize,
+    #[serde(default)]
+    scheduled: bool,
     mtime_nanos: u64,
     size: u64,
     /// Lowercased message text and attachment names (never image pixels).
@@ -437,6 +445,7 @@ impl SessionIndexEntry {
             updated_at: self.updated_at,
             latest_reply_status: self.latest_reply_status.clone(),
             pending_edits: self.pending_edits,
+            scheduled: self.scheduled,
         }
     }
 }
@@ -527,6 +536,7 @@ fn index_entry(session: ChatSession, mtime_nanos: u64, size: u64) -> SessionInde
         updated_at: summary.updated_at,
         latest_reply_status: summary.latest_reply_status,
         pending_edits: summary.pending_edits,
+        scheduled: summary.scheduled,
         mtime_nanos,
         size,
         search_text,
@@ -798,6 +808,7 @@ mod tests {
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
             accounts: Vec::new(),
+            scheduled: false,
         };
         save_session(&dir, &sess).unwrap();
         let list = list_sessions(&dir);
@@ -835,6 +846,7 @@ mod tests {
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
             accounts: Vec::new(),
+            scheduled: false,
         };
         save_session(&dir, &session).unwrap();
         let first = list_sessions(&dir);
@@ -896,6 +908,7 @@ mod tests {
                     allowed_tools: Vec::new(),
                     allowed_tools_workspace: None,
                     accounts: Vec::new(),
+                    scheduled: false,
                 }
             };
         save_session(

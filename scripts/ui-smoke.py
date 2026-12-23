@@ -368,6 +368,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  }
  return structuredClone(result);
 }}};
+window.__test.sessions = sessions;
 })();'''
 
 
@@ -684,6 +685,25 @@ async def github_account(browser, port):
     await mail.get_by_text('me@example.com · reading only', exact=True).wait_for()
     await card.get_by_role('button', name='Disconnect').click()
     await card.locator('#github-key').wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
+async def job_chats_stay_closed(browser, port):
+    """Work opens your own newest chat, never the one a Keelbot job just wrote."""
+    page = await new_page(browser, port)
+    await page.locator('[data-view=work]').click()
+    await page.evaluate("""() => window.__test.sessions.unshift({id:'job', title:'Scheduled: Folder check', scheduled:true,
+      app_preset:'general', workspace_path:'/test/reports', project_id:null, pinned:false, message_count:1, staged_edits:[],
+      messages:[{id:'j1', role:'assistant', content:'What the job read', status:'done'}], updated_at:Date.now()/1000})""")
+    await page.locator('[data-view=home]').click()
+    await page.locator('[data-view=chat]').click()
+    await page.locator('[data-view=work]').click()
+    await page.wait_for_function("document.querySelector('#sessions-list .recent-item')")
+    await page.wait_for_timeout(300)
+    assert await page.get_by_text('What the job read', exact=True).count() == 0, 'Work opened the job chat'
+    # A click in the list still opens it.
+    await page.locator('#sessions-list').get_by_text('Scheduled: Folder check').click()
+    await page.get_by_text('What the job read', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -1210,6 +1230,7 @@ async def main(port):
         await first_run(browser, port)
         await second_launch(browser, port)
         await side_panel(browser, port)
+        await job_chats_stay_closed(browser, port)
         await home_activity(browser, port)
         await keelbot_jobs(browser, port)
         await github_account(browser, port)
