@@ -2543,6 +2543,7 @@ async function loadViewerContent() {
       }
       renderViewer(els.viewerContent, appState.viewerFile, content, {
         onFixPage: askToFixPage,
+        onPrint: (sideways) => invoke("prepare_print", { sideways }).catch(() => {}),
         onExportHtml: async (name, html) => {
           try {
             const saved = await invoke("export_html_file", { fileName: name, html });

@@ -2462,6 +2462,7 @@ version = "0.8.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "gtk",
  "keel-core",
  "minisign-verify",
  "reqwest 0.12.28",
@@ -2477,6 +2478,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "uuid",
+ "webkit2gtk",
 ]
 
 [[package]]

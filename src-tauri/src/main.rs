@@ -3,6 +3,7 @@
 mod arena;
 mod commands;
 mod document_check;
+mod printing;
 mod productivity;
 mod updater;
 
@@ -394,6 +395,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let window_config = Arc::clone(&config_for_setup);
+            printing::watch_print_dialog(app.handle());
             if !ui_smoke {
                 // A model download that a quit interrupted picks up where it
                 // stopped instead of starting over from zero bytes.
@@ -502,6 +504,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
+            printing::prepare_print,
             arena::pick_arena_results_file,
             arena::open_arena_compare,
             productivity::pick_documents,

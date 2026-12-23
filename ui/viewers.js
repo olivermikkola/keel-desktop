@@ -75,9 +75,31 @@ const CODE_EXTENSIONS = new Set([
   "c", "cc", "cpp", "h", "hpp", "go", "java", "kt", "swift", "rb", "php",
 ]);
 
-function injectPrintBridge(html) {
-  const bridge =
-    `<script>window.addEventListener("message",function(e){if(e.source===parent&&e.data&&e.data.keelPrint){window.print();}});</script>`;
+/** A presentation: at least two elements with the class "slide". Photo Slides bring their own print layout. */
+export function isSlideDeck(html = "") {
+  if (/class="slide (?:photo|screenshot)/.test(html)) return false;
+  return (html.match(/<[a-z][^>]*\sclass=["'](?:[^"']*\s)?slide(?:\s[^"']*)?["']/gi) || []).length > 1;
+}
+
+/*
+ * One slide fills one sideways page. Decks place slides on top of each other
+ * and hide all but one, and each deck does that its own way, so the parents are
+ * reset too. The shape follows the paper's width: print heights such as 100vh
+ * and 210mm do not match the page in WebKitGTK and gave an empty page after
+ * every slide.
+ */
+const SLIDE_PRINT_CSS = `
+<style>@media print{@page{size:A4 landscape;margin:0}
+html.keel-slides,html.keel-slides body{margin:0!important;padding:0!important;width:auto!important;height:auto!important;min-height:0!important;overflow:visible!important;display:block!important}
+html.keel-slides *:has(.slide){position:static!important;display:block!important;height:auto!important;max-height:none!important;width:auto!important;max-width:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important}
+html.keel-slides .slide{position:relative!important;inset:auto!important;transform:none!important;opacity:1!important;visibility:visible!important;display:var(--keel-slide-display,block)!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;height:auto!important;aspect-ratio:1.42!important;min-height:auto!important;max-height:none!important;margin:0!important;break-after:page!important;break-inside:avoid!important}
+html.keel-slides .slide:last-of-type{break-after:auto!important}}</style>
+`;
+
+export function injectPrintBridge(html) {
+  const bridge = isSlideDeck(html)
+    ? `${SLIDE_PRINT_CSS}<script>window.addEventListener("message",function(e){if(e.source!==parent||!e.data||!e.data.keelPrint)return;var s=[].slice.call(document.querySelectorAll(".slide"));var on=s.map(function(n){return getComputedStyle(n).display}).find(function(d){return d!=="none"});document.documentElement.style.setProperty("--keel-slide-display",on||"block");document.documentElement.classList.add("keel-slides");window.print();});</script>`
+    : `<script>window.addEventListener("message",function(e){if(e.source===parent&&e.data&&e.data.keelPrint){window.print();}});</script>`;
   const idx = html.toLowerCase().lastIndexOf("</body>");
   if (idx >= 0) {
     return `${html.slice(0, idx)}${bridge}${html.slice(idx)}`;
@@ -204,7 +226,7 @@ export function renderWorkbook(container, sheets) {
   show(Math.max(0, sheets.findIndex((sheet) => !sheet.hidden && sheet.rows.length)));
 }
 
-export function renderViewer(container, fileName, content, { onExportHtml, onFixPage, draft = false } = {}) {
+export function renderViewer(container, fileName, content, { onExportHtml, onFixPage, onPrint, draft = false } = {}) {
   if (!fileName) {
     container.innerHTML = `<div class="viewer-empty">No previewable file found in this workspace yet. Ask Keel to create one, or pick a file from the dropdown above.</div>`;
     return;
@@ -241,8 +263,9 @@ export function renderViewer(container, fileName, content, { onExportHtml, onFix
     const frame = document.createElement("iframe");
     frame.className = "viewer-iframe";
     frame.setAttribute("sandbox", "allow-scripts allow-modals");
-    printBtn.addEventListener("click", () => {
+    printBtn.addEventListener("click", async () => {
       try {
+        await onPrint?.(isSlideDeck(content));
         frame.contentWindow?.postMessage({ keelPrint: true }, "*");
       } catch {
         // Fallback if iframe is not ready.
