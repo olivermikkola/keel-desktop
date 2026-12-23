@@ -11,6 +11,7 @@ pub mod eval_cases;
 pub mod firewall;
 pub mod formulas;
 pub mod github;
+pub mod gmail;
 pub mod guard;
 pub mod hardware;
 pub mod harnesses;

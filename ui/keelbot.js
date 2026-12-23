@@ -3,7 +3,16 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 const MAX_RESULTS = 8;
 const DAY = 24 * 60 * 60;
 
-/** Ready-made jobs. All but the GitHub one work without an account. */
+/** What a job may use when it reads accounts, and how to say it. */
+const READS = {
+  gmail: { accounts: ["gmail"], option: "Gmail, reading only", place: "Reads Gmail", what: "your mail" },
+  github: { accounts: ["github"], option: "GitHub, reading only", place: "Reads GitHub", what: "your issues, pull requests and check results" },
+  gmail_github: { accounts: ["gmail", "github"], option: "Gmail and GitHub, reading only", place: "Reads Gmail and GitHub", what: "your mail, issues, pull requests and check results" },
+};
+const TITLES = { gmail: "Gmail", github: "GitHub" };
+const readsOf = (job) => Object.keys(READS).find((key) => job.accounts?.length && READS[key].accounts.length === job.accounts.length && READS[key].accounts.every((id) => job.accounts.includes(id)));
+
+/** Ready-made jobs. The mail and GitHub ones need an account. */
 export const JOB_IDEAS = [
   {
     title: "Morning news",
@@ -19,6 +28,11 @@ export const JOB_IDEAS = [
     title: "End-of-day summary",
     summary: "Turns your notes into a short report",
     job: { name: "Work summary", prompt: "Read the notes in this folder and write a short summary: what was done, what is open, and what comes next.", where: "folder", when: "weekdays", time: "16:00" },
+  },
+  {
+    title: "Mail check",
+    summary: "Who is waiting for an answer from you",
+    job: { name: "Mail check", prompt: "Look at my unread mail from the last day. Read the ones that seem to need something from me. Tell me who needs an answer and by when. Leave out advertising.", where: "gmail", when: "weekdays", time: "08:05" },
   },
   {
     title: "GitHub check",
@@ -105,7 +119,7 @@ export function jobInput(form) {
       app_preset: form.where === "folder" ? "general" : "chat",
       workspace_path: form.where === "folder" ? form.folder : null,
       allow_web: form.where === "web",
-      accounts: form.where === "github" ? ["github"] : [],
+      accounts: READS[form.where]?.accounts || [],
       daily_at,
       weekdays_only: form.when === "weekdays",
       interval_minutes: form.when === "hours" ? hours * 60 : 1440,
@@ -119,7 +133,7 @@ export function formFromJob(job) {
   return {
     name: job.name,
     prompt: job.prompt,
-    where: job.accounts?.length ? "github" : job.workspace_path ? "folder" : job.allow_web ? "web" : "none",
+    where: readsOf(job) || (job.workspace_path ? "folder" : job.allow_web ? "web" : "none"),
     folder: job.workspace_path || "",
     when: job.daily_at ? (job.weekdays_only ? "weekdays" : "daily") : "hours",
     time: job.daily_at || "08:05",
@@ -175,7 +189,7 @@ const renderInline = (text) => escapeHtml(String(text || "")).replace(/`([^`]+)`
 function jobHtml(job) {
   const id = escapeHtml(job.id);
   const running = isRunning(job);
-  const place = job.accounts?.length ? "Reads GitHub" : job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files";
+  const place = READS[readsOf(job)]?.place || (job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files");
   const next = running ? "Running now" : job.enabled ? `Next ${clockLabel(job.next_run_at)}` : "Paused";
   return `
     <li class="home-run ${job.enabled ? "" : "keelbot-paused"}">
@@ -191,7 +205,9 @@ function jobHtml(job) {
     </li>`;
 }
 
-function formHtml(form, editing, github) {
+function formHtml(form, editing, connected) {
+  const reads = READS[form.where];
+  const missing = reads?.accounts.find((id) => !connected.includes(id));
   const option = (value, label, current) => `<option value="${value}" ${value === current ? "selected" : ""}>${label}</option>`;
   return `
     <form class="keelbot-form" id="keelbot-form">
@@ -207,7 +223,7 @@ function formHtml(form, editing, github) {
           ? `<label>Hours between runs<input class="input" name="hours" type="number" min="1" max="168" value="${escapeHtml(String(form.hours))}" /></label>`
           : `<label>Time<input class="input" name="time" inputmode="numeric" placeholder="08:05" value="${escapeHtml(form.time)}" /></label>`}
         <label>Can use
-          <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${option("github", "GitHub, reading only", form.where)}${option("none", "Nothing else", form.where)}</select></label>
+          <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${Object.entries(READS).map(([key, item]) => option(key, item.option, form.where)).join("")}${option("none", "Nothing else", form.where)}</select></label>
       </div>
       ${form.where === "folder" ? `
         <div class="row home-actions">
@@ -216,9 +232,9 @@ function formHtml(form, editing, github) {
         </div>
         <p class="muted">Keelbot reads the files here. New or changed files wait as drafts until you approve them.</p>` : ""}
       ${form.where === "web" ? '<p class="muted">Keelbot searches and reads public pages for this job without asking. It cannot see your files or your saved personal details.</p>' : ""}
-      ${form.where === "github" ? `
-        <p class="muted">Keelbot can read your issues, pull requests and check results. It cannot change them. Because strangers can write there too, this job and its chat get no web, files or other tools, and other links are left out of the answer.</p>
-        ${github ? "" : '<div class="row home-actions"><span class="grow">GitHub is not connected yet.</span><button type="button" class="btn btn-sm" id="keelbot-connect">Connect GitHub</button></div>'}` : ""}
+      ${reads ? `
+        <p class="muted">Keelbot can read ${reads.what}. It cannot change or send anything. Because strangers can write there too, this job and its chat get no web, files or other tools, and links are left out of the answer.</p>
+        ${missing ? `<div class="row home-actions"><span class="grow">${TITLES[missing]} is not connected yet.</span><button type="button" class="btn btn-sm" id="keelbot-connect">Connect ${TITLES[missing]}</button></div>` : ""}` : ""}
       <p class="keelbot-form-error" role="alert"></p>
       <div class="row home-actions">
         <button type="submit" class="btn btn-primary">${editing ? "Save changes" : "Add job"}</button>
@@ -237,7 +253,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
   let editingId = null;
   let drawn = "";
   let known = null;
-  let github = null;
+  let connected = [];
   const opened = new Map();
   const seenKey = "keel_keelbot_seen";
   const seenAt = () => { try { return Number(localStorage.getItem(seenKey)) || 0; } catch { return 0; } };
@@ -284,11 +300,11 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
     await refresh().catch(() => {});
   }
 
-  async function checkGithub() {
+  async function checkAccounts() {
     const accounts = await invoke("list_accounts").catch(() => []);
-    const name = accounts.find((item) => item.account === "github")?.name || null;
-    if (name === github) return;
-    github = name;
+    const now = accounts.filter((item) => item.name).map((item) => item.account);
+    if (now.join() === connected.join()) return;
+    connected = now;
     if (form) { readForm(); draw(true); }
   }
 
@@ -327,7 +343,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
         <button type="button" class="btn btn-primary" id="keelbot-new">New job</button>
       </div>
       <p class="muted keelbot-intro">Give Keelbot a job and a time. It does the work with the AI on this computer and leaves the result here.</p>
-      ${form ? formHtml(form, !!editingId, github) : ""}${ideas}${live}`;
+      ${form ? formHtml(form, !!editingId, connected) : ""}${ideas}${live}`;
     bind();
     if (active) {
       const field = container.querySelector(`[name="${active}"]`);
@@ -372,7 +388,8 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
       const { input, error } = jobInput(form);
       const problem = node.querySelector(".keelbot-form-error");
       if (error) { problem.textContent = error; return; }
-      if (input.accounts.length && !github) { problem.textContent = "Connect GitHub first."; return; }
+      const missing = input.accounts.find((id) => !connected.includes(id));
+      if (missing) { problem.textContent = `Connect ${TITLES[missing]} first.`; return; }
       const button = node.querySelector("[type=submit]");
       button.disabled = true;
       try {
@@ -389,7 +406,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
   }
 
   return {
-    render() { markSeen(); draw(); checkGithub(); return refresh(); },
+    render() { markSeen(); draw(); checkAccounts(); return refresh(); },
     start() {
       const check = () => refresh().catch(() => {});
       check();

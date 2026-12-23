@@ -4079,12 +4079,29 @@ pub async fn connect_github(
     Ok(keel_core::accounts::statuses(&state.data_dir))
 }
 
+/// Opens Google's sign-in page and waits until the user has answered there.
+#[tauri::command]
+pub async fn connect_gmail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_file: String,
+) -> Result<Vec<keel_core::accounts::AccountStatus>, String> {
+    keel_core::accounts::connect_gmail(&state.data_dir, &client_file, |page| {
+        crate::productivity::open_with_desktop(&app, page).map_err(anyhow::Error::msg)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(keel_core::accounts::statuses(&state.data_dir))
+}
+
 #[tauri::command]
 pub async fn disconnect_account(
     state: State<'_, AppState>,
     account: keel_core::accounts::Account,
 ) -> Result<Vec<keel_core::accounts::AccountStatus>, String> {
-    keel_core::accounts::disconnect(&state.data_dir, account).map_err(|e| e.to_string())?;
+    keel_core::accounts::disconnect(&state.data_dir, account)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(keel_core::accounts::statuses(&state.data_dir))
 }
 

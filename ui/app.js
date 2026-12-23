@@ -3413,6 +3413,7 @@ function renderConnectorsWorkspace() {
         <div style="font-size:12.5px;color:var(--muted)">Keel can read and analyse the CSV and Excel files in your folder.</div>
       </div>
 
+      <div class="card account-card" id="gmail-card"></div>
       <div class="card account-card" id="github-card"></div>
 
       ${trustBannerHtml}
@@ -3439,7 +3440,7 @@ function renderConnectorsWorkspace() {
     </div>
   `;
 
-  renderAccounts({ invoke, card: document.getElementById("github-card"), toast: showToast });
+  renderAccounts({ invoke, cards: { gmail: document.getElementById("gmail-card"), github: document.getElementById("github-card") }, toast: showToast });
   document.getElementById("conn-pick-ws").onclick = () => els.workspacePillBtn.click();
   const trustBtn = document.getElementById("mcp-trust-ws-btn");
   if (trustBtn) {
