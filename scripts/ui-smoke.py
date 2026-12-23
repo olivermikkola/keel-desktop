@@ -376,6 +376,17 @@ async def new_page(browser, port, **options):
     await page.goto(f'http://127.0.0.1:{port}')
     return page
 
+async def click_until(button, worked):
+    """Click again if nothing happened. For a moment after a preview frame
+    appears or moves, the browser still sends clicks to its old place."""
+    for _ in range(5):
+        await button.click()
+        for _ in range(10):
+            if await worked():
+                return
+            await asyncio.sleep(0.1)
+    raise AssertionError('five clicks had no effect')
+
 async def open_apps_at_minimum_size(browser, port):
     page = await new_page(browser, port)
     await page.set_viewport_size({'width': 880, 'height': 600})
@@ -478,8 +489,8 @@ async def first_run(browser, port):
     await page.get_by_role('button', name='Save page', exact=True).wait_for()
     draft = page.frame_locator('.viewer-iframe')
     await draft.get_by_role('heading', name='Moon Bean', exact=True).wait_for()
-    await draft.get_by_role('button', name='Open', exact=True).click()
-    await draft.get_by_role('button', name='Sold out', exact=True).wait_for()
+    await click_until(draft.get_by_role('button', name='Open', exact=True),
+                      draft.get_by_role('button', name='Sold out', exact=True).is_visible)
     assert await page.get_by_role('button', name='Export HTML', exact=True).count() == 0
     assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='apply_staged_edit_cmd')")
     await page.screenshot(path=str(OUTPUT / 'first-run-interactive-draft.png'))
@@ -492,7 +503,8 @@ async def first_run(browser, port):
     await page.locator('#prompt-input').fill('Make a broken page')
     await page.locator('#send-btn').click()
     await draft.get_by_role('heading', name='Bad Bean', exact=True).wait_for()
-    await page.locator('.page-error-bar').get_by_role('button', name='Ask Keel to fix it', exact=True).click()
+    await click_until(page.locator('.page-error-bar').get_by_role('button', name='Ask Keel to fix it', exact=True),
+                      page.locator('#prompt-input').input_value)
     asked = await page.locator('#prompt-input').input_value()
     assert 'index.html' in asked and 'null' in asked, asked
     sent = await page.evaluate("window.__test.calls.filter(c=>c.cmd==='send_message').length")
