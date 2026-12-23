@@ -1802,8 +1802,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn whisper_cpp_uses_downloaded_pack_weights_when_model_omitted() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("whisper-pack-weights");
         let weights = pack_dir(&dir, WHISPER_TINY_Q5_PACK_ID).join(WHISPER_TINY_Q5_FILE);
         fs::create_dir_all(weights.parent().unwrap()).unwrap();
@@ -1814,12 +1812,12 @@ mod tests {
         )
         .unwrap();
 
-        let script = dir.join("fake-whisper.sh");
         // argv: command -m <model> -f <audio> → $2 is model
-        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n").unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        let script = write_fake_script(
+            &dir,
+            "fake-whisper.sh",
+            "#!/bin/sh\nprintf '%s\\n' \"$2\"\n",
+        );
 
         // Register without model — run_stt should pick pack weights.
         let config = AudioRunnerConfig {
@@ -2051,15 +2049,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_local_runner_and_run_stt() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("stt-runner");
         mark_audio_pack_installed(&dir, DEMO_STT_PACK_ID).unwrap();
-        let script = dir.join("fake-stt.sh");
-        fs::write(&script, "#!/bin/sh\nprintf 'hello from stt\\n'\n").unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        let script = write_fake_script(
+            &dir,
+            "fake-stt.sh",
+            "#!/bin/sh\nprintf 'hello from stt\\n'\n",
+        );
 
         let pack =
             register_audio_pack_runner(&dir, "stt-whisper-base", script.to_str().unwrap(), &[])
@@ -2083,19 +2079,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_local_runner_and_run_tts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("tts-runner");
-        let script = dir.join("fake-tts.sh");
         // Write output file for --output path (args: --text X --output Y).
-        fs::write(
-            &script,
+        let script = write_fake_script(
+            &dir,
+            "fake-tts.sh",
             "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n: \"${out:?}\"\nprintf 'wav' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
 
         let pack = register_audio_pack_runner(&dir, "tts-local-en", script.to_str().unwrap(), &[])
             .unwrap();
@@ -2291,22 +2281,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_piper_runner_and_run_tts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("piper-runner");
         let model = dir.join("voice.onnx");
         fs::write(&model, b"not-real-onnx").unwrap();
         fs::write(format!("{}.json", model.display()), b"{\"audio\":{}}").unwrap();
-        let script = dir.join("fake-piper.sh");
         // Read stdin, require --model / -f, write a tiny wav to output.
-        fs::write(
-            &script,
+        let script = write_fake_script(
+            &dir,
+            "fake-piper.sh",
             "#!/bin/sh\nmodel=\"\"\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--model\" ]; then model=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"-f\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$model\" ] && [ -n \"$out\" ] || exit 2\ncat >/dev/null\nprintf 'RIFFPIPE' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
 
         let pack = register_piper_runner(
             &dir,
@@ -2330,8 +2314,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn piper_uses_downloaded_pack_weights_when_model_omitted() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("piper-pack-weights");
         let pack_path = pack_dir(&dir, PIPER_EN_KUSAL_Q8_PACK_ID);
         let weights = pack_path.join(PIPER_EN_KUSAL_Q8_FILE);
@@ -2344,15 +2326,11 @@ mod tests {
         .unwrap();
         fs::write(pack_path.join(INSTALLED_MARKER), b"checksummed\n").unwrap();
 
-        let script = dir.join("fake-piper.sh");
-        fs::write(
-            &script,
+        let script = write_fake_script(
+            &dir,
+            "fake-piper.sh",
             "#!/bin/sh\n# print model path then write output\nmodel=\"\"\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--model\" ]; then model=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"-f\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncat >/dev/null\nprintf '%s' \"$model\" > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
 
         let config = AudioRunnerConfig {
             command: script.to_str().unwrap().into(),
@@ -2520,21 +2498,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_whisper_cpp_runner_and_run_stt() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("whisper-runner");
         let model = dir.join("ggml-base.bin");
         fs::write(&model, b"not-real-weights").unwrap();
-        let script = dir.join("fake-whisper.sh");
-        // Echo argv so the test can prove -m / -f contract, then print transcript.
-        fs::write(
-            &script,
+        let script = write_fake_script(
+            &dir,
+            "fake-whisper.sh",
             "#!/bin/sh\n# fake whisper-cli: require -m and -f then print transcript\nmodel=\"\"\nfile=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-m\" ]; then model=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"-f\" ]; then file=\"$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$model\" ] && [ -n \"$file\" ] || exit 2\nprintf 'whisper ok\\n'\n",
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
 
         let pack = register_whisper_cpp_runner(
             &dir,
@@ -2749,21 +2720,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn audio_cpp_tts_runs_fake_binary_and_persists_artifact() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile_dir("audiocpp-run");
         let model = dir.join("qwen3-tts.gguf");
         fs::write(&model, b"GGUF").unwrap();
-        let fake_cli = dir.join("fake-audiocpp.sh");
         // Write a minimal valid WAV header to whichever arg follows --out
-        fs::write(
-            &fake_cli,
+        let fake_cli = write_fake_script(
+            &dir,
+            "fake-audiocpp.sh",
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then OUT=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf 'RIFF\\0\\0\\0\\0WAVE' > \"$OUT\"\n",
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_cli, perms).unwrap();
+        );
 
         register_audio_cpp_runner(
             &dir,
@@ -2795,5 +2760,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Writes an executable script that can be started right away.
+    ///
+    /// Had this process opened the script for writing, a program started by
+    /// another test at that moment would inherit the open file, and running the
+    /// script would fail with "Text file busy". So `cp` makes the final file.
+    #[cfg(unix)]
+    fn write_fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let draft = dir.join(format!("{name}.draft"));
+        let script = dir.join(name);
+        fs::write(&draft, body).unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+        let copied = crate::appimage::std_command("cp")
+            .arg(&draft)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        script
     }
 }
