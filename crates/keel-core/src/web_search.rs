@@ -3,11 +3,15 @@
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_QUERY_CHARS: usize = 300;
 const MAX_RESULT_CHARS: usize = 6_000;
 const MAX_ORGANIC: usize = 5;
+/// Keeps five long results inside `MAX_RESULT_CHARS`.
+const MAX_EXCERPT_CHARS: usize = 900;
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 const USER_AGENT: &str = concat!(
     "KeelDesktop/",
@@ -15,6 +19,8 @@ const USER_AGENT: &str = concat!(
     " (local assistant; +https://github.com/olivermikkola/keel-desktop)"
 );
 
+/// Exa's free search refuses some IPv6 connections, so this client uses IPv4.
+/// It follows no redirects: a Brave key must reach Brave only.
 fn search_http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
@@ -23,7 +29,8 @@ fn search_http_client() -> Result<&'static reqwest::Client> {
     let built = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .user_agent(USER_AGENT)
         .build()?;
     Ok(CLIENT.get_or_init(|| built))
@@ -165,12 +172,120 @@ pub async fn read_url_with_client(client: &reqwest::Client, url: &str) -> Result
     Ok(format!("Content from {}:\n\n{}", parsed, body))
 }
 
-/// Search the public web for `query` and return a bounded text summary for the model.
-pub async fn web_search(query: &str) -> Result<String> {
-    web_search_with_client(search_http_client()?, query).await
+/// Where searches go. The user sees this before approving one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchService {
+    /// Exa, then Tavily, then DuckDuckGo: free, without a key or an account.
+    Free,
+    /// The others use a key of the user's own, and only that company.
+    Exa,
+    Tavily,
+    Brave,
 }
 
-pub async fn web_search_with_client(client: &reqwest::Client, query: &str) -> Result<String> {
+impl SearchService {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Free | Self::Exa => "Exa",
+            Self::Tavily => "Tavily",
+            Self::Brave => "Brave",
+        }
+    }
+
+    /// Names every company that may receive the search.
+    pub fn destination(self) -> String {
+        match self {
+            Self::Free => "Exa, or to Tavily or DuckDuckGo if Exa does not answer".into(),
+            own => format!("{}, with your key", own.name()),
+        }
+    }
+}
+
+struct Endpoints {
+    exa: String,
+    tavily: String,
+    brave: String,
+    duckduckgo: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            exa: "https://mcp.exa.ai/mcp".into(),
+            tavily: "https://api.tavily.com/search".into(),
+            brave: "https://api.search.brave.com/res/v1/web/search".into(),
+            duckduckgo: "https://html.duckduckgo.com/html/".into(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedKey {
+    service: SearchService,
+    key: String,
+}
+
+fn key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("secrets").join("web_search.json")
+}
+
+/// A key that is there but unreadable is an error, so that a search never
+/// goes to another company than the one the user chose.
+fn saved_key(data_dir: &Path) -> Result<Option<SavedKey>> {
+    match std::fs::read(key_path(data_dir)) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .ok()
+            .context("The saved search key is damaged. Remove it on the Connectors page."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Could not read the saved search key"),
+    }
+}
+
+pub fn search_service(data_dir: &Path) -> Result<SearchService> {
+    Ok(saved_key(data_dir)?.map_or(SearchService::Free, |saved| saved.service))
+}
+
+/// Tries the key with one search before saving it outside the settings file.
+pub async fn save_key(data_dir: &Path, service: SearchService, key: &str) -> Result<()> {
+    save_key_at(&Endpoints::default(), data_dir, service, key).await
+}
+
+async fn save_key_at(
+    endpoints: &Endpoints,
+    data_dir: &Path,
+    service: SearchService,
+    key: &str,
+) -> Result<()> {
+    let key = key.trim().to_string();
+    if key.is_empty() || service == SearchService::Free {
+        bail!("Paste the key first.");
+    }
+    let saved = SavedKey { service, key };
+    search_with_key(endpoints, &saved, "weather").await?;
+    crate::remote::save_secret(&key_path(data_dir), &serde_json::to_vec(&saved)?)
+        .context("Could not save the search key")
+}
+
+pub fn remove_key(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(key_path(data_dir)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.context("Could not remove the search key"),
+    }
+}
+
+/// Searches the public web with the service the user approved and returns a
+/// bounded text summary for the model.
+pub async fn web_search(data_dir: &Path, approved: SearchService, query: &str) -> Result<String> {
+    web_search_at(&Endpoints::default(), data_dir, approved, query).await
+}
+
+async fn web_search_at(
+    endpoints: &Endpoints,
+    data_dir: &Path,
+    approved: SearchService,
+    query: &str,
+) -> Result<String> {
     let query = query.trim();
     if query.is_empty() {
         bail!("Search query must not be empty");
@@ -178,182 +293,314 @@ pub async fn web_search_with_client(client: &reqwest::Client, query: &str) -> Re
     if query.chars().count() > MAX_QUERY_CHARS {
         bail!("Search query is too long (max {MAX_QUERY_CHARS} characters)");
     }
-
-    let mut sections = Vec::new();
-    match fetch_instant_answer(client, query).await {
-        Ok(text) if !text.trim().is_empty() => sections.push(text),
-        Ok(_) => {}
-        Err(err) => sections.push(format!("Instant answer unavailable: {err}")),
-    }
-    match fetch_organic_results(client, query).await {
-        Ok(text) if !text.trim().is_empty() => sections.push(text),
-        Ok(_) => {}
-        Err(err) => {
-            if sections.is_empty() {
-                return Err(err);
-            }
-            sections.push(format!("Organic results unavailable: {err}"));
-        }
-    }
-
-    if sections.is_empty() {
+    let (name, hits) = if approved == SearchService::Free {
+        search_free(endpoints, query).await?
+    } else {
+        let saved = saved_key(data_dir)?
+            .filter(|saved| saved.service == approved)
+            .context("The search did not run: the search key was changed. Try again.")?;
+        let hits = search_with_key(endpoints, &saved, query).await?;
+        (approved.name(), hits)
+    };
+    if hits.is_empty() {
         bail!("No search results found for that query.");
     }
-
-    let mut out = format!(
-        "Web search results for {query:?}:\n\n{}",
-        sections.join("\n\n")
-    );
-    if out.chars().count() > MAX_RESULT_CHARS {
-        out = out.chars().take(MAX_RESULT_CHARS).collect::<String>();
-        out.push_str("\n\n[Search results truncated.]");
-    }
-    Ok(out)
+    Ok(bounded(
+        &format!(
+            "Web search results for {query:?} (from {name}):\n\n{}",
+            format_hits(&hits)
+        ),
+        MAX_RESULT_CHARS,
+        "\n\n[Search results truncated.]",
+    ))
 }
 
-async fn fetch_instant_answer(client: &reqwest::Client, query: &str) -> Result<String> {
-    let resp = client
-        .get("https://api.duckduckgo.com/")
-        .query(&[
-            ("q", query),
-            ("format", "json"),
-            ("no_html", "1"),
-            ("skip_disambig", "1"),
-        ])
+/// Asks the next company only when the one before it did not answer.
+async fn search_free(endpoints: &Endpoints, query: &str) -> Result<(&'static str, Vec<Hit>)> {
+    let client = search_http_client()?;
+    let exa = match search_exa(client, &endpoints.exa, None, query).await {
+        Ok(hits) => return Ok(("Exa", hits)),
+        Err(error) => error,
+    };
+    let tavily = match search_tavily(client, &endpoints.tavily, None, query).await {
+        Ok(hits) => return Ok(("Tavily", hits)),
+        Err(error) => error,
+    };
+    match search_duckduckgo(client, &endpoints.duckduckgo, query).await {
+        Ok(hits) => Ok(("DuckDuckGo", hits)),
+        Err(duckduckgo) => bail!("{exa}\n{tavily}\n{duckduckgo}\n{NOT_RUN}"),
+    }
+}
+
+async fn search_with_key(endpoints: &Endpoints, saved: &SavedKey, query: &str) -> Result<Vec<Hit>> {
+    let client = search_http_client()?;
+    let key = Some(saved.key.as_str());
+    match saved.service {
+        SearchService::Free => bail!("no key is needed"),
+        SearchService::Exa => search_exa(client, &endpoints.exa, key, query).await,
+        SearchService::Tavily => search_tavily(client, &endpoints.tavily, key, query).await,
+        SearchService::Brave => search_brave(client, &endpoints.brave, &saved.key, query).await,
+    }
+    .map_err(|error| anyhow::anyhow!("The search did not run. {error}"))
+}
+
+const NOT_RUN: &str = "The search did not run. This says nothing about whether results exist. Searching again right now will most likely fail the same way. If you know a public page that has the answer, read it with read_url. Otherwise tell the user in plain words, without tool names, that web search does not work at the moment.";
+
+fn bounded(text: &str, max_chars: usize, ending: &str) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}{ending}", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+async fn bounded_body(mut resp: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_PAGE_BYTES {
+            bail!("the answer was too large");
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[derive(Debug, Default)]
+struct Hit {
+    title: String,
+    url: String,
+    date: String,
+    excerpt: String,
+}
+
+fn format_hits(hits: &[Hit]) -> String {
+    let mut blocks = Vec::new();
+    for (index, hit) in hits.iter().take(MAX_ORGANIC).enumerate() {
+        let mut block = format!("{}. {}\n   {}", index + 1, hit.title, hit.url);
+        if hit.date.starts_with(|c: char| c.is_ascii_digit()) {
+            let day = hit.date.get(..10).unwrap_or(&hit.date);
+            block.push_str(&format!("\n   Dated {day}"));
+        }
+        let excerpt = hit.excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !excerpt.is_empty() {
+            block.push_str(&format!(
+                "\n   {}",
+                bounded(&excerpt, MAX_EXCERPT_CHARS, " …")
+            ));
+        }
+        blocks.push(block);
+    }
+    blocks.join("\n\n")
+}
+
+/// A header value that is left out of debug output. The key itself is never
+/// part of an error.
+fn secret_header(text: &str) -> Result<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(text)
+        .ok()
+        .context("That is not a search key.")?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Sends the request and returns the text of a 200 answer. Only our own words
+/// reach the model on a refusal, never the service's sign-up text.
+async fn answer(name: &str, request: reqwest::RequestBuilder) -> Result<String> {
+    let resp = request
         .send()
         .await
-        .context("Could not reach the search service")?;
-    if !resp.status().is_success() {
-        bail!("Search service returned HTTP {}", resp.status());
+        .ok()
+        .with_context(|| format!("{name} could not be reached."))?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(refusal(name, resp.status().as_u16()));
     }
-    let value: Value = resp
-        .json()
+    bounded_body(resp)
         .await
-        .context("Search service returned invalid JSON")?;
-    Ok(format_instant_answer(&value))
+        .ok()
+        .with_context(|| format!("{name}'s answer could not be read."))
 }
 
-/// Formats a DuckDuckGo Instant Answer JSON payload into readable tool output.
-pub fn format_instant_answer(value: &Value) -> String {
-    let mut lines = Vec::new();
-    let heading = value
-        .get("Heading")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let abstract_text = value
-        .get("AbstractText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let abstract_url = value
-        .get("AbstractURL")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let answer = value
-        .get("Answer")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let definition = value
-        .get("Definition")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-
-    if !heading.is_empty() && !abstract_text.is_empty() {
-        lines.push(format!("Summary ({heading}): {abstract_text}"));
-        if !abstract_url.is_empty() {
-            lines.push(format!("Source: {abstract_url}"));
-        }
-    } else if !abstract_text.is_empty() {
-        lines.push(format!("Summary: {abstract_text}"));
-        if !abstract_url.is_empty() {
-            lines.push(format!("Source: {abstract_url}"));
-        }
-    }
-    if !answer.is_empty() {
-        lines.push(format!("Direct answer: {answer}"));
-    }
-    if !definition.is_empty() {
-        lines.push(format!("Definition: {definition}"));
-    }
-
-    if let Some(topics) = value.get("RelatedTopics").and_then(|v| v.as_array()) {
-        let mut related = Vec::new();
-        collect_related_topics(topics, &mut related, 5);
-        if !related.is_empty() {
-            lines.push("Related:".to_string());
-            lines.extend(related);
-        }
-    }
-
-    lines.join("\n")
-}
-
-fn collect_related_topics(topics: &[Value], out: &mut Vec<String>, limit: usize) {
-    for topic in topics {
-        if out.len() >= limit {
-            return;
-        }
-        if let Some(nested) = topic.get("Topics").and_then(|v| v.as_array()) {
-            collect_related_topics(nested, out, limit);
-            continue;
-        }
-        let text = topic
-            .get("Text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let url = topic
-            .get("FirstURL")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if text.is_empty() {
-            continue;
-        }
-        if url.is_empty() {
-            out.push(format!("- {text}"));
-        } else {
-            out.push(format!("- {text} ({url})"));
-        }
+fn refusal(name: &str, status: u16) -> anyhow::Error {
+    match status {
+        // Brave answers 422 to a key that it does not know.
+        401 | 403 | 422 => anyhow::anyhow!("{name} did not accept the request or the key."),
+        // Tavily uses 432 and 433 for a key's own limits.
+        402 | 429 | 432 | 433 => anyhow::anyhow!("The searches at {name} are used up for now."),
+        202 => anyhow::anyhow!("{name} asked for a robot check, which Keel cannot answer."),
+        _ => anyhow::anyhow!("{name} answered with HTTP {status}."),
     }
 }
 
-/// DuckDuckGo answers 202 with a "are you a robot" page instead of results.
-/// That is not "nothing found": the search never ran.
-fn is_robot_check(status: reqwest::StatusCode, html: &str) -> bool {
-    status == reqwest::StatusCode::ACCEPTED
-        || (html.contains("anomaly-modal") && !html.contains("result__a"))
+/// Exa's public search for AI programs. Without a key it has a free limit.
+async fn search_exa(
+    client: &reqwest::Client,
+    url: &str,
+    key: Option<&str>,
+    query: &str,
+) -> Result<Vec<Hit>> {
+    let mut request = client
+        .post(url)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": { "query": query, "numResults": MAX_ORGANIC }
+            }
+        }));
+    if let Some(key) = key {
+        request = request.header("x-api-key", secret_header(key)?);
+    }
+    exa_hits(&exa_reply_text(&answer("Exa", request).await?)?)
 }
 
-const ROBOT_CHECK: &str = "The search did not run: the search service (DuckDuckGo) asked for a robot check, which Keel cannot answer. This says nothing about whether results exist. Searching again right now will most likely fail the same way. If you know a public page that has the answer, read it with read_url. Otherwise tell the user in plain words, without tool names, that web search is blocked at the moment.";
+/// The reply is one JSON-RPC message, alone or as a `data:` line of an event.
+fn exa_reply_text(body: &str) -> Result<String> {
+    let reply = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .chain(std::iter::once(body))
+        .filter_map(|part| serde_json::from_str::<Value>(part.trim()).ok())
+        .find(|value| value.get("result").is_some() || value.get("error").is_some())
+        .context("Exa's answer could not be read.")?;
+    let text = reply["result"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if reply["result"]["isError"].as_bool() == Some(true) {
+        // Refusals arrive as HTTP 200 with "… error (401): …" in the text.
+        for status in [401, 402, 403, 429] {
+            if text.contains(&format!("({status})")) {
+                return Err(refusal("Exa", status));
+            }
+        }
+        bail!("Exa could not search.");
+    }
+    Ok(text)
+}
 
-async fn fetch_organic_results(client: &reqwest::Client, query: &str) -> Result<String> {
-    let resp = client
-        .get("https://html.duckduckgo.com/html/")
-        .query(&[("q", query)])
-        .send()
-        .await
-        .context("Could not reach organic search results")?;
-    if !resp.status().is_success() {
-        bail!("Organic search returned HTTP {}", resp.status());
+fn exa_hits(text: &str) -> Result<Vec<Hit>> {
+    // A page can hold its own "---", so a result starts only at a title.
+    let starts: Vec<usize> = text
+        .match_indices("Title: ")
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || text[..at].ends_with("\n---\n\n"))
+        .collect();
+    if starts.is_empty() {
+        bail!("Exa sent no results.");
     }
-    let status = resp.status();
-    let html = resp
-        .text()
-        .await
-        .context("Could not read organic search HTML")?;
-    if is_robot_check(status, &html) {
-        bail!(ROBOT_CHECK);
+    let mut hits = Vec::new();
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        let block = text[start..end].trim_end();
+        let block = block.strip_suffix("---").unwrap_or(block);
+        let (head, excerpt) = block.split_once("\nHighlights:").unwrap_or((block, ""));
+        let field = |name: &str| {
+            head.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        hits.push(Hit {
+            title: field("Title:"),
+            url: field("URL:"),
+            date: field("Published:"),
+            excerpt: excerpt.to_string(),
+        });
     }
-    Ok(format_organic_html(&html))
+    Ok(hits)
+}
+
+/// Tavily's search. Without a key it has a free limit.
+async fn search_tavily(
+    client: &reqwest::Client,
+    url: &str,
+    key: Option<&str>,
+    query: &str,
+) -> Result<Vec<Hit>> {
+    let request = client
+        .post(url)
+        .json(&serde_json::json!({ "query": query, "max_results": MAX_ORGANIC }));
+    let request = match key {
+        Some(key) => request.header("authorization", secret_header(&format!("Bearer {key}"))?),
+        None => request.header("x-tavily-access-mode", "keyless"),
+    };
+    let body = answer("Tavily", request).await?;
+    json_hits(
+        "Tavily",
+        &body,
+        "/results",
+        ["title", "url", "published_date", "content"],
+    )
+}
+
+async fn search_brave(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    query: &str,
+) -> Result<Vec<Hit>> {
+    let count = MAX_ORGANIC.to_string();
+    let request = client
+        .get(url)
+        .query(&[("q", query), ("count", &count)])
+        .header("accept", "application/json")
+        .header("x-subscription-token", secret_header(key)?);
+    let body = answer("Brave", request).await?;
+    // Brave leaves "web" out when it found nothing.
+    if serde_json::from_str::<Value>(&body).is_ok_and(|value| value["web"].is_null()) {
+        return Ok(Vec::new());
+    }
+    let fields = ["title", "url", "page_age", "description"];
+    let mut hits = json_hits("Brave", &body, "/web/results", fields)?;
+    for hit in &mut hits {
+        hit.excerpt = html_to_bounded_text(&hit.excerpt, MAX_EXCERPT_CHARS);
+    }
+    Ok(hits)
+}
+
+/// `fields` are the names of the title, address, date and text.
+fn json_hits(name: &str, body: &str, list: &str, fields: [&str; 4]) -> Result<Vec<Hit>> {
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let results = value
+        .pointer(list)
+        .and_then(Value::as_array)
+        .with_context(|| format!("{name} sent no results."))?;
+    Ok(results
+        .iter()
+        .map(|result| {
+            let [title, url, date, excerpt] =
+                fields.map(|field| result[field].as_str().unwrap_or("").to_string());
+            Hit {
+                title,
+                url,
+                date,
+                excerpt,
+            }
+        })
+        .collect())
+}
+
+/// DuckDuckGo shows a "are you a robot" page instead of results, mostly with
+/// status 202. That is not "nothing found": the search never ran.
+fn is_robot_check(html: &str) -> bool {
+    html.contains("anomaly-modal") && !html.contains("result__a")
+}
+
+async fn search_duckduckgo(client: &reqwest::Client, url: &str, query: &str) -> Result<Vec<Hit>> {
+    let html = answer("DuckDuckGo", client.get(url).query(&[("q", query)])).await?;
+    if is_robot_check(&html) {
+        return Err(refusal("DuckDuckGo", 202));
+    }
+    Ok(organic_hits(&html))
 }
 
 /// Extracts a few organic result titles/URLs/snippets from DuckDuckGo HTML.
-pub fn format_organic_html(html: &str) -> String {
+fn organic_hits(html: &str) -> Vec<Hit> {
     let link_re =
         Regex::new(r#"(?s)class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).expect("link re");
     let snippet_re =
@@ -361,7 +608,7 @@ pub fn format_organic_html(html: &str) -> String {
     let tag_re = Regex::new(r"<[^>]+>").expect("tag strip regex");
     let links: Vec<_> = link_re.captures_iter(html).take(MAX_ORGANIC).collect();
     let snippets: Vec<_> = snippet_re.captures_iter(html).take(MAX_ORGANIC).collect();
-    let mut lines = Vec::new();
+    let mut hits = Vec::new();
     for (i, caps) in links.iter().enumerate() {
         let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let title = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -376,20 +623,14 @@ pub fn format_organic_html(html: &str) -> String {
         if title.is_empty() && url.is_empty() {
             continue;
         }
-        let mut block = format!("{}. {title}", lines.len() + 1);
-        if !url.is_empty() {
-            block.push_str(&format!("\n   {url}"));
-        }
-        if !snippet.is_empty() {
-            block.push_str(&format!("\n   {snippet}"));
-        }
-        lines.push(block);
+        hits.push(Hit {
+            title,
+            url,
+            excerpt: snippet,
+            ..Default::default()
+        });
     }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!("Top results:\n{}", lines.join("\n"))
-    }
+    hits
 }
 
 fn unwrap_duckduckgo_redirect(href: &str) -> String {
@@ -465,38 +706,212 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn formats_instant_answer_summary_and_related() {
-        let value = json!({
-            "Heading": "Helsinki",
-            "AbstractText": "Capital of Finland.",
-            "AbstractURL": "https://en.wikipedia.org/wiki/Helsinki",
-            "Answer": "",
-            "Definition": "",
-            "RelatedTopics": [
-                {"Text": "Espoo is nearby", "FirstURL": "https://example.com/espoo"},
-                {"Topics": [{"Text": "Vantaa", "FirstURL": "https://example.com/vantaa"}]}
-            ]
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let name = format!("keel-search-{}", uuid::Uuid::new_v4());
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Answers every request with `reply` and returns what it was sent.
+    async fn fake_service(
+        status: u16,
+        reply: impl Into<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let reply = reply.into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let size = stream.read(&mut request).await.unwrap();
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request[..size]).into_owned());
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
         });
-        let text = format_instant_answer(&value);
-        assert!(text.contains("Capital of Finland"));
-        assert!(text.contains("https://en.wikipedia.org/wiki/Helsinki"));
-        assert!(text.contains("Espoo is nearby"));
-        assert!(text.contains("Vantaa"));
+        (url, seen)
+    }
+
+    fn exa_event(text: &str) -> String {
+        let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}});
+        format!("event: message\ndata: {reply}\n\n")
+    }
+
+    const TAVILY_PAGE: &str =
+        r#"{"results":[{"title":"Liiga","url":"https://liiga.fi","content":"KooKoo lost"}]}"#;
+    const DUCK_PAGE: &str = r#"<a class="result__a" href="https://example.com/duck">Duck</a>"#;
+
+    #[test]
+    fn five_long_exa_results_all_fit() {
+        let block = |n: usize| {
+            format!(
+                "Title: Page {n}\nURL: https://example.com/{n}\nPublished: 2026-11-24T01:02:15.000Z\nAuthor: N/A\nHighlights:\nKärki {n}\n\n---\n\nmore {}",
+                "ä".repeat(3000)
+            )
+        };
+        let text = (1..=5).map(block).collect::<Vec<_>>().join("\n\n---\n\n");
+        let hits = exa_hits(&exa_reply_text(&exa_event(&text)).unwrap()).unwrap();
+        assert_eq!(hits.len(), 5);
+        let shown = format_hits(&hits);
+        for n in 1..=5 {
+            assert!(shown.contains(&format!("{n}. Page {n}\n   https://example.com/{n}")));
+            assert!(shown.contains(&format!("Kärki {n} --- more")));
+        }
+        assert!(shown.contains("Dated 2026-11-24\n"));
+        assert!(shown.chars().count() < MAX_RESULT_CHARS);
+    }
+
+    #[test]
+    fn an_exa_refusal_inside_a_good_reply_is_an_error() {
+        // What Exa sent for a wrong key on 2026-12-24, with HTTP 200.
+        let refused = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"web_search_exa error (401): Invalid API key. Create a key at https://dashboard.exa.ai/api-keys"}],"isError":true}}"#;
+        let error = exa_reply_text(refused).unwrap_err().to_string();
+        assert!(error.contains("did not accept"), "{error}");
+        assert!(!error.contains("dashboard"), "{error}");
+        assert!(exa_reply_text("<html>").is_err());
+        // Advice to sign up is not a search result.
+        assert!(exa_hits("Free limit reached. Create a key.").is_err());
+    }
+
+    #[tokio::test]
+    async fn free_search_asks_the_next_company_only_when_one_fails() {
+        let dir = TestDir::new();
+        assert_eq!(search_service(&dir.0).unwrap(), SearchService::Free);
+        let page =
+            "Title: Liiga\nURL: https://liiga.fi\nPublished: N/A\nAuthor: N/A\nHighlights:\nTappara";
+        let (exa, _) = fake_service(200, exa_event(page)).await;
+        let (tavily, tavily_seen) = fake_service(200, TAVILY_PAGE).await;
+        let (duckduckgo, duck_seen) = fake_service(200, DUCK_PAGE).await;
+        let (busy, _) = fake_service(429, "").await;
+        // Tavily's docs: at the limit it answers with words for the AI.
+        let (advice, _) = fake_service(200, r#"{"message":"Sign up for a key"}"#).await;
+        let (robot, _) = fake_service(202, DUCK_PAGE).await;
+        let search = |exa: &str, tavily: &str, duckduckgo: &str| {
+            let endpoints = Endpoints {
+                exa: exa.into(),
+                tavily: tavily.into(),
+                duckduckgo: duckduckgo.into(),
+                ..Default::default()
+            };
+            let dir = dir.0.clone();
+            async move { web_search_at(&endpoints, &dir, SearchService::Free, "liiga").await }
+        };
+
+        let found = search(&exa, &tavily, &duckduckgo).await.unwrap();
+        assert!(found.contains("(from Exa)") && found.contains("Tappara"));
+        assert!(!found.contains("Dated"), "{found}");
+        assert!(tavily_seen.lock().unwrap().is_empty());
+
+        let found = search(&busy, &tavily, &duckduckgo).await.unwrap();
+        assert!(found.contains("(from Tavily)") && found.contains("KooKoo"));
+        assert!(tavily_seen.lock().unwrap()[0].contains("x-tavily-access-mode: keyless"));
+        assert!(duck_seen.lock().unwrap().is_empty());
+
+        let found = search(&busy, &advice, &duckduckgo).await.unwrap();
+        assert!(found.contains("(from DuckDuckGo)"), "{found}");
+
+        // A 202 is refused even when the page looks like results.
+        let error = search(&busy, &advice, &robot).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("used up for now"), "{error}");
+        assert!(error.contains("robot check"), "{error}");
+        assert!(error.contains("did not run"), "{error}");
+        assert!(!error.contains("Sign up"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_key_goes_to_its_own_company_only_and_stays_out_of_errors() {
+        const KEY: &str = "my-secret-key";
+        let brave_page = r#"{"web":{"results":[{"title":"Liiga","url":"https://liiga.fi","description":"<strong>Tappara</strong> won"}]}}"#;
+        let exa_page = exa_event("Title: Liiga\nURL: https://liiga.fi\nHighlights:\nTappara won");
+        for (service, page, header) in [
+            (SearchService::Brave, brave_page, "x-subscription-token: "),
+            (SearchService::Tavily, TAVILY_PAGE, "authorization: Bearer "),
+            (SearchService::Exa, exa_page.as_str(), "x-api-key: "),
+        ] {
+            let dir = TestDir::new();
+            let (own, own_seen) = fake_service(200, page).await;
+            let (refusing, _) = fake_service(401, format!("bad key {KEY}")).await;
+            let (other, other_seen) = fake_service(200, DUCK_PAGE).await;
+            let to = |own: &str| {
+                let pick = |this| if this == service { own } else { &other }.to_string();
+                Endpoints {
+                    exa: pick(SearchService::Exa),
+                    tavily: pick(SearchService::Tavily),
+                    brave: pick(SearchService::Brave),
+                    duckduckgo: other.clone(),
+                }
+            };
+
+            let error = save_key_at(&to(&refusing), &dir.0, service, KEY)
+                .await
+                .unwrap_err();
+            assert!(!format!("{error:?}").contains(KEY), "{error:?}");
+            assert_eq!(search_service(&dir.0).unwrap(), SearchService::Free);
+
+            save_key_at(&to(&own), &dir.0, service, &format!(" {KEY}\n"))
+                .await
+                .unwrap();
+            assert_eq!(search_service(&dir.0).unwrap(), service);
+            let found = web_search_at(&to(&own), &dir.0, service, "liiga")
+                .await
+                .unwrap();
+            assert!(found.contains(&format!("(from {})", service.name())));
+            for request in own_seen.lock().unwrap().iter() {
+                assert_eq!(request.matches(KEY).count(), 1, "{request}");
+                assert!(request.contains(&format!("{header}{KEY}\r\n")), "{request}");
+            }
+
+            // A failure with the user's own key never sends the search elsewhere.
+            let error = web_search_at(&to(&refusing), &dir.0, service, "liiga")
+                .await
+                .unwrap_err();
+            assert!(!format!("{error:?}").contains(KEY), "{error:?}");
+            remove_key(&dir.0).unwrap();
+            assert_eq!(search_service(&dir.0).unwrap(), SearchService::Free);
+            // An approval for one company does not cover the others.
+            let changed = web_search_at(&to(&own), &dir.0, service, "liiga").await;
+            assert!(changed.is_err());
+            assert!(other_seen.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_damaged_key_does_not_fall_back_to_another_company() {
+        let dir = TestDir::new();
+        crate::remote::save_secret(&key_path(&dir.0), b"{").unwrap();
+        assert!(search_service(&dir.0).is_err());
+        remove_key(&dir.0).unwrap();
+        assert!(search_service(&dir.0).is_ok());
     }
 
     #[test]
     fn a_robot_check_is_not_an_empty_result() {
-        use reqwest::StatusCode;
         let page =
             r#"<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>"#;
-        assert!(is_robot_check(StatusCode::ACCEPTED, page));
-        assert!(is_robot_check(StatusCode::OK, page));
-        assert!(!is_robot_check(StatusCode::OK, "<p>No results.</p>"));
+        assert!(is_robot_check(page));
+        assert!(!is_robot_check("<p>No results.</p>"));
         // A result page that only mentions the word is still a result page.
         let found =
             r#"<a class="result__a" href="https://example.com">anomaly-modal explained</a>"#;
-        assert!(!is_robot_check(StatusCode::OK, found));
+        assert!(!is_robot_check(found));
     }
 
     #[test]
@@ -511,7 +926,7 @@ mod tests {
               <a class="result__snippet">Second snippet.</a>
             </div>
         "#;
-        let text = format_organic_html(html);
+        let text = format_hits(&organic_hits(html));
         assert!(text.contains("Example One"));
         assert!(text.contains("https://example.com/one"));
         assert!(text.contains("First snippet about one."));
@@ -520,7 +935,9 @@ mod tests {
 
     #[test]
     fn rejects_empty_query() {
-        let err = futures_executor_block_on(web_search("   ")).unwrap_err();
+        let err =
+            futures_executor_block_on(web_search(Path::new("/none"), SearchService::Free, "   "))
+                .unwrap_err();
         assert!(err.to_string().contains("empty"));
     }
 
@@ -553,14 +970,42 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "hits the live DuckDuckGo network; run with --ignored when online"]
-    async fn live_web_search_returns_bounded_text() {
-        let out = web_search("Helsinki")
-            .await
-            .expect("live search should succeed");
-        assert!(out.contains("Helsinki") || out.contains("helsinki"));
-        assert!(out.chars().count() <= MAX_RESULT_CHARS + 40);
-        assert!(!out.trim().is_empty());
+    #[ignore = "searches the real web; run with --ignored when online"]
+    async fn live_free_search_works_without_a_key() {
+        let dir = TestDir::new();
+        let no_exa = Endpoints {
+            exa: "http://127.0.0.1:9/".into(),
+            ..Default::default()
+        };
+        // Tavily allows only a few free searches in ten minutes: ask it once.
+        for (endpoints, name, query) in [
+            (&Endpoints::default(), "Exa", "Liiga 2026 mestari"),
+            (&Endpoints::default(), "Exa", "sää Turku huomenna"),
+            (&no_exa, "Tavily", "Liiga 2026 mestari"),
+        ] {
+            let out = web_search_at(endpoints, &dir.0, SearchService::Free, query)
+                .await
+                .unwrap();
+            println!("{out}\n\n=====\n");
+            assert!(out.contains(&format!("(from {name})")), "{out}");
+            assert!(out.contains("5. "), "{out}");
+            assert!(out.chars().count() <= MAX_RESULT_CHARS + 40);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "asks the real services with a wrong key; run with --ignored when online"]
+    async fn live_wrong_keys_are_refused() {
+        let dir = TestDir::new();
+        for service in [
+            SearchService::Exa,
+            SearchService::Tavily,
+            SearchService::Brave,
+        ] {
+            let error = save_key(&dir.0, service, "not-a-key").await.unwrap_err();
+            println!("{service:?}: {error}");
+            assert!(error.to_string().contains("did not accept"), "{error}");
+        }
     }
 
     fn futures_executor_block_on<F: std::future::Future>(fut: F) -> F::Output {

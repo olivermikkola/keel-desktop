@@ -4109,6 +4109,33 @@ pub async fn disconnect_account(
 }
 
 #[tauri::command]
+pub async fn get_search_service(
+    state: State<'_, AppState>,
+) -> Result<keel_core::web_search::SearchService, String> {
+    keel_core::web_search::search_service(&state.data_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_search_key(
+    state: State<'_, AppState>,
+    service: keel_core::web_search::SearchService,
+    key: String,
+) -> Result<keel_core::web_search::SearchService, String> {
+    keel_core::web_search::save_key(&state.data_dir, service, &key)
+        .await
+        .map_err(|e| e.to_string())?;
+    get_search_service(state).await
+}
+
+#[tauri::command]
+pub async fn remove_search_key(
+    state: State<'_, AppState>,
+) -> Result<keel_core::web_search::SearchService, String> {
+    keel_core::web_search::remove_key(&state.data_dir).map_err(|e| e.to_string())?;
+    get_search_service(state).await
+}
+
+#[tauri::command]
 pub async fn list_host_schedules(
     state: State<'_, AppState>,
 ) -> Result<Vec<keel_core::mobile_host::ScheduleOverview>, String> {

@@ -3,6 +3,7 @@ import { createAutosave, mountSettingsSections } from "./settings.js";
 import { createEveryday } from "./everyday.js";
 import { createKeelbot } from "./keelbot.js";
 import { renderAccounts } from "./accounts.js";
+import { renderSearchService } from "./search-service.js";
 import { createArenaCompare } from "./arena.js";
 import { createImageWorkspace } from "./images.js";
 import {
@@ -3475,6 +3476,7 @@ function renderConnectorsWorkspace() {
         <div style="font-size:12.5px;color:var(--muted)">Keel can read and analyse the CSV and Excel files in your folder.</div>
       </div>
 
+      <div class="card account-card" id="search-card"></div>
       <div class="card account-card" id="gmail-card"></div>
       <div class="card account-card" id="github-card"></div>
 
@@ -3502,6 +3504,7 @@ function renderConnectorsWorkspace() {
     </div>
   `;
 
+  renderSearchService({ invoke, confirmAction, card: document.getElementById("search-card"), toast: showToast });
   renderAccounts({ invoke, confirmAction, cards: { gmail: document.getElementById("gmail-card"), github: document.getElementById("github-card") }, toast: showToast });
   document.getElementById("conn-pick-ws").onclick = () => els.workspacePillBtn.click();
   const trustBtn = document.getElementById("mcp-trust-ws-btn");

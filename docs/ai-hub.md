@@ -22,7 +22,7 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 
 ## 0.5.0 upgrades
 
-1. **Web search in Chat & Work:** `web_search` is an explicit tool (also available in Code). It requires the same user approval path as shell/MCP. Results leave the machine over the network; there is no silent cloud chat fallback.
+1. **Web search in Chat & Work:** `web_search` is an explicit tool (also available in Code). It requires the same user approval path as shell/MCP. The search text leaves the machine: to Exa by default (free, no key), then to Tavily and last to DuckDuckGo, each only if the one before does not answer. With a saved Exa, Tavily or Brave key it goes to that company only. The approval names the companies; there is no silent cloud chat fallback.
 2. **Vision in Chat:** image attachments keep their pixels (`image_data_url`) and Chat sends OpenAI-compatible multimodal `image_url` parts to the local or connected model. OCR remains an optional caption/fallback when Tesseract is installed or when a text-only model rejects images.
 3. **Keep the model loaded:** the graphics-or-processor choice from Settings reaches the runner, and a later message reuses that process when the model, context, and that choice are unchanged.
 4. **Check this model:** Settings can run three short questions (a saved preference, a number in a note, and a question the note does not answer). A model that fails is not offered as the one for this computer; it stays installed and can still be started by hand.

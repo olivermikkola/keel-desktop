@@ -343,6 +343,11 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'connect_github':
   if (!args.key.startsWith('github_pat_')) throw 'Use a fine-grained key. It starts with github_pat_ and can be limited to reading.';
   window.__github='test-user';result=[{account:'github',title:'GitHub',name:'test-user'}];break;
+ case 'get_search_service': if (window.__search==='damaged') throw 'The saved search key is damaged.'; result=window.__search||'free';break;
+ case 'save_search_key':
+  if (args.key==='wrong') throw 'The search did not run. Brave did not accept the request or the key.';
+  result=window.__search=args.service;break;
+ case 'remove_search_key': result=window.__search='free';break;
  case 'disconnect_account': window.__github=null;result=[{account:'github',title:'GitHub',name:null}];break;
  case 'list_host_schedules': result=(window.__jobs ||= []);break;
  case 'save_host_schedule': {
@@ -706,6 +711,46 @@ async def github_account(browser, port):
     assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='disconnect_account')"), 'disconnected without asking'
     await page.locator('#confirm-ok-btn').click()
     await card.locator('#github-key').wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
+async def search_service(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('[data-view=connectors]').click()
+    card = page.locator('#search-card')
+    await card.get_by_text('On · free', exact=True).wait_for()
+    await card.get_by_text('No account or key is needed.', exact=False).wait_for()
+    assert not await card.locator('#search-key').is_visible(), 'the optional key must not look required'
+    await page.screenshot(path=str(OUTPUT / 'search-free.png'))
+    await card.get_by_text('Use your own search key', exact=False).click()
+    for service, name in (('brave', 'Brave'), ('exa', 'Exa'), ('tavily', 'Tavily')):
+        if not await card.locator('details').evaluate('node => node.open'):
+            await card.locator('details > summary').click()
+        await card.locator('select').select_option(service)
+        await card.get_by_role('button', name=f'Open {name}’s key page').click()
+        link = await page.evaluate("window.__test.calls.filter(c=>c.cmd==='open_external_link').at(-1).args.url")
+        assert service in link, link
+        if service == 'brave':
+            await card.locator('#search-key').fill('wrong')
+            await card.get_by_role('button', name='Use this key').click()
+            await card.get_by_text('did not accept the request or the key.', exact=False).wait_for()
+            await page.screenshot(path=str(OUTPUT / 'search-key.png'))
+        await card.locator('#search-key').fill('secret-test')
+        await card.get_by_role('button', name='Use this key').click()
+        await card.get_by_text(f'{name} · your key', exact=True).wait_for()
+        assert 'secret-test' not in await page.content(), 'the key is still on the page'
+        removed = await page.evaluate("window.__test.calls.filter(c=>c.cmd==='remove_search_key').length")
+        await card.get_by_role('button', name='Remove key').click()
+        assert removed == await page.evaluate("window.__test.calls.filter(c=>c.cmd==='remove_search_key').length"), 'removed without asking'
+        await page.locator('#confirm-ok-btn').click()
+        await card.get_by_text('On · free', exact=True).wait_for()
+    await page.evaluate("window.__search='damaged'")
+    await page.locator('[data-view=home]').click()
+    await page.locator('[data-view=connectors]').click()
+    await card.get_by_text('web search is off.', exact=False).wait_for()
+    await card.get_by_role('button', name='Remove key').click()
+    await page.locator('#confirm-ok-btn').click()
+    await card.get_by_text('On · free', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -1275,6 +1320,7 @@ async def main(port):
         await home_activity(browser, port)
         await keelbot_jobs(browser, port)
         await github_account(browser, port)
+        await search_service(browser, port)
         await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)
         sample = await new_page(browser, port)
