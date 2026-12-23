@@ -32,6 +32,8 @@ export const CAPABILITIES = [
   {
     id: "decide",
     everyday: true,
+    summary: "Ask many bills, contracts or letters the same questions and get one table",
+    example: "e.g. what is due this month, or which contracts renew",
     title: "Check Documents",
     openLabel: "Open Check Documents",
     detail: "Drop in bills, contracts, letters, or PDFs and ask the same questions across all of them — get a clear Yes/No, category, or rating table privately.",
@@ -179,7 +181,8 @@ export function createImageWorkspace({
         </article>`).join("")}${CAPABILITIES.filter((cap) => cap.everyday).map((cap) => `
         <article class="capability-card preset-app-card">
           <h3>${escapeHtml(cap.title)}</h3>
-          <p>${escapeHtml(cap.detail)}</p>
+          <p>${escapeHtml(cap.summary)}</p>
+          <p class="muted app-example">${escapeHtml(cap.example)}</p>
           <button class="btn btn-sm" id="tool-${cap.id}-open" data-open-studio="${cap.id}" aria-label="${escapeHtml(cap.openLabel)}">Start</button>
         </article>`).join("")}</div>
       <div class="apps-section-head"><h2>Pictures, video &amp; more</h2></div>
