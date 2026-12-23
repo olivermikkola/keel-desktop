@@ -1,5 +1,5 @@
 mod support;
-use keel_core::agent::{run_agent_turn, ApprovalDecision, TurnParams};
+use keel_core::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
 use keel_core::apps::AppPreset;
 use keel_core::compaction::ChatTurnMessage;
 use keel_core::mcp::McpConfigFile;
@@ -81,6 +81,7 @@ async fn chat_web_search_requires_approval_and_work_exposes_it() {
     ])
     .await;
     let mut approvals = 0u32;
+    let mut answer_secs = 0.0;
     let outcome = run_agent_turn(
         TurnParams {
             base_url: endpoint,
@@ -103,17 +104,29 @@ async fn chat_web_search_requires_approval_and_work_exposes_it() {
             accounts: Default::default(),
         },
         &mut HashSet::new(),
-        |_| {},
+        |event| {
+            if let AgentEvent::TurnFinished { elapsed_secs, .. } = event {
+                answer_secs = elapsed_secs;
+            }
+        },
         |_, tool, _, _| {
             approvals += 1;
             assert_eq!(tool, "web_search");
-            async { ApprovalDecision::Deny }
+            async {
+                // The person takes three seconds to answer.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                ApprovalDecision::Deny
+            }
         },
     )
     .await
     .unwrap();
     let _ = server.await.unwrap();
     assert_eq!(approvals, 1);
+    assert!(
+        answer_secs > 0.0 && answer_secs < 2.0,
+        "waiting for the person is not answer time: {answer_secs}"
+    );
     assert!(outcome.tool_logs[0].is_error);
     assert!(outcome.tool_logs[0]
         .result

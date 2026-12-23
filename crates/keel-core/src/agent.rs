@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn shared_http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -150,7 +150,7 @@ pub fn visible_model_reply(raw: &str) -> String {
     text.trim().trim_start_matches("<think>").trim().to_string()
 }
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::accounts::{without_risky_links, AccountAccess};
 use crate::apps::AppPreset;
@@ -320,6 +320,24 @@ where
     Ok(outcome)
 }
 
+/// Adds up how long a turn waited for the person to answer a question, because
+/// that is not time the AI worked.
+#[derive(Clone, Default)]
+pub struct WaitClock(Arc<Mutex<Duration>>);
+
+impl WaitClock {
+    pub async fn time<T>(self, answer: impl std::future::Future<Output = T>) -> T {
+        let asked = Instant::now();
+        let result = answer.await;
+        *self.0.lock().unwrap() += asked.elapsed();
+        result
+    }
+
+    pub fn worked_since(&self, start: Instant) -> Duration {
+        start.elapsed().saturating_sub(*self.0.lock().unwrap())
+    }
+}
+
 async fn run_turn<E, A, AFut>(
     params: TurnParams,
     always_allowed_tools: &mut HashSet<String>,
@@ -426,6 +444,11 @@ where
     let mut total_thinking = String::new();
     let mut final_content = String::new();
     let turn_start = Instant::now();
+    let waits = WaitClock::default();
+    let mut ask_approval = |id: String, tool: String, summary: String, args: Value| {
+        waits.clone().time(ask_approval(id, tool, summary, args))
+    };
+    let worked_secs = || waits.worked_since(turn_start).as_secs_f64().max(0.01);
 
     let tool_schema_tokens = if tool_schemas.is_empty() {
         0
@@ -633,7 +656,7 @@ where
                 final_content =
                     "Stopped after repeated tool failures. Check the tool output above."
                         .to_string();
-                let secs = turn_start.elapsed().as_secs_f64().max(0.01);
+                let secs = worked_secs();
                 let tps = total_completion_tokens as f64 / secs;
                 let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
                 emit(AgentEvent::TurnFinished {
@@ -713,7 +736,7 @@ where
     if final_content.trim().is_empty() {
         final_content = "I reached the step limit for this turn. The tool results and any proposed edits are available above; tell me which step to continue.".into();
     }
-    let secs = turn_start.elapsed().as_secs_f64().max(0.01);
+    let secs = worked_secs();
     let tps = total_completion_tokens as f64 / secs;
     let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
 

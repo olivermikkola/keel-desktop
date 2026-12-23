@@ -322,6 +322,15 @@ fn collect_related_topics(topics: &[Value], out: &mut Vec<String>, limit: usize)
     }
 }
 
+/// DuckDuckGo answers 202 with a "are you a robot" page instead of results.
+/// That is not "nothing found": the search never ran.
+fn is_robot_check(status: reqwest::StatusCode, html: &str) -> bool {
+    status == reqwest::StatusCode::ACCEPTED
+        || (html.contains("anomaly-modal") && !html.contains("result__a"))
+}
+
+const ROBOT_CHECK: &str = "The search did not run: the search service (DuckDuckGo) asked for a robot check, which Keel cannot answer. This says nothing about whether results exist. Searching again right now will most likely fail the same way. If you know a public page that has the answer, read it with read_url. Otherwise tell the user in plain words, without tool names, that web search is blocked at the moment.";
+
 async fn fetch_organic_results(client: &reqwest::Client, query: &str) -> Result<String> {
     let resp = client
         .get("https://html.duckduckgo.com/html/")
@@ -332,10 +341,14 @@ async fn fetch_organic_results(client: &reqwest::Client, query: &str) -> Result<
     if !resp.status().is_success() {
         bail!("Organic search returned HTTP {}", resp.status());
     }
+    let status = resp.status();
     let html = resp
         .text()
         .await
         .context("Could not read organic search HTML")?;
+    if is_robot_check(status, &html) {
+        bail!(ROBOT_CHECK);
+    }
     Ok(format_organic_html(&html))
 }
 
@@ -470,6 +483,20 @@ mod tests {
         assert!(text.contains("https://en.wikipedia.org/wiki/Helsinki"));
         assert!(text.contains("Espoo is nearby"));
         assert!(text.contains("Vantaa"));
+    }
+
+    #[test]
+    fn a_robot_check_is_not_an_empty_result() {
+        use reqwest::StatusCode;
+        let page =
+            r#"<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>"#;
+        assert!(is_robot_check(StatusCode::ACCEPTED, page));
+        assert!(is_robot_check(StatusCode::OK, page));
+        assert!(!is_robot_check(StatusCode::OK, "<p>No results.</p>"));
+        // A result page that only mentions the word is still a result page.
+        let found =
+            r#"<a class="result__a" href="https://example.com">anomaly-modal explained</a>"#;
+        assert!(!is_robot_check(StatusCode::OK, found));
     }
 
     #[test]
