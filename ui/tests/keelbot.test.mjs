@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { JOB_IDEAS, cleanTime, clockLabel, describeWhen, formFromJob, jobInput, keelbotStatus, latestResults, waitingJobs } from "../keelbot.js";
+import { JOB_IDEAS, cleanTime, clockLabel, describeWhen, formFromJob, jobInput, keelbotStatus, latestResults, resultsByJob, waitingJobs } from "../keelbot.js";
 import { GITHUB_KEY_PAGE, accountCardHtml } from "../accounts.js";
 
 const local = (day, hour, minute = 0) => Math.floor(new Date(2026, 11, day, hour, minute).getTime() / 1000);
@@ -36,6 +36,13 @@ test("Results are newest first and leave out runs with nothing to show", () => {
     job({ id: "b", runs: [{ id: "3", status: "error", finished_at: NOW - 10 }, { id: "4", status: "skipped_unchanged", finished_at: NOW }] }),
   ];
   assert.deepEqual(latestResults(jobs).map((run) => run.id), ["3", "2"]);
+});
+
+test("Runs of the same job share one entry, with the newest on top", () => {
+  const news = job({ id: "news", runs: [{ id: "n3", status: "done", finished_at: NOW - 5 }, { id: "n2", status: "error", finished_at: NOW - 90 }, { id: "n1", status: "done", finished_at: NOW - 200 }] });
+  const mail = job({ id: "mail", runs: [{ id: "m1", status: "done", finished_at: NOW - 20 }] });
+  const groups = resultsByJob([mail, news, job({ id: "new", runs: [] })]);
+  assert.deepEqual(groups.map((group) => [group.latest.id, group.earlier.map((run) => run.id)]), [["n3", ["n2", "n1"]], ["m1", []]]);
 });
 
 test("Keelbot says the most pressing thing first", () => {

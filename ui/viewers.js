@@ -43,11 +43,11 @@ export function renderDiffView(container, edit, { edits = [], onSelect, onApprov
       : "";
   const pendingActions =
     edit.status === "pending" && onApprove && onReject
-      ? `<div class="row" style="margin-top:8px"><button id="diff-pane-reject" type="button" class="btn btn-ghost btn-sm">Reject</button><button id="diff-pane-approve" type="button" class="btn btn-primary btn-sm">Approve</button></div>`
+      ? `<div class="row" style="margin-top:8px;padding:0 14px"><button id="diff-pane-reject" type="button" class="btn btn-ghost btn-sm">Reject</button><button id="diff-pane-approve" type="button" class="btn btn-primary btn-sm">Approve</button></div>`
       : edit.status === "applied" && edit.diff && onUndo
-        ? `<div class="row" style="margin-top:8px"><span class="muted grow">Written to the workspace.</span><button id="diff-pane-undo" type="button" class="btn btn-ghost btn-sm">Undo</button></div>`
+        ? `<div class="row" style="margin-top:8px;padding:0 14px"><span class="muted grow">Written to the workspace.</span><button id="diff-pane-undo" type="button" class="btn btn-ghost btn-sm">Undo</button></div>`
         : edit.status === "reverted"
-          ? `<div class="row" style="margin-top:8px"><span class="muted">Undone · change reverted.</span></div>`
+          ? `<div class="row" style="margin-top:8px;padding:0 14px"><span class="muted">Undone · change reverted.</span></div>`
           : "";
   container.innerHTML = `
     <div class="viewer-scroll diff-pane-wrap">

@@ -84,6 +84,15 @@ export function latestResults(jobs) {
     .slice(0, MAX_RESULTS);
 }
 
+/** One entry per job: its newest result, and the ones before it. */
+export function resultsByJob(jobs) {
+  return jobs
+    .map((job) => latestResults([job]))
+    .filter((runs) => runs.length)
+    .map(([latest, ...earlier]) => ({ latest, earlier }))
+    .sort((a, b) => b.latest.at - a.latest.at);
+}
+
 /** Jobs that cannot go on, or have drafts to look at. */
 export function waitingJobs(jobs) {
   return jobs.filter((job) => job.pending_approvals?.length || (job.pending_edits && !isRunning(job)));
@@ -163,6 +172,17 @@ function resultHtml(run, open) {
       <div class="keelbot-result-body markdown-body">${body}</div>
       ${run.thread_id ? `<button type="button" class="btn btn-sm" data-open-thread="${escapeHtml(run.thread_id)}">Open the chat</button>` : ""}
     </details>`;
+}
+
+function jobResultsHtml({ latest, earlier }, isFirst, opened) {
+  const id = `earlier-${latest.job.id}`;
+  const failed = earlier.filter((run) => run.status !== "done").length;
+  const label = `${earlier.length} earlier ${earlier.length === 1 ? "run" : "runs"}${failed ? ` · ${failed} did not finish` : ""}`;
+  return `${resultHtml(latest, opened.get(latest.id) ?? isFirst)}${earlier.length ? `
+    <details class="keelbot-earlier" data-run="${escapeHtml(id)}" ${opened.get(id) ? "open" : ""}>
+      <summary>${label}</summary>
+      ${earlier.map((run) => resultHtml(run, opened.get(run.id) ?? false)).join("")}
+    </details>` : ""}`;
 }
 
 function waitingHtml(job) {
@@ -317,14 +337,14 @@ export function createKeelbot({ invoke, confirmAction, container, badge, openThr
   }
 
   function draw(force = false) {
-    const results = latestResults(jobs);
+    const results = resultsByJob(jobs);
     const waiting = waitingJobs(jobs);
     // Times such as "tomorrow" change by themselves, so compare what is shown.
     const status = keelbotStatus(jobs);
     const live = `
       ${!inBackground() && jobs.length ? `<div class="keelbot-waiting keelbot-note"><p class="grow">Jobs run only while Keel is open. A missed job runs when you open it again.</p><button type="button" class="btn btn-sm" id="keelbot-background">Keep Keel running</button></div>` : ""}
       ${waiting.length ? `<section class="home-section"><h2>Needs you</h2>${waiting.map(waitingHtml).join("")}</section>` : ""}
-      ${results.length ? `<section class="home-section"><h2>Latest</h2>${results.map((run, index) => resultHtml(run, opened.get(run.id) ?? index === 0)).join("")}</section>` : ""}
+      ${results.length ? `<section class="home-section"><h2>Latest</h2>${results.map((group, index) => jobResultsHtml(group, index === 0, opened)).join("")}</section>` : ""}
       ${jobs.length ? `<section class="home-section"><h2>Jobs</h2><ul>${jobs.map(jobHtml).join("")}</ul></section>` : ""}`;
     const ideas = !jobs.length && !form ? `
       <section class="home-section"><h2>Start with one of these</h2><div class="keelbot-ideas">
@@ -371,7 +391,7 @@ export function createKeelbot({ invoke, confirmAction, container, badge, openThr
       node.disabled = true;
       act(() => invoke("respond_host_approval", { threadId: node.dataset.thread, approvalId: node.dataset.approve, decision: node.dataset.decision }));
     });
-    container.querySelectorAll(".keelbot-result").forEach((node) => { node.ontoggle = () => opened.set(node.dataset.run, node.open); });
+    container.querySelectorAll(".keelbot-result, .keelbot-earlier").forEach((node) => { node.ontoggle = () => opened.set(node.dataset.run, node.open); });
 
     const node = container.querySelector("#keelbot-form");
     if (!node) return;
