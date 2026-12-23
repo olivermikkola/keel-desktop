@@ -509,6 +509,7 @@ async function setActiveView(view) {
     await refreshBootstrap();
   }
   if (view === "connectors" && appState.bootstrap) {
+    if (!appState.streaming) await refreshBootstrap();
     try {
       appState.bootstrap.mcp_servers = await invoke("refresh_mcp_servers", {
         workspacePath: appState.workspacePath,
@@ -777,6 +778,7 @@ function hasViewerContent() {
 async function createNewSession(preset = "chat", workspacePath = appState.workspacePath) {
   if (appState.streaming) return;
   saveDraft();
+  workspacePath = await invoke("folder_for_new_chat", { workspacePath });
   const reusableId = findReusableEmptySession(appState.bootstrap?.sessions || [], {
     currentSession: appState.session,
     preset,
@@ -3359,10 +3361,11 @@ function renderConnectorsWorkspace() {
       <div class="card">
         <div class="row">
           <strong class="grow">Your folder</strong>
-          <span class="status-dot ${appState.workspacePath ? "ready" : ""}"></span>
+          <span class="status-dot ${appState.workspacePath && !b.workspace_missing ? "ready" : ""}"></span>
           <button id="conn-pick-ws" class="btn btn-sm">Change folder</button>
         </div>
         <div class="mono" style="font-size:12.5px;color:var(--muted)">${escapeHtml(appState.workspacePath || "No folder chosen. Work and Code can only read and change files inside the folder you pick.")}</div>
+        ${b.workspace_missing ? `<div style="font-size:12.5px;margin-top:4px">Keel can’t find this folder. It was moved or deleted, or its disk is not connected. Choose another folder.</div>` : ""}
       </div>
 
       <div class="card">
