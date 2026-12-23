@@ -81,15 +81,21 @@ This changes today's rule that such programs [stay user-managed](ai-hub.md). It 
 
 *Done when:* the business test set runs on the recommended local model with no silent mistakes, and every stop explains itself.
 
-**Keelbot jobs that always happen.** A job that misses one morning is a job nobody trusts. Today a failed job waits for its next time, nothing keeps the computer awake, and jobs due at the same minute start together on one model.
+**Keelbot jobs that always happen.** A job that misses one morning is a job nobody trusts. Built, but not yet used for weeks:
 
-- Try again a few times when a run failed before it did anything, for example because the model did not start. Never repeat a run that already made drafts.
-- Run due jobs one after another.
-- Keep the computer awake while a job runs, on Linux, Windows, and Mac. Say so on the Keelbot page when the computer was asleep at job time.
-- Show missed and failed runs in the results, with the reason and what to do.
-- End a run that has waited too long for an answer, and say what it was waiting for.
-- Offer what the engine can already do: run when a folder changes, and run once. Add chosen weekdays.
+- A planned run that failed is tried again after 5, 15, and 30 minutes. A job with a folder is tried again only if it had not used any tool yet.
+- Due jobs run one after another.
+- The computer does not fall asleep by itself while a job works. Closing a laptop's lid still puts it to sleep.
+- A late run says whether the computer was asleep or Keel was closed.
+- A question nobody answers for 12 hours counts as no. The job goes on, and the result says what it was not allowed to do.
+- A job can run once, on chosen weekdays, or when its folder changes.
+
+The steps between tries and the idea of explaining late runs come from [Hermes Agent](https://github.com/NousResearch/hermes-agent), and holding the computer awake from Botato. No code was copied.
+
+Still to do:
+
 - Use Gmail and GitHub with real accounts. So far they have only met stand-ins.
+- Try real sleep on a laptop, and keeping awake on Windows and Mac. So far they are only built and tested there automatically.
 
 *Done when:* three jobs run for ten weekdays on a real computer, and all 30 runs either finished or say clearly why not.
 

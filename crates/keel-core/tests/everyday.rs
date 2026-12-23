@@ -607,6 +607,7 @@ fn continue_history_includes_pending_proposed_edits() {
         added_lines: 1,
         removed_lines: 0,
         cells: Vec::new(),
+        saved_sha256: None,
         status: StagedEditStatus::Pending,
     });
 

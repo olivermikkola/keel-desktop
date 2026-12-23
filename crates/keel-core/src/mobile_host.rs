@@ -37,6 +37,8 @@ use crate::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
 use crate::apps::AppPreset;
 use crate::compaction::ChatTurnMessage;
 use crate::job_clock::{next_daily_run, normalize_time, unattended_note};
+use crate::job_runs::{retry_time, LateClock, LateReason};
+use crate::keep_awake::KeepAwake;
 use crate::mcp::McpConfigFile;
 use crate::models::list_models;
 use crate::remote::load_external_api_key;
@@ -61,7 +63,9 @@ const MAX_BUFFERED_EVENTS: usize = 2000;
 /// Recent accepted phone sends remembered so a retried POST cannot start a
 /// second turn or add the user message twice.
 const MAX_ACCEPTED_REQUESTS: usize = 32;
-const MAX_WATCH_ENTRIES: usize = 500;
+const MAX_WATCH_ENTRIES: usize = 20_000;
+/// How long a job waits for an answer before it goes on without one.
+const ANSWER_WAIT_SECS: u64 = 12 * 60 * 60;
 const MAX_SCHEDULE_RUNS: usize = 20;
 const MAX_RUN_SUMMARY_CHARS: usize = 4_000;
 
@@ -227,6 +231,17 @@ pub struct ScheduleRun {
     /// The start of the job's answer, so a list of results needs no chat file.
     #[serde(default)]
     pub summary: Option<String>,
+    /// How many times this run was started. A retry reuses the same run.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The planned time, when the run started late for a reason worth telling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<LateReason>,
+    /// The question nobody answered in time. The run went on without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +260,10 @@ pub struct HostSchedule {
     pub daily_at: Option<String>,
     #[serde(default)]
     pub weekdays_only: bool,
+    /// Chosen weekdays for `daily_at`, 1 = Monday to 7 = Sunday. Empty: every
+    /// day, or as `weekdays_only` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<u8>,
     /// The user let this job search the web without asking each time.
     #[serde(default)]
     pub allow_web: bool,
@@ -263,6 +282,9 @@ pub struct HostSchedule {
     pub last_run_at: Option<u64>,
     #[serde(default)]
     pub next_run_at: u64,
+    /// When the failed newest run is tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
     #[serde(default)]
     pub last_thread_id: Option<String>,
     #[serde(default = "default_idle")]
@@ -274,9 +296,26 @@ pub struct HostSchedule {
 impl HostSchedule {
     fn next_run_after(&self, now: u64) -> Result<u64> {
         match self.daily_at.as_deref() {
-            Some(time) => next_daily_run(&chrono::Local, now, time, self.weekdays_only),
+            Some(time) => next_daily_run(&chrono::Local, now, time, |day| {
+                let day = day.number_from_monday() as u8;
+                if self.days.is_empty() {
+                    !self.weekdays_only || day < 6
+                } else {
+                    self.days.contains(&day)
+                }
+            }),
             None => Ok(now.saturating_add(self.interval_minutes.max(1).saturating_mul(60))),
         }
+    }
+
+    /// The time this job should have started, if that has come.
+    fn due_since(&self, now: u64) -> Option<u64> {
+        let planned = self.enabled.then_some(self.next_run_at);
+        [planned, self.retry_at]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at <= now)
+            .min()
     }
 }
 
@@ -296,6 +335,8 @@ pub struct ScheduleInput {
     #[serde(default)]
     pub weekdays_only: bool,
     #[serde(default)]
+    pub days: Vec<u8>,
+    #[serde(default)]
     pub allow_web: bool,
     #[serde(default)]
     pub accounts: Vec<Account>,
@@ -305,6 +346,9 @@ pub struct ScheduleInput {
     pub next_run_at: Option<u64>,
     #[serde(default)]
     pub watch_path: Option<String>,
+    /// Wait for the first change instead of running once for what is there.
+    #[serde(default)]
+    pub watch_from_now: bool,
 }
 
 impl ScheduleInput {
@@ -315,6 +359,11 @@ impl ScheduleInput {
             bail!("Schedule name and prompt are required");
         }
         self.daily_at = self.daily_at.as_deref().map(normalize_time).transpose()?;
+        self.days.sort_unstable();
+        self.days.dedup();
+        if self.days.iter().any(|day| !(1..=7).contains(day)) {
+            bail!("Days are numbers from 1 (Monday) to 7 (Sunday)");
+        }
         self.interval_minutes = self.interval_minutes.max(1);
         self.watch_path = self.watch_path.filter(|path| !path.trim().is_empty());
         self.workspace_path = self.workspace_path.filter(|path| !path.trim().is_empty());
@@ -322,6 +371,9 @@ impl ScheduleInput {
         // reach and nobody watching, its next search could give them away.
         if self.allow_web && self.app_preset != AppPreset::Chat {
             bail!("A job that uses a folder has to ask before it searches the web");
+        }
+        if self.allow_web && self.watch_path.is_some() {
+            bail!("A job that watches a folder cannot use the web without asking");
         }
         // Private text, text from strangers and a way out must never meet.
         if !self.accounts.is_empty()
@@ -333,6 +385,16 @@ impl ScheduleInput {
             bail!("A job that reads an account cannot also use the web or a folder");
         }
         Ok(self)
+    }
+
+    /// What the watched folder looks like now, for a job that waits for the
+    /// first change.
+    fn watch_baseline(&self) -> Result<Option<String>> {
+        self.watch_path
+            .as_deref()
+            .filter(|_| self.watch_from_now)
+            .map(|path| compute_watch_hash(Path::new(path)))
+            .transpose()
     }
 }
 
@@ -351,6 +413,32 @@ struct JobRun {
     run_id: String,
     watch_hash: Option<String>,
     allow_web: bool,
+    /// Started by the clock. A failed "Run now" is shown at once instead.
+    may_retry: bool,
+}
+
+/// How a job's run ended.
+struct RunEnd {
+    status: ScheduleRunStatus,
+    error: Option<String>,
+    summary: Option<String>,
+    watch_hash: Option<String>,
+    unanswered: Option<String>,
+    /// Trying again cannot do anything twice.
+    may_retry: bool,
+}
+
+impl RunEnd {
+    fn new(status: ScheduleRunStatus) -> Self {
+        Self {
+            status,
+            error: None,
+            summary: None,
+            watch_hash: None,
+            unanswered: None,
+            may_retry: false,
+        }
+    }
 }
 
 /// Runs due jobs until dropped.
@@ -440,6 +528,10 @@ struct ThreadRunState {
     always_allowed: HashSet<String>,
     abort: Option<AbortHandle>,
     schedule_run_id: Option<String>,
+    /// Whether the current turn has used a tool.
+    used_tool: bool,
+    /// The question in the current job run that nobody answered in time.
+    unanswered: Option<String>,
     turn_id: Option<String>,
     turn_start_seq: Option<u64>,
     /// `starting_model` while `ensure_model` is waking the local model.
@@ -466,6 +558,8 @@ impl ThreadRunState {
             always_allowed: HashSet::new(),
             abort: None,
             schedule_run_id: None,
+            used_tool: false,
+            unanswered: None,
             turn_id: None,
             turn_start_seq: None,
             phase: None,
@@ -604,6 +698,8 @@ pub struct MobileHostRuntime {
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
     schedule_dispatch: Mutex<()>,
+    late_clock: std::sync::Mutex<LateClock>,
+    answer_wait_secs: std::sync::atomic::AtomicU64,
     /// `~/Keel`: where phone Work/Code chats go when the Desktop has no recent folder.
     fallback_folder: std::sync::Mutex<Option<PathBuf>>,
 }
@@ -1040,6 +1136,13 @@ fn save_schedules_to_disk(data_dir: &Path, items: &[HostSchedule]) -> Result<()>
 /// Zero-token change detector: hashes relative file paths, sizes, and mtimes under `path`.
 /// If the hash matches the previous run, a scheduled 24/7 job skips waking the local LLM.
 pub fn compute_watch_hash(path: &Path) -> Result<String> {
+    watch_hash_without(path, &HashMap::new())
+}
+
+/// As [`compute_watch_hash`], leaving out files that are still exactly as the
+/// job itself saved them (`own`: SHA-256 by path). Otherwise its own report
+/// would start it again.
+fn watch_hash_without(path: &Path, own: &HashMap<String, String>) -> Result<String> {
     let meta = std::fs::metadata(path).context("watch path does not exist")?;
     let mut entries: Vec<(String, u64, u64)> = Vec::new();
     if meta.is_file() {
@@ -1055,17 +1158,21 @@ pub fn compute_watch_hash(path: &Path) -> Result<String> {
             root: &Path,
             dir: &Path,
             depth: usize,
+            own: &HashMap<String, String>,
             out: &mut Vec<(String, u64, u64)>,
         ) -> Result<()> {
-            if depth > 4 || out.len() >= MAX_WATCH_ENTRIES {
+            if depth > 4 {
                 return Ok(());
             }
             let Ok(read) = std::fs::read_dir(dir) else {
                 return Ok(());
             };
             for item in read.flatten() {
+                // Watching only a part would miss new files without a word.
                 if out.len() >= MAX_WATCH_ENTRIES {
-                    break;
+                    bail!(
+                        "the folder has more than {MAX_WATCH_ENTRIES} files; choose a smaller one"
+                    );
                 }
                 let p = item.path();
                 let name = item.file_name().to_string_lossy().into_owned();
@@ -1075,15 +1182,30 @@ pub fn compute_watch_hash(path: &Path) -> Result<String> {
                 ) {
                     continue;
                 }
+                // Office programs leave these while a file is open, and
+                // browsers while one is still coming.
+                if name.starts_with("~$")
+                    || name.starts_with(".~lock.")
+                    || name.ends_with(".crdownload")
+                    || name.ends_with(".part")
+                {
+                    continue;
+                }
                 let Ok(m) = item.metadata() else { continue };
                 if m.is_dir() {
-                    walk(root, &p, depth + 1, out)?;
+                    walk(root, &p, depth + 1, own, out)?;
                 } else if m.is_file() {
                     let rel = p
                         .strip_prefix(root)
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .into_owned();
+                    let is_own = own.get(&rel.replace('\\', "/")).is_some_and(|saved| {
+                        std::fs::read(&p).is_ok_and(|now| crate::tools::file_sha256(&now) == *saved)
+                    });
+                    if is_own {
+                        continue;
+                    }
                     let mtime = m
                         .modified()
                         .ok()
@@ -1095,7 +1217,7 @@ pub fn compute_watch_hash(path: &Path) -> Result<String> {
             }
             Ok(())
         }
-        walk(path, path, 0, &mut entries)?;
+        walk(path, path, 0, own, &mut entries)?;
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
@@ -1143,6 +1265,8 @@ impl MobileHostRuntime {
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
             schedule_dispatch: Mutex::new(()),
+            late_clock: std::sync::Mutex::new(LateClock::new(now)),
+            answer_wait_secs: ANSWER_WAIT_SECS.into(),
             fallback_folder: std::sync::Mutex::new(
                 dirs::home_dir().map(|home| thread_folder::fallback_folder(&home)),
             ),
@@ -1511,9 +1635,14 @@ impl MobileHostRuntime {
         job: Option<JobRun>,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
-        let (schedule_run_id, watch_hash, web_allowed_by_job) = match job {
-            Some(job) => (Some(job.run_id), job.watch_hash, job.allow_web),
-            None => (None, None, false),
+        let (schedule_run_id, watch_hash, web_allowed_by_job, may_retry) = match job {
+            Some(job) => (
+                Some(job.run_id),
+                job.watch_hash,
+                job.allow_web,
+                job.may_retry,
+            ),
+            None => (None, None, false, false),
         };
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
@@ -1581,15 +1710,23 @@ impl MobileHostRuntime {
                     session.title = tidy;
                 }
             }
-            session.messages.push(UiMessage {
-                id: uuid::Uuid::new_v4().to_string(),
-                role: "user".to_string(),
-                content: clean_prompt.clone(),
-                thinking: None,
-                tool_calls: Vec::new(),
-                attachments: Vec::new(),
-                status: "complete".to_string(),
-            });
+            // A job whose last try got no answer: its request is already there.
+            let already_asked = schedule_run_id.is_some()
+                && session
+                    .messages
+                    .last()
+                    .is_some_and(|last| last.role == "user" && last.content == clean_prompt);
+            if !already_asked {
+                session.messages.push(UiMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: "user".to_string(),
+                    content: clean_prompt.clone(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    attachments: Vec::new(),
+                    status: "complete".to_string(),
+                });
+            }
             session.updated_at = now_epoch();
             save_session(&self.data_dir, &session)?;
             // Only the current turn's timeline is replayable.
@@ -1600,6 +1737,8 @@ impl MobileHostRuntime {
             state.error = None;
             state.phase = starting_phase.clone();
             state.schedule_run_id.clone_from(&schedule_run_id);
+            state.used_tool = false;
+            state.unanswered = None;
             let seq = state.emit(
                 "status",
                 json!({
@@ -1638,6 +1777,7 @@ impl MobileHostRuntime {
 
         let accounts = AccountAccess::new(&self.data_dir, &session.accounts);
         let workspace_root = session.active_workspace();
+        let has_folder = workspace_root.is_some();
         let app_preset = session.app_preset;
         // A job that may browse on its own gets nothing private to give away.
         let custom_instructions = if web_allowed_by_job || cfg.personal_context.trim().is_empty() {
@@ -1668,6 +1808,9 @@ impl MobileHostRuntime {
                     .map(|s| s.always_allowed.clone())
                     .unwrap_or_default()
             };
+            let is_job = schedule_run_id.is_some();
+            // Dropped when this task ends in any way, also when it is stopped.
+            let awake = Arc::new(std::sync::Mutex::new(hold_awake(is_job)));
             // Only for this run: later messages in the same chat ask again.
             let mut lent = Vec::new();
             if web_allowed_by_job {
@@ -1736,6 +1879,7 @@ impl MobileHostRuntime {
                                     }
                                     AgentEvent::ToolCallStart { name, arguments } => {
                                         st.tool_started = Some(Instant::now());
+                                        st.used_tool = true;
                                         st.emit(
                                             "tool_start",
                                             json!({
@@ -1786,8 +1930,9 @@ impl MobileHostRuntime {
                                 let h = Arc::clone(&approve_host);
                                 let id = approve_tid.clone();
                                 let turn_id = approve_turn_id.clone();
+                                let awake = Arc::clone(&awake);
                                 async move {
-                                    let (tx, rx) = oneshot::channel();
+                                    let (tx, mut rx) = oneshot::channel();
                                     let args_json = serde_json::to_string_pretty(&arguments)
                                         .unwrap_or_default();
                                     let info = HostApprovalInfo {
@@ -1801,6 +1946,10 @@ impl MobileHostRuntime {
                                         if let Some(st) = guard.get_mut(&id).filter(|state| {
                                             state.turn_id.as_ref() == Some(&turn_id)
                                         }) {
+                                            if st.unanswered.is_some() {
+                                                // Nobody is there: do not wait again.
+                                                return ApprovalDecision::Deny;
+                                            }
                                             st.status = "waiting_approval".to_string();
                                             st.pending_approvals.insert(
                                                 aid.clone(),
@@ -1830,13 +1979,26 @@ impl MobileHostRuntime {
                                 );
                                         }
                                     }
-                                    let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
+                                    // The computer may sleep while a question waits.
+                                    set_awake(&awake, false);
+                                    let answer = if is_job {
+                                        h.answer_in_time(&mut rx).await
+                                    } else {
+                                        Some(rx.await.unwrap_or(ApprovalDecision::Deny))
+                                    };
+                                    set_awake(&awake, is_job);
+                                    // No answer never means yes. The run goes on, so
+                                    // that what it has done so far is not lost.
+                                    let decision = answer.unwrap_or(ApprovalDecision::Deny);
                                     {
                                         let mut guard = h.lock_turns();
                                         if let Some(st) = guard.get_mut(&id).filter(|state| {
                                             state.turn_id.as_ref() == Some(&turn_id)
                                         }) {
                                             st.pending_approvals.remove(&aid);
+                                            if answer.is_none() {
+                                                st.unanswered = Some(summary);
+                                            }
                                             if decision == ApprovalDecision::AllowAlways {
                                                 st.always_allowed.insert(tool.clone());
                                             }
@@ -1860,7 +2022,7 @@ impl MobileHostRuntime {
                     Err(error) => Err(error),
                 };
 
-            let (status, error, summary) = {
+            let end = {
                 let mut guard = host.lock_turns();
                 let Some(st) = guard
                     .get_mut(&tid)
@@ -1921,13 +2083,18 @@ impl MobileHostRuntime {
                 // then clear the active turn.
                 st.turn_id = None;
                 st.turn_start_seq = None;
-                (status, error, summary)
+                RunEnd {
+                    status,
+                    error,
+                    summary,
+                    watch_hash,
+                    unanswered: st.unanswered.take(),
+                    // Without a folder a job only reads, so it can start over.
+                    may_retry: may_retry && !(has_folder && st.used_tool),
+                }
             };
             if let Some(run_id) = schedule_run_id {
-                if let Err(error) = host
-                    .finish_schedule_run(&run_id, status, error, summary, watch_hash)
-                    .await
-                {
+                if let Err(error) = host.finish_schedule_run(&run_id, end).await {
                     eprintln!("Could not save schedule run outcome: {error}");
                 }
             }
@@ -1943,6 +2110,28 @@ impl MobileHostRuntime {
         }
 
         Ok((turn_id, after_seq.saturating_sub(1)))
+    }
+
+    /// The user's answer, or `None` when it took too long. Goes by the clock on
+    /// the wall, because a sleeping computer stops the other one.
+    async fn answer_in_time(
+        &self,
+        answer: &mut oneshot::Receiver<ApprovalDecision>,
+    ) -> Option<ApprovalDecision> {
+        let wait = self
+            .answer_wait_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let until = now_epoch().saturating_add(wait);
+        loop {
+            let left = until.saturating_sub(now_epoch());
+            if left == 0 {
+                return None;
+            }
+            tokio::select! {
+                decision = &mut *answer => return Some(decision.unwrap_or(ApprovalDecision::Deny)),
+                () = tokio::time::sleep(Duration::from_secs(left.min(30))) => {}
+            }
+        }
     }
 
     pub async fn cancel_thread(&self, thread_id: &str) -> bool {
@@ -1969,7 +2158,7 @@ impl MobileHostRuntime {
         };
         if let Some(run_id) = schedule_run_id {
             if let Err(error) = self
-                .finish_schedule_run(&run_id, ScheduleRunStatus::Stopped, None, None, None)
+                .finish_schedule_run(&run_id, RunEnd::new(ScheduleRunStatus::Stopped))
                 .await
             {
                 eprintln!("Could not save stopped schedule run: {error}");
@@ -2086,6 +2275,7 @@ impl MobileHostRuntime {
 
     pub async fn create_schedule(&self, input: ScheduleInput) -> Result<HostSchedule> {
         let input = input.checked()?;
+        let last_watch_hash = input.watch_baseline()?;
         let mut sched = HostSchedule {
             id: uuid::Uuid::new_v4().to_string(),
             name: input.name,
@@ -2095,14 +2285,16 @@ impl MobileHostRuntime {
             interval_minutes: input.interval_minutes,
             daily_at: input.daily_at,
             weekdays_only: input.weekdays_only,
+            days: input.days,
             allow_web: input.allow_web,
             accounts: input.accounts,
             repeat: input.repeat,
             enabled: true,
             watch_path: input.watch_path,
-            last_watch_hash: None,
+            last_watch_hash,
             last_run_at: None,
             next_run_at: 0,
+            retry_at: None,
             last_thread_id: None,
             last_status: default_idle(),
             runs: Vec::new(),
@@ -2140,6 +2332,7 @@ impl MobileHostRuntime {
 
     pub async fn update_schedule(&self, id: &str, input: ScheduleInput) -> Result<HostSchedule> {
         let input = input.checked()?;
+        let baseline = input.watch_baseline()?;
         self.edit_schedule(id, |schedule| {
             // A chat belongs to one folder or set of accounts, so a job that
             // changes them starts a new one.
@@ -2150,8 +2343,13 @@ impl MobileHostRuntime {
                 schedule.last_thread_id = None;
             }
             if schedule.watch_path != input.watch_path {
-                schedule.last_watch_hash = None;
+                schedule.last_watch_hash = baseline;
             }
+            // A job that ran its one time gets a new one.
+            if !schedule.repeat && schedule.last_run_at.is_some() {
+                schedule.enabled = true;
+            }
+            schedule.retry_at = None;
             schedule.name = input.name;
             schedule.prompt = input.prompt;
             schedule.app_preset = input.app_preset;
@@ -2159,6 +2357,7 @@ impl MobileHostRuntime {
             schedule.interval_minutes = input.interval_minutes;
             schedule.daily_at = input.daily_at;
             schedule.weekdays_only = input.weekdays_only;
+            schedule.days = input.days;
             schedule.allow_web = input.allow_web;
             schedule.accounts = input.accounts;
             schedule.repeat = input.repeat;
@@ -2177,6 +2376,9 @@ impl MobileHostRuntime {
     pub async fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<HostSchedule> {
         self.edit_schedule(id, |schedule| {
             schedule.enabled = enabled;
+            if !enabled {
+                schedule.retry_at = None;
+            }
             let now = now_epoch();
             if enabled && schedule.next_run_at <= now {
                 schedule.next_run_at = schedule.next_run_after(now)?;
@@ -2216,14 +2418,7 @@ impl MobileHostRuntime {
         Ok(removed)
     }
 
-    async fn finish_schedule_run(
-        &self,
-        id: &str,
-        status: ScheduleRunStatus,
-        error: Option<String>,
-        summary: Option<String>,
-        watch_hash: Option<String>,
-    ) -> Result<()> {
+    async fn finish_schedule_run(&self, id: &str, end: RunEnd) -> Result<()> {
         let mut guard = self.schedules.lock().await;
         let mut updated = guard.clone();
         let Some((schedule, index)) = updated.iter_mut().find_map(|schedule| {
@@ -2232,18 +2427,33 @@ impl MobileHostRuntime {
         }) else {
             return Ok(());
         };
+        let now = now_epoch();
         let run = &mut schedule.runs[index];
         if run.status != ScheduleRunStatus::Running {
             return Ok(());
         }
-        run.status = status;
-        run.error = error;
-        run.summary = summary;
-        run.finished_at = Some(now_epoch());
+        run.status = end.status;
+        run.error = end.error;
+        run.summary = end.summary;
+        run.unanswered = end.unanswered;
+        run.finished_at = Some(now);
+        let attempts = run.attempts;
         if index == 0 {
-            schedule.last_status = status.label().to_string();
-            if status == ScheduleRunStatus::Done && watch_hash.is_some() {
-                schedule.last_watch_hash = watch_hash;
+            schedule.last_status = end.status.label().to_string();
+            if end.status == ScheduleRunStatus::Done && end.watch_hash.is_some() {
+                schedule.last_watch_hash = end.watch_hash;
+            }
+            // Paused while it ran: leave it. A job that runs once is always
+            // switched off by now.
+            let paused = schedule.repeat && !schedule.enabled;
+            if end.status == ScheduleRunStatus::Error && end.may_retry && !paused {
+                let watches = schedule.watch_path.is_some();
+                let next = (schedule.repeat && !watches).then_some(schedule.next_run_at);
+                schedule.retry_at = retry_time(attempts, now, next);
+                if let Some(at) = schedule.retry_at.filter(|_| schedule.repeat && watches) {
+                    // The next look at the folder would start the same run.
+                    schedule.next_run_at = schedule.next_run_at.max(schedule.next_run_after(at)?);
+                }
             }
         }
         let saved = save_schedules_to_disk(&self.data_dir, &updated);
@@ -2251,7 +2461,26 @@ impl MobileHostRuntime {
         saved
     }
 
-    pub async fn trigger_schedule(self: &Arc<Self>, id: &str, check_watch: bool) -> Result<String> {
+    /// Files the job's chat saved in its folder: SHA-256 by path.
+    fn own_files(&self, schedule: &HostSchedule) -> HashMap<String, String> {
+        schedule
+            .last_thread_id
+            .as_deref()
+            .and_then(|id| load_session(&self.data_dir, id).ok())
+            .map(|session| {
+                session
+                    .staged_edits
+                    .into_iter()
+                    .filter(|edit| edit.status == StagedEditStatus::Applied)
+                    .filter_map(|edit| Some((edit.path.replace('\\', "/"), edit.saved_sha256?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Starts a job. `on_schedule` starts it only when it is due, and not when
+    /// the folder it watches has not changed.
+    pub async fn trigger_schedule(self: &Arc<Self>, id: &str, on_schedule: bool) -> Result<String> {
         let _dispatch = self.schedule_dispatch.lock().await;
         let sched = {
             let guard = self.schedules.lock().await;
@@ -2262,7 +2491,7 @@ impl MobileHostRuntime {
                 .context("Schedule not found")?
         };
         let now = now_epoch();
-        if check_watch && (!sched.enabled || sched.next_run_at > now) {
+        if on_schedule && sched.due_since(now).is_none() {
             bail!("Schedule is not due");
         }
         if sched
@@ -2272,22 +2501,30 @@ impl MobileHostRuntime {
         {
             bail!("This schedule is already running");
         }
-        let watch_hash = if check_watch {
-            sched
-                .watch_path
-                .as_deref()
-                .and_then(|path| compute_watch_hash(Path::new(path)).ok())
-        } else {
-            None
+        let planned = sched.enabled && sched.next_run_at <= now;
+        let retry = on_schedule && !planned;
+        let watched = sched
+            .watch_path
+            .as_deref()
+            .filter(|_| on_schedule)
+            .map(|path| watch_hash_without(Path::new(path), &self.own_files(&sched)));
+        let (status, watch_hash, problem) = match watched {
+            Some(Err(error)) => {
+                let problem = format!("Keelbot could not look in the folder it watches: {error}.");
+                (ScheduleRunStatus::Error, None, Some(problem))
+            }
+            Some(Ok(hash)) if Some(&hash) == sched.last_watch_hash.as_ref() => {
+                (ScheduleRunStatus::SkippedUnchanged, Some(hash), None)
+            }
+            Some(Ok(hash)) => (ScheduleRunStatus::Running, Some(hash), None),
+            None => (ScheduleRunStatus::Running, None, None),
         };
-        let skipped = watch_hash.is_some() && watch_hash == sched.last_watch_hash;
-        let status = if skipped {
-            ScheduleRunStatus::SkippedUnchanged
-        } else {
-            ScheduleRunStatus::Running
-        };
-        let run_id = uuid::Uuid::new_v4().to_string();
-        {
+        let starts = status == ScheduleRunStatus::Running;
+        // Hourly jobs come round soon enough; only a clock time was promised.
+        let late = (planned && sched.daily_at.is_some())
+            .then(|| self.lock_late_clock().reason(sched.next_run_at, now))
+            .flatten();
+        let run_id = {
             let mut guard = self.schedules.lock().await;
             let mut updated = guard.clone();
             let item = updated
@@ -2296,40 +2533,73 @@ impl MobileHostRuntime {
                 .context("Schedule not found")?;
             item.last_run_at = Some(now);
             item.last_status = status.label().to_string();
-            if item.repeat {
+            item.retry_at = None;
+            if !retry && item.repeat {
                 item.next_run_at = item.next_run_after(now)?;
-            } else {
+            } else if planned {
                 item.enabled = false;
             }
-            item.runs.insert(
-                0,
-                ScheduleRun {
-                    id: run_id.clone(),
-                    started_at: now,
-                    finished_at: skipped.then_some(now),
-                    thread_id: None,
-                    status,
-                    error: None,
-                    summary: None,
-                },
-            );
+            // A retry goes on with the same run. So does looking at a folder
+            // and finding the same as last time, or real results would soon be
+            // pushed out of the list.
+            let same_run = item.runs.first_mut().filter(|run| {
+                (retry && starts) || (!starts && run.status == status && run.error == problem)
+            });
+            let run_id = match same_run {
+                Some(run) if starts => {
+                    run.status = status;
+                    run.error = None;
+                    run.finished_at = None;
+                    run.attempts += 1;
+                    run.id.clone()
+                }
+                Some(run) => run.id.clone(),
+                None => {
+                    let run_id = uuid::Uuid::new_v4().to_string();
+                    item.runs.insert(
+                        0,
+                        ScheduleRun {
+                            id: run_id.clone(),
+                            started_at: now,
+                            finished_at: (!starts).then_some(now),
+                            thread_id: None,
+                            status,
+                            error: problem.clone(),
+                            summary: None,
+                            attempts: 1,
+                            due_at: late.map(|_| sched.next_run_at),
+                            late,
+                            unanswered: None,
+                        },
+                    );
+                    run_id
+                }
+            };
             item.runs.truncate(MAX_SCHEDULE_RUNS);
             save_schedules_to_disk(&self.data_dir, &updated)?;
             *guard = updated;
+            run_id
+        };
+        if let Some(problem) = problem {
+            bail!(problem);
         }
-        if skipped {
+        if !starts {
             return Ok(status.label().to_string());
         }
-        let result = self.launch_schedule_run(&sched, &run_id, watch_hash).await;
+        let run = JobRun {
+            run_id: run_id.clone(),
+            watch_hash,
+            allow_web: sched.allow_web,
+            may_retry: on_schedule,
+        };
+        let result = self.launch_schedule_run(&sched, run).await;
         if let Err(error) = &result {
-            self.finish_schedule_run(
-                &run_id,
-                ScheduleRunStatus::Error,
-                Some(error.to_string()),
-                None,
-                None,
-            )
-            .await?;
+            let end = RunEnd {
+                error: Some(error.to_string()),
+                may_retry: on_schedule,
+                ..RunEnd::new(ScheduleRunStatus::Error)
+            };
+            self.finish_schedule_run(&run_id, end).await?;
         }
         result
     }
@@ -2337,8 +2607,7 @@ impl MobileHostRuntime {
     async fn launch_schedule_run(
         self: &Arc<Self>,
         sched: &HostSchedule,
-        run_id: &str,
-        watch_hash: Option<String>,
+        job: JobRun,
     ) -> Result<String> {
         let thread_id = match sched.last_thread_id {
             Some(ref existing) if load_session(&self.data_dir, existing).is_ok() => {
@@ -2366,7 +2635,7 @@ impl MobileHostRuntime {
             let run = item
                 .runs
                 .iter_mut()
-                .find(|run| run.id == run_id)
+                .find(|run| run.id == job.run_id)
                 .context("Schedule run not found")?;
             run.thread_id = Some(thread_id.clone());
             item.last_thread_id = Some(thread_id.clone());
@@ -2377,31 +2646,58 @@ impl MobileHostRuntime {
             &thread_id,
             sched.prompt.clone(),
             false,
-            Some(JobRun {
-                run_id: run_id.to_string(),
-                watch_hash,
-                allow_web: sched.allow_web,
-            }),
+            Some(job),
             None,
         )
         .await?;
         Ok(thread_id)
     }
 
+    fn lock_late_clock(&self) -> std::sync::MutexGuard<'_, LateClock> {
+        self.late_clock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts the next due job. One at a time: there is one model, and two jobs
+    /// would only make each other slow. A job that waits for an answer does not
+    /// use the model, so it does not hold up the others.
     pub async fn run_due_schedules_once(self: &Arc<Self>) {
         let now = now_epoch();
-        let due_ids: Vec<String> = {
-            let guard = self.schedules.lock().await;
-            guard
-                .iter()
-                .filter(|s| s.enabled && s.next_run_at <= now)
-                .map(|s| s.id.clone())
-                .collect()
-        };
-        for id in due_ids {
-            let _ = self.trigger_schedule(&id, true).await;
+        self.lock_late_clock().look(now);
+        let mut due: Vec<(u64, HostSchedule)> = self
+            .list_schedules()
+            .await
+            .into_iter()
+            .filter_map(|schedule| Some((schedule.due_since(now)?, schedule)))
+            .collect();
+        due.sort_by_key(|(since, _)| *since);
+        for (_, schedule) in due {
+            {
+                let turns = self.lock_turns();
+                if turns
+                    .values()
+                    .any(|turn| turn.schedule_run_id.is_some() && turn.status == "running")
+                {
+                    return;
+                }
+                // Someone is writing in the job's chat, or it still waits for
+                // an answer: look again soon.
+                let chat = schedule.last_thread_id.as_ref();
+                if chat.is_some_and(|id| turns.get(id).is_some_and(|turn| turn.turn_id.is_some())) {
+                    continue;
+                }
+            }
+            let _ = self.trigger_schedule(&schedule.id, true).await;
         }
     }
+}
+
+/// Tests must not touch the computer they run on.
+fn hold_awake(wanted: bool) -> Option<KeepAwake> {
+    (wanted && !cfg!(test)).then(KeepAwake::start).flatten()
+}
+
+fn set_awake(held: &std::sync::Mutex<Option<KeepAwake>>, wanted: bool) {
+    *held.lock().unwrap_or_else(|e| e.into_inner()) = hold_awake(wanted);
 }
 
 /// Phone access and jobs in one, for a computer without the Desktop window.
@@ -2952,6 +3248,10 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     .get("weekdays_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                days: payload
+                    .get("days")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
                 // Browsing without asking and accounts are granted at the
                 // computer only.
                 allow_web: false,
@@ -2961,6 +3261,10 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
                 next_run_at: payload.get("next_run_at").and_then(Value::as_u64),
+                watch_from_now: payload
+                    .get("watch_from_now")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 watch_path: text("watch_path"),
             };
             let created = match rt
@@ -3649,6 +3953,312 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Plays `script` in order, then repeats the last step. A step is the
+    /// `delta` of the answer, or `None` for a server error.
+    async fn job_host(
+        dir: &Path,
+        script: Vec<Option<Value>>,
+    ) -> (Arc<MobileHostRuntime>, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    raw.extend_from_slice(&buf[..read]);
+                    let body = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                    let whole = body
+                        .is_some_and(|at| serde_json::from_slice::<Value>(&raw[at + 4..]).is_ok());
+                    if whole || read == 0 {
+                        break;
+                    }
+                }
+                let step = count.fetch_add(1, Ordering::SeqCst).min(script.len() - 1);
+                let response = match &script[step] {
+                    Some(delta) => {
+                        let chunk = json!({ "choices": [{ "delta": delta }] });
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n")
+                    }
+                    None => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let host = MobileHostRuntime::new(
+            dir.to_path_buf(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            Some(EndpointOverride {
+                base_url,
+                model_name: "test".to_string(),
+                model_id: None,
+                api_key: None,
+            }),
+            None,
+        );
+        (host, asked)
+    }
+
+    fn says(text: &str) -> Option<Value> {
+        Some(json!({ "content": text }))
+    }
+
+    fn calls(tool: &str, arguments: Value) -> Option<Value> {
+        Some(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_1", "type": "function",
+            "function": { "name": tool, "arguments": arguments.to_string() } }] }),
+        )
+    }
+
+    /// Makes the first job's next time, or its retry, come now.
+    async fn make_due(host: &Arc<MobileHostRuntime>, retry: bool) {
+        let mut guard = host.schedules.lock().await;
+        if retry {
+            assert!(guard[0].retry_at.is_some_and(|at| at > now_epoch()));
+            guard[0].retry_at = Some(1);
+        } else {
+            guard[0].next_run_at = 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_is_tried_again_in_the_same_run() {
+        let dir = temp_dir("job_retry");
+        let (host, _) = job_host(&dir, vec![None, None, says("Here it is.")]).await;
+        let made = host
+            .create_schedule(job(json!({
+                "name": "Once", "prompt": "What is new?", "daily_at": "08:05",
+                "repeat": false, "next_run_at": 1
+            })))
+            .await
+            .unwrap();
+        host.run_due_schedules_once().await;
+        let failed = wait_until_done(&host, 1).await;
+        assert_eq!(failed.runs[0].status, ScheduleRunStatus::Error);
+        assert_eq!(failed.runs[0].late, Some(LateReason::NotOpen));
+        assert_eq!(failed.runs[0].due_at, Some(1));
+        assert!(!failed.enabled, "a job for one time has had its time");
+        // Not before its time.
+        host.run_due_schedules_once().await;
+        assert_eq!(host.list_schedules().await[0].runs[0].attempts, 1);
+
+        for _ in 0..2 {
+            make_due(&host, true).await;
+            host.run_due_schedules_once().await;
+            wait_until_done(&host, 1).await;
+        }
+        let done = host.list_schedules().await.remove(0);
+        assert_eq!(done.runs[0].status, ScheduleRunStatus::Done);
+        assert_eq!(done.runs[0].id, failed.runs[0].id);
+        assert_eq!(done.runs[0].attempts, 3);
+        assert_eq!(done.runs[0].summary.as_deref(), Some("Here it is."));
+        assert!(done.retry_at.is_none() && !done.enabled);
+        let chat = load_session(&dir, done.last_thread_id.as_ref().unwrap()).unwrap();
+        let questions = chat.messages.iter().filter(|m| m.role == "user").count();
+        assert_eq!(questions, 1, "{:?}", chat.messages);
+
+        // Changing a finished one-time job plans it again.
+        let input = json!({ "name": "Once", "prompt": "x", "daily_at": "08:05", "repeat": false });
+        let again = host.update_schedule(&made.id, job(input)).await.unwrap();
+        assert!(again.enabled && again.next_run_at > now_epoch());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retries_end_and_pausing_stops_them() {
+        let dir = temp_dir("job_retry_end");
+        let (host, asked) = job_host(&dir, vec![None]).await;
+        let made = host
+            .create_schedule(job(json!({ "name": "a", "prompt": "b", "next_run_at": 1 })))
+            .await
+            .unwrap();
+        // "Run now" shows its failure at once.
+        host.trigger_schedule(&made.id, false).await.unwrap();
+        assert!(wait_until_done(&host, 1).await.retry_at.is_none());
+
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        assert!(wait_until_done(&host, 2).await.retry_at.is_some());
+        host.set_schedule_enabled(&made.id, false).await.unwrap();
+        assert!(host.list_schedules().await[0].retry_at.is_none());
+
+        host.set_schedule_enabled(&made.id, true).await.unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        for _ in 0..3 {
+            wait_until_done(&host, 3).await;
+            make_due(&host, true).await;
+            host.run_due_schedules_once().await;
+        }
+        let ended = wait_until_done(&host, 3).await;
+        assert_eq!(ended.runs[0].attempts, 4);
+        assert_eq!(ended.runs[0].status, ScheduleRunStatus::Error);
+        assert!(ended.retry_at.is_none() && ended.enabled);
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_folder_job_that_already_did_something_is_not_repeated() {
+        let dir = temp_dir("job_no_repeat");
+        let folder = dir.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let look = calls("list_directory", json!({ "path": "." }));
+        let (host, _) = job_host(&dir, vec![None, look, None]).await;
+        host.create_schedule(job(json!({
+            "name": "a", "prompt": "b", "app_preset": "general",
+            "workspace_path": folder, "next_run_at": 1
+        })))
+        .await
+        .unwrap();
+        host.run_due_schedules_once().await;
+        assert!(wait_until_done(&host, 1).await.retry_at.is_some());
+        make_due(&host, true).await;
+        host.run_due_schedules_once().await;
+        let ended = wait_until_done(&host, 1).await;
+        assert_eq!(ended.runs[0].status, ScheduleRunStatus::Error);
+        assert_eq!(ended.runs[0].attempts, 2);
+        assert_eq!(ended.retry_at, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn two_due_jobs_run_one_after_the_other() {
+        let dir = temp_dir("job_queue");
+        let (host, asked) = job_host(&dir, vec![says("ok")]).await;
+        for (name, at) in [("second", 2), ("first", 1)] {
+            host.create_schedule(job(
+                json!({ "name": name, "prompt": "b", "next_run_at": at }),
+            ))
+            .await
+            .unwrap();
+        }
+        let started = || async {
+            let jobs = host.list_schedules().await;
+            let count = |name: &str| jobs.iter().find(|j| j.name == name).unwrap().runs.len();
+            (count("first"), count("second"))
+        };
+        // On this one-threaded test the first run cannot end in between.
+        host.run_due_schedules_once().await;
+        assert_eq!(started().await, (1, 0));
+        host.run_due_schedules_once().await;
+        assert_eq!(started().await, (1, 0));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while started().await != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                host.run_due_schedules_once().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_watching_job_starts_only_for_a_change_by_someone_else() {
+        let dir = temp_dir("job_watch");
+        let folder = dir.join("inbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("old.txt"), "old").unwrap();
+        let (host, asked) = job_host(&dir, vec![says("One new file.")]).await;
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        host.create_schedule(job(json!({
+            "name": "Inbox", "prompt": "What is new?", "app_preset": "general",
+            "workspace_path": folder, "watch_path": folder, "watch_from_now": true,
+            "interval_minutes": 5, "next_run_at": 1
+        })))
+        .await
+        .unwrap();
+        // Looking many times leaves one line, so results are not pushed out.
+        for _ in 0..3 {
+            make_due(&host, false).await;
+            host.run_due_schedules_once().await;
+        }
+        let quiet = wait_until_done(&host, 1).await;
+        assert_eq!(quiet.runs[0].status, ScheduleRunStatus::SkippedUnchanged);
+        assert_eq!(asked(), 0);
+
+        std::fs::write(folder.join("new.txt"), "new").unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        let ran = wait_until_done(&host, 2).await;
+        assert_eq!(ran.runs[0].status, ScheduleRunStatus::Done);
+        assert_eq!(asked(), 1);
+
+        // A folder that is away is a problem, not a change.
+        let away = dir.join("away");
+        std::fs::rename(&folder, &away).unwrap();
+        for _ in 0..2 {
+            make_due(&host, false).await;
+            host.run_due_schedules_once().await;
+        }
+        let lost = wait_until_done(&host, 3).await;
+        assert_eq!(lost.runs[0].status, ScheduleRunStatus::Error);
+        assert!(lost.runs[0].error.as_ref().unwrap().contains("folder"));
+        std::fs::rename(&away, &folder).unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        let back = wait_until_done(&host, 4).await;
+        assert_eq!(back.runs[0].status, ScheduleRunStatus::SkippedUnchanged);
+        assert_eq!(asked(), 1);
+
+        // Opening a file in Office, or a download that is not ready.
+        std::fs::write(folder.join("~$new.docx"), "x").unwrap();
+        std::fs::write(folder.join("big.pdf.crdownload"), "x").unwrap();
+
+        // What the job saved itself, also as a workbook, does not count until
+        // someone else changes it.
+        let chat = back.last_thread_id.as_ref().unwrap();
+        for path in ["report.md", "table.xlsx"] {
+            let mut edit = crate::eval_cases::fixture_edit(path, "", "a,b\n1,2\n");
+            edit.kind = crate::tools::StagedEditKind::Create;
+            edit.old_content = None;
+            apply_staged_edit(&folder, &mut edit).unwrap();
+            let mut session = load_session(&dir, chat).unwrap();
+            session.staged_edits.push(edit);
+            save_session(&dir, &session).unwrap();
+        }
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        assert_eq!(asked(), 1);
+        std::fs::write(folder.join("report.md"), "changed by hand").unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        wait_until_done(&host, 5).await;
+        assert_eq!(asked(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_answers_means_no_and_the_job_goes_on() {
+        let dir = temp_dir("job_unanswered");
+        let search = || calls("web_search", json!({ "query": "Turku" }));
+        let (host, asked) =
+            job_host(&dir, vec![search(), search(), says("Without the web.")]).await;
+        host.answer_wait_secs
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        host.create_schedule(job(json!({ "name": "a", "prompt": "b", "next_run_at": 1 })))
+            .await
+            .unwrap();
+        host.run_due_schedules_once().await;
+        let done = wait_until_done(&host, 1).await;
+        assert_eq!(done.runs[0].status, ScheduleRunStatus::Done);
+        assert_eq!(done.runs[0].summary.as_deref(), Some("Without the web."));
+        let question = done.runs[0].unanswered.as_deref().unwrap();
+        assert!(question.contains("Turku"), "{question}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_job_that_reads_an_account_leaves_its_chat_sealed() {
         let dir = temp_dir("job_account");
@@ -3724,6 +4334,9 @@ mod tests {
             json!({ "name": "x", "prompt": "x", "daily_at": "25:00" }),
             // Files in reach, nobody watching, and the web: never without asking.
             json!({ "name": "x", "prompt": "x", "app_preset": "general", "allow_web": true }),
+            json!({ "name": "x", "prompt": "x", "allow_web": true, "watch_path": "/work" }),
+            json!({ "name": "x", "prompt": "x", "daily_at": "08:05", "days": [8] }),
+            json!({ "name": "x", "prompt": "x", "watch_path": "/no/such/folder", "watch_from_now": true }),
         ] {
             assert!(
                 host.create_schedule(job(bad.clone())).await.is_err(),

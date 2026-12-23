@@ -663,6 +663,55 @@ async def keelbot_jobs(browser, port):
     assert not page.errors, page.errors
     await page.close()
 
+async def keelbot_schedules(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('[data-view=keelbot]').click()
+    view = page.locator('#view-keelbot')
+    await view.get_by_role('button', name='New job').click()
+    await view.locator('[name=prompt]').fill('Tell me what is new')
+    when = view.locator('[name=when]')
+    # Watching needs a folder to watch.
+    assert await when.locator('[value=change]').count() == 0
+    await when.select_option('days')
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Choose at least one day.', exact=True).wait_for()
+    await view.get_by_label('Mon', exact=True).check()
+    await view.get_by_label('Thu', exact=True).check()
+    await view.locator('[name=where]').select_option('folder')
+    assert await view.get_by_label('Thu', exact=True).is_checked()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-days.png'))
+    await view.get_by_role('button', name='Choose folder').click()
+    await view.get_by_role('button', name='Change folder').wait_for()
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Mon and Thu at 08:05', exact=False).wait_for()
+    # Changing the job keeps its days.
+    await view.get_by_role('button', name='Change', exact=True).click()
+    assert await view.get_by_label('Mon', exact=True).is_checked()
+    await when.select_option('change')
+    await page.screenshot(path=str(OUTPUT / 'keelbot-watch.png'))
+    await view.get_by_role('button', name='Save changes').click()
+    await view.get_by_text('When the folder changes', exact=False).wait_for()
+    saved = await page.evaluate("window.__test.calls.filter(c=>c.cmd==='save_host_schedule').at(-1).args.input")
+    assert saved['watch_path'] == saved['workspace_path'] and saved['watch_from_now'] and not saved['days'], saved
+    # A failure that will be tried again is news about the job, not a result.
+    await page.evaluate("""() => {
+      const now = Math.floor(Date.now()/1000);
+      Object.assign(window.__jobs[0], {retry_at: now+300, last_run_at: now, runs:[{id:'r1',status:'error',error:'No AI model',attempts:1,started_at:now,finished_at:now}]});
+    }""")
+    await view.get_by_text('Did not work. Trying again', exact=False).wait_for()
+    assert await view.locator('.keelbot-result').count() == 0
+    await page.screenshot(path=str(OUTPUT / 'keelbot-retry.png'))
+    await page.evaluate("""() => {
+      const now = Math.floor(Date.now()/1000);
+      Object.assign(window.__jobs[0], {retry_at: null, runs:[{id:'r1',status:'done',summary:'Two new files.',attempts:2,late:'asleep',due_at:now-3600,unanswered:'Search the web for: `Turku`',started_at:now,finished_at:now}]});
+    }""")
+    await view.get_by_text('The computer was asleep then.', exact=False).wait_for()
+    await view.get_by_text('Worked on try 2.', exact=True).wait_for()
+    await view.get_by_text('Nobody answered in time', exact=False).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-notes.png'))
+    assert not page.errors, page.errors
+    await page.close()
+
 async def github_account(browser, port):
     page = await new_page(browser, port)
     await page.locator('[data-view=keelbot]').click()
@@ -1274,6 +1323,7 @@ async def main(port):
         await job_chats_stay_closed(browser, port)
         await home_activity(browser, port)
         await keelbot_jobs(browser, port)
+        await keelbot_schedules(browser, port)
         await github_account(browser, port)
         await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)

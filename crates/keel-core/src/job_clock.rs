@@ -13,7 +13,8 @@ fn parse_time(raw: &str) -> Result<NaiveTime> {
         .with_context(|| format!("\"{}\" is not a time of day such as 08:05", raw.trim()))
 }
 
-/// The first `daily_at` strictly after `now` (both epoch seconds) in `zone`.
+/// The first `daily_at` strictly after `now` (both epoch seconds) in `zone`,
+/// on a day that `runs_on` accepts.
 ///
 /// Works from the calendar, not by adding 24 hours, so the job stays at the
 /// same clock time when summer time starts or ends.
@@ -21,7 +22,7 @@ pub fn next_daily_run<Tz: TimeZone>(
     zone: &Tz,
     now: u64,
     daily_at: &str,
-    weekdays_only: bool,
+    runs_on: impl Fn(Weekday) -> bool,
 ) -> Result<u64> {
     let time = parse_time(daily_at)?;
     let now = i64::try_from(now).context("time out of range")?;
@@ -30,12 +31,12 @@ pub fn next_daily_run<Tz: TimeZone>(
         .single()
         .context("time out of range")?
         .date_naive();
-    // Eight days covers a weekend plus today's time having passed.
+    // Eight days covers one chosen day a week plus today's time having passed.
     for offset in 0..8 {
         let Some(date) = today.checked_add_days(Days::new(offset)) else {
             break;
         };
-        if weekdays_only && matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        if !runs_on(date.weekday()) {
             continue;
         }
         let wanted = date.and_time(time);
@@ -79,7 +80,10 @@ mod tests {
     }
 
     fn next(now: u64, time: &str, weekdays: bool) -> u64 {
-        next_daily_run(&Helsinki, now, time, weekdays).unwrap()
+        next_daily_run(&Helsinki, now, time, |day| {
+            !weekdays || day.number_from_monday() < 6
+        })
+        .unwrap()
     }
 
     #[test]
@@ -96,6 +100,15 @@ mod tests {
             next(at(2026, 12, 31, 12, 0), "8:05", false),
             at(2027, 1, 1, 8, 5)
         );
+    }
+
+    #[test]
+    fn one_chosen_day_comes_once_a_week() {
+        let next = |now| next_daily_run(&Helsinki, now, "08:05", |day| day == Weekday::Wed);
+        // 2026-12-23 is a Wednesday.
+        let wednesday = at(2026, 12, 23, 8, 5);
+        assert_eq!(next(at(2026, 12, 23, 7, 0)).unwrap(), wednesday);
+        assert_eq!(next(wednesday).unwrap(), at(2026, 12, 30, 8, 5));
     }
 
     #[test]
