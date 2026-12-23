@@ -31,6 +31,10 @@ Fixes that came out of this round:
 - [#210](https://github.com/olivermikkola/keel-desktop/pull/210) Check Documents keeps answers that copy the option number
 - [#208](https://github.com/olivermikkola/keel-desktop/pull/208) New chats start in a folder that exists
 - [#209](https://github.com/olivermikkola/keel-desktop/pull/209) Readable empty-folder text in Photo Slides; the voice button opens Voice
+- [#212](https://github.com/olivermikkola/keel-desktop/pull/212) Steps show which lines were read and when a search found nothing
+- [#214](https://github.com/olivermikkola/keel-desktop/pull/214) Tests that failed at random; most of the edits were made by a local model
+- [#215](https://github.com/olivermikkola/keel-desktop/pull/215) A model on this computer is no longer described as billed
+- [keel-code #137](https://github.com/olivermikkola/keel-code/pull/137) Git works in the separate copy that Code makes
 - [keel-code #136](https://github.com/olivermikkola/keel-code/pull/136) Code mode's search understands `this|that`; before, it found nothing
 
 ## What does not work well enough
@@ -39,7 +43,8 @@ Fixes that came out of this round:
 | --- | --- |
 | **Make Pictures** | Asks for a local address or a program and a model file. Nothing can be installed from the app. Models that come in several files cannot be used at all. |
 | **Voice** | Keel downloads the voice model, but the user must find the program that runs it (Whisper, Piper). The one speech-to-text model on offer is the smallest, and the one voice is English. |
-| **Code with a local model** | A small real bug: 17 minutes of searching and no change. One cause is fixed (keel-code #136); the job has to be tried again. |
+| **Code with a local model** | Depends on the model. The same small bug: Bonsai 2.5 27B read code for 50 minutes and changed nothing; Qwen4 35B did the edits in 9 minutes. But its fix did not work, and it said it did after five lucky test runs. |
+| **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
 | **Short Videos** | Needs FFmpeg, which the user must install. |
 | **Keel Code engine** | Must be installed separately; without it, Code falls back to a simpler built-in engine. |
 | **Waiting** | Shows "Working…" for minutes. No sign of how far it is or how long it takes. |
@@ -71,7 +76,7 @@ This changes today's rule that such programs [stay user-managed](ai-hub.md). It 
 - Show progress: which file or step, how many are left, and time used.
 - Check the finished job against the request where Keel can: number of rows, columns, files that were meant to be read.
 - A clear message when a tool call was cut off, instead of a JSON error.
-- Tell the model when it repeats the same search, and show the user when a search found nothing. Today it gets the same green tick.
+- Tell the model when it repeats the same search.
 - Better names for conversations. One was called "The test".
 
 *Done when:* the business test set runs on the recommended local model with no silent mistakes, and every stop explains itself.
@@ -97,8 +102,10 @@ This changes today's rule that such programs [stay user-managed](ai-hub.md). It 
 
 Keel Code is its own project and does the work here. Desktop needs:
 
-- The same small bug fixed by a local model from start to finish, as a repeatable test.
-- A clear recommendation of which local models are good enough for code.
+- The same small bug fixed by a local model from start to finish, as a repeatable test. The result must be measured, not taken from the model's own report.
+- A clear recommendation of which local models are good enough for code. Qwen4 35B is the first candidate; it used about 21 GB of memory and needs a newer engine.
+- Update the engine, and say "this model needs a newer engine" when that is the reason.
+- For a test that fails only sometimes: run it many times before and after the change.
 - The Keel Code program included in the installer.
 - The same progress display as Work.
 
