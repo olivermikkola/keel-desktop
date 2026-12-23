@@ -1179,7 +1179,8 @@ pub fn ensure_cells_not_split(content: &str) -> Result<()> {
             .delimiter(delimiter)
             .from_reader(table.as_bytes());
         let mut columns = None;
-        let mut split = Vec::new();
+        let mut split = 0;
+        let mut unquoted = Vec::new();
         for record in reader.records() {
             let record = record?;
             let cells: Vec<&str> = record.iter().collect();
@@ -1188,20 +1189,43 @@ pub fn ensure_cells_not_split(content: &str) -> Result<()> {
             if used.is_some_and(|last| last >= columns)
                 && cells.windows(2).any(|pair| continues(pair[0], pair[1]))
             {
-                split.push(cells.join(&char::from(delimiter).to_string()));
+                split += 1;
+                unquoted.extend(split_cells(&cells, char::from(delimiter)));
             }
         }
-        if let (Some(first), Some(columns)) = (split.first(), columns) {
+        if let (Some(columns), true) = (columns, split > 0) {
             let mark = char::from(delimiter);
-            let row: String = first.chars().take(200).collect();
+            // Name the cells, ready to copy. A whole row, printed without its
+            // quotes, made a model resend cells it had already fixed.
+            unquoted.truncate(10);
             bail!(
-                "Nothing was created. {} row{} more cells than the {columns} columns of the first row, because a cell has {mark} inside its text. Put double quotes around every cell that contains {mark} and send the full content again. First such row: {row}",
-                split.len(),
-                if split.len() == 1 { " has" } else { "s have" },
+                "Nothing was created. {split} row{} more cells than the {columns} columns of the first row, because a cell has {mark} inside its text and no double quotes around it. Write these cells with the quotes, exactly like this, and send the full content again:\n{}",
+                if split == 1 { " has" } else { "s have" },
+                unquoted.join("\n"),
             );
         }
     }
     Ok(())
+}
+
+/// The cells of a row that were cut at `mark`, put back together and quoted.
+fn split_cells(cells: &[&str], mark: char) -> Vec<String> {
+    let mut whole: Vec<(String, bool)> = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        match whole.last_mut() {
+            Some((text, cut)) if continues(cells[i - 1], cell) => {
+                text.push(mark);
+                text.push_str(cell);
+                *cut = true;
+            }
+            _ => whole.push((cell.to_string(), false)),
+        }
+    }
+    let quoted = |text: String| format!("\"{}\"", text.replace('"', "\"\""));
+    whole
+        .into_iter()
+        .filter_map(|(text, cut)| cut.then(|| quoted(text)))
+        .collect()
 }
 
 /// Whether `right` reads as the rest of `left`: "events" + " approvals", or "1" + "850.00".
@@ -1371,7 +1395,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.contains("v0.6.0,Code,Streaming events, approvals"),
+            error.ends_with("\n\"Streaming events, approvals, and sessions.\""),
             "{error}"
         );
 
@@ -1394,6 +1418,23 @@ mod tests {
         ] {
             ensure_cells_not_split(fine).unwrap();
         }
+    }
+
+    /// From a real run: the model had quoted one cell, was shown the row without
+    /// those quotes, and sent the same table until the job was stopped.
+    #[test]
+    fn the_refusal_names_only_the_cells_that_still_need_quotes() {
+        let error = ensure_cells_not_split(
+            "Version,Change,Who\nv1,\"Reads, changes and saves.\",People in Work, such as \"Oy\", and others\nv2,\"Quoted, so fine\",Everyone\n",
+        )
+        .unwrap_err()
+        .to_string();
+        let cells: Vec<&str> = error.lines().skip(1).collect();
+        assert_eq!(
+            cells,
+            ["\"People in Work, such as \"\"Oy\"\", and others\""],
+            "{error}"
+        );
     }
 
     #[test]
