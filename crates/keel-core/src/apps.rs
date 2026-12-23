@@ -151,6 +151,7 @@ impl AppPreset {
                 "search_files",
                 "propose_edit",
                 "create_file",
+                "edit_workbook",
                 "delete_file",
                 "rename_file",
                 "run_sql",
@@ -235,7 +236,7 @@ impl AppPreset {
                 "This chat is the Websites app. Use list_files to find existing assets/ PNGs; reference them with relative img src paths when appropriate. Build what the user asks as a self-contained web page in index.html (with inline CSS and JavaScript unless separate files are requested), and put the <script> last, right before </body>, so everything it uses exists when it runs. Keep the layout responsive and clean, with real content instead of placeholders, and avoid external network fonts or CDN scripts so it previews reliably offline. To update an existing page, read it first and use propose_edit. If the tool says the file is staged, tell the user there is a draft to preview and save."
             }
             AppPreset::Sheets => {
-                "This chat is the Sheets app. Work with CSV and Excel tables in the workspace. To answer questions about a .csv or .xlsx file, query it with run_sql (for example SELECT * FROM \"sales.csv\") and report exact numbers from the result. When asked to create or update a table, write a .csv file using create_file or propose_edit with a header row first, quoting any field containing commas."
+                "This chat is the Sheets app. Work with CSV and Excel tables in the workspace. To answer questions about a .csv or .xlsx file, query it with run_sql (for example SELECT * FROM \"sales.csv\") and report exact numbers from the result. When asked to create a table, use create_file with a .csv or .xlsx path and CSV content with a header row first, quoting any field containing commas. Change an existing .xlsx with edit_workbook and a .csv with propose_edit."
             }
             AppPreset::Docs => {
                 "This chat is the Docs app. Write documents as clean Markdown (.md) files with a # title, ## sections, concise paragraphs, and lists or tables where helpful. Write complete text rather than placeholders. To revise an existing document, read it first and use propose_edit."

@@ -1,4 +1,5 @@
 //! Reads Excel workbooks (`.xlsx`, `.xlsm`). Values are the ones Excel last calculated and stored.
+use crate::formulas::{self, Entry, Grid, Value};
 use anyhow::{bail, Context, Result};
 use calamine::{DataRef, ExcelDateTime, Reader, SheetType, SheetVisible, Xlsx};
 use regex::Regex;
@@ -22,6 +23,8 @@ pub struct Cell {
     /// Counted from 0, so A is 0.
     pub column: usize,
     pub text: String,
+    /// Set for numbers and dates. A date is Excel's day count.
+    pub number: Option<f64>,
     pub formula: Option<String>,
     /// The file holds the formula but not its result, because no spreadsheet program has saved it.
     pub not_calculated: bool,
@@ -101,7 +104,7 @@ pub fn column_name(mut index: usize) -> String {
     String::from_utf8(name).unwrap_or_default()
 }
 
-fn number_text(value: f64) -> String {
+pub fn number_text(value: f64) -> String {
     // Excel keeps 15 digits, so 0.1 + 0.2 shows as 0.3.
     let rounded = format!("{value:.14e}").parse().unwrap_or(value);
     // Adding zero turns -0 into 0.
@@ -168,7 +171,63 @@ fn check_unpacked_size(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The workbook as Excel would show it.
 pub fn read_workbook(bytes: &[u8]) -> Result<Vec<Sheet>> {
+    let mut sheets = read_stored(bytes)?;
+    correct_results(&mut sheets);
+    Ok(sheets)
+}
+
+/// Replaces stored results that no program has calculated.
+fn correct_results(sheets: &mut [Sheet]) {
+    let names: Vec<String> = sheets.iter().map(|sheet| sheet.name.clone()).collect();
+    let mut grids = grids(sheets);
+    let untrusted = formulas::untrusted_results(&names, &grids);
+    if untrusted.is_empty() {
+        return;
+    }
+    let results = formulas::recalculate(&names, &mut grids, &untrusted);
+    for (index, sheet) in sheets.iter_mut().enumerate() {
+        for row in &mut sheet.rows {
+            for cell in &mut row.cells {
+                if let Some(result) = results.get(&(index, (row.number - 1, cell.column))) {
+                    cell.number = *result;
+                    cell.text = result.map_or(String::new(), number_text);
+                    cell.not_calculated = result.is_none();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn grids(sheets: &[Sheet]) -> Vec<Grid> {
+    sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .rows
+                .iter()
+                .map(|row| {
+                    let cells = row.cells.iter().map(|cell| {
+                        let value = match cell.number {
+                            Some(number) => Value::Number(number),
+                            None if cell.not_calculated || cell.text.starts_with('#') => {
+                                Value::Unknown
+                            }
+                            None => Value::Text,
+                        };
+                        let formula = cell.formula.clone();
+                        (cell.column, Entry { value, formula })
+                    });
+                    (row.number - 1, cells.collect())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The workbook with exactly the results the file holds.
+pub(crate) fn read_stored(bytes: &[u8]) -> Result<Vec<Sheet>> {
     check_unpacked_size(bytes)?;
     let mut book: Xlsx<_> =
         Xlsx::new(Cursor::new(bytes)).context("Could not read this Excel workbook")?;
@@ -204,9 +263,16 @@ pub fn read_workbook(bytes: &[u8]) -> Result<Vec<Sheet>> {
             if count > MAX_CELLS {
                 bail!("This workbook has more than {MAX_CELLS} filled cells. Save the sheet you need as its own file.");
             }
+            let number = match &record.value {
+                DataRef::Int(n) => Some(*n as f64),
+                DataRef::Float(f) => Some(*f),
+                DataRef::DateTime(d) => Some(d.as_f64()),
+                _ => None,
+            };
             let cell = Cell {
                 column,
                 text,
+                number,
                 formula: record.formula,
                 not_calculated,
             };
@@ -528,6 +594,7 @@ pub(crate) mod tests {
             cells: vec![Cell {
                 column: 2,
                 text: "1".into(),
+                number: Some(1.0),
                 formula: Some(formula.into()),
                 not_calculated: false,
             }],
@@ -544,6 +611,24 @@ pub(crate) mod tests {
         ] {
             assert!(!row(data).is_total(), "{data}");
         }
+    }
+
+    #[test]
+    fn a_total_the_exporting_program_never_calculated_is_not_shown_as_zero() {
+        let mut book = Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write(0, 0, 40).unwrap();
+        sheet.write(1, 0, 2.5).unwrap();
+        // Without a result, the library stores 0, as many exporting programs do.
+        sheet.write(2, 0, Formula::new("=SUM(A1:A2)")).unwrap();
+        sheet
+            .write(3, 0, Formula::new("=IF(A3>1,\"a\",\"b\")"))
+            .unwrap();
+        let text = to_text(&read_workbook(&book.save_to_buffer().unwrap()).unwrap());
+        assert!(
+            text.contains("row 3: 42.5\nrow 4: (not calculated)"),
+            "{text}"
+        );
     }
 
     #[test]

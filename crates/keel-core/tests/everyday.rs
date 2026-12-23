@@ -531,6 +531,7 @@ fn continue_history_includes_pending_proposed_edits() {
         diff: "--- a/.github/pull_request_template.md\n+++ b/.github/pull_request_template.md\n@@ -1 +1,2 @@\n template\n+## Test plan\n".into(),
         added_lines: 1,
         removed_lines: 0,
+        cells: Vec::new(),
         status: StagedEditStatus::Pending,
     });
 

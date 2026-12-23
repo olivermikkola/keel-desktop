@@ -70,6 +70,7 @@ const TOOL_VERBS = {
   edit_file: "Edit",
   patch_file: "Edit",
   create_file: "Create",
+  edit_workbook: "Edit",
   write_file: "Write",
   delete_file: "Delete",
   rename_file: "Rename",

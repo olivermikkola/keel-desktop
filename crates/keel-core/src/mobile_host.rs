@@ -400,9 +400,8 @@ fn tool_call_summary(name: &str, arguments: &Value) -> String {
 
     let line = match name {
         "search_files" => text(arguments, "pattern"),
-        "read_file" | "list_files" | "propose_edit" | "create_file" | "delete_file" => {
-            text(arguments, "path")
-        }
+        "read_file" | "list_files" | "propose_edit" | "create_file" | "edit_workbook"
+        | "delete_file" => text(arguments, "path"),
         "rename_file" => {
             return match (text(arguments, "path"), text(arguments, "new_path")) {
                 (Some(from), Some(to)) => format!("{name} {} → {}", clipped(from), clipped(to)),

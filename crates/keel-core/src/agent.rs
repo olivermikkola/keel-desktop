@@ -160,10 +160,10 @@ use crate::guard::{
 };
 use crate::mcp::{invoke_mcp_tool, mcp_tools_to_openai_schemas, McpConfigFile, McpToolInfo};
 use crate::tools::{
-    apply_staged_edit, build_staged_edit, build_staged_edit_on, execute_sql_tool,
-    list_workspace_files_for_agent, openai_tool_schemas, read_workspace_file_or_draft,
-    run_shell_command, search_workspace_files_in, validate_workspace_root, waiting_draft,
-    StagedEdit, StagedEditKind,
+    apply_staged_edit, build_staged_edit, build_staged_edit_on, build_workbook_edit,
+    execute_sql_tool, list_workspace_files_for_agent, openai_tool_schemas,
+    read_workspace_file_or_draft, run_shell_command, search_workspace_files_in,
+    validate_workspace_root, waiting_draft, StagedEdit, StagedEditKind,
 };
 use crate::web_search::{read_url, validate_public_url, web_search};
 
@@ -345,7 +345,7 @@ where
         .filter(|name| match *name {
             "run_shell" => has_workspace && allow_shell,
             "list_files" | "read_file" | "search_files" | "propose_edit" | "create_file"
-            | "delete_file" | "rename_file" => has_workspace,
+            | "edit_workbook" | "delete_file" | "rename_file" => has_workspace,
             "run_sql" | "web_search" | "read_url" => true,
             _ => has_workspace,
         })
@@ -732,7 +732,7 @@ where
                 .get("end_line")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let draft = waiting_draft(root, waiting, path).and_then(|e| e.new_content.as_deref());
+            let draft = waiting_draft(root, waiting, path);
             Ok((
                 read_workspace_file_or_draft(root, path, draft, start, end)?,
                 None,
@@ -796,6 +796,25 @@ where
             } else {
                 Ok((
                     format!("Staged new file {path} (awaiting user review)."),
+                    Some(edit),
+                ))
+            }
+        }
+        "edit_workbook" => {
+            let root = workspace.context("No workspace folder is selected")?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .context("Missing `path`")?;
+            let changes = args.get("changes").context("Missing `changes`")?;
+            let (mut edit, note) =
+                build_workbook_edit(root, waiting_draft(root, waiting, path), path, changes)?;
+            if auto_apply {
+                apply_staged_edit(root, &mut edit)?;
+                Ok((format!("Changed {path}. {note}"), Some(edit)))
+            } else {
+                Ok((
+                    format!("Staged changes to {path} (awaiting user review). {note}"),
                     Some(edit),
                 ))
             }
