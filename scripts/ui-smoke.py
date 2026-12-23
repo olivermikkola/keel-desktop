@@ -334,7 +334,10 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   result=out; break;
  }
  case 'open_external_link': result=null;break;
- case 'list_accounts': result=[{account:'github',title:'GitHub',name:window.__github||null}];break;
+ case 'list_accounts': result=[{account:'github',title:'GitHub',name:window.__github||null},{account:'gmail',title:'Gmail',name:window.__gmail||null}];break;
+ case 'connect_gmail':
+  if (!args.clientFile.includes('installed')) throw 'That is not the file from Google. Choose the one you downloaded.';
+  window.__gmail='me@example.com';result=[{account:'gmail',title:'Gmail',name:window.__gmail}];break;
  case 'connect_github':
   if (!args.key.startsWith('github_pat_')) throw 'Use a fine-grained key. It starts with github_pat_ and can be limited to reading.';
   window.__github='test-user';result=[{account:'github',title:'GitHub',name:'test-user'}];break;
@@ -668,6 +671,17 @@ async def github_account(browser, port):
     assert saved['accounts'] == ['github'] and not saved['allow_web'] and saved['app_preset'] == 'chat', saved
     page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
     await page.locator('[data-view=connectors]').click()
+    mail = page.locator('#gmail-card')
+    await mail.get_by_role('button', name='Sign in', exact=True).click()
+    await mail.get_by_text('Choose the file from Google first.', exact=True).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'gmail-connect.png'), full_page=True)
+    choose = lambda text: mail.locator('#gmail-file').set_input_files({'name': 'client.json', 'mimeType': 'application/json', 'buffer': text})
+    await choose(b'{}')
+    await mail.get_by_role('button', name='Sign in', exact=True).click()
+    await mail.get_by_text('That is not the file from Google.', exact=False).wait_for()
+    await choose(b'{"installed":{}}')
+    await mail.get_by_role('button', name='Sign in', exact=True).click()
+    await mail.get_by_text('me@example.com · reading only', exact=True).wait_for()
     await card.get_by_role('button', name='Disconnect').click()
     await card.locator('#github-key').wait_for()
     assert not page.errors, page.errors

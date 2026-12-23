@@ -643,6 +643,7 @@ fn main() {
             commands::allow_mobile_host_firewall,
             commands::list_accounts,
             commands::connect_github,
+            commands::connect_gmail,
             commands::disconnect_account,
             commands::list_host_schedules,
             commands::save_host_schedule,

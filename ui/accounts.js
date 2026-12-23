@@ -10,48 +10,88 @@ export const GITHUB_KEY_PAGE = `https://github.com/settings/personal-access-toke
   actions: "read",
 })}`;
 
-export function githubCardHtml(name) {
-  const body = name
-    ? `<p class="muted">Keelbot can read the issues, pull requests and check results that your key reaches. It cannot change anything.</p>`
-    : `
-      <p class="muted">Let Keelbot read your issues, pull requests and check results. It cannot change anything.</p>
-      <ol class="account-steps">
-        <li><button type="button" class="btn btn-sm" id="github-key-page">Open GitHub’s key page</button><span>Reading is already chosen. Under “Repository access”, pick the repositories, then press “Generate token”.</span></li>
-        <li><label for="github-key">Paste the key here. It stays on this computer.</label>
-          <form class="row" id="github-form"><input id="github-key" class="input mono grow" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" /><button type="submit" class="btn btn-primary btn-sm">Connect</button></form></li>
-      </ol>
-      <p class="keelbot-form-error" id="github-error" role="alert"></p>`;
+const step = (page, label, text) => `<li><button type="button" class="btn btn-sm" data-page="${escapeHtml(page)}">${label}</button><span>${text}</span></li>`;
+
+const ACCOUNTS = {
+  github: {
+    title: "GitHub",
+    reads: "your issues, pull requests and check results",
+    leaving: "Disconnect GitHub? Keel deletes its key. Jobs that read GitHub stop working. To end the key itself, delete it on GitHub too.",
+    steps: `
+      ${step(GITHUB_KEY_PAGE, "Open GitHub’s key page", "Reading is already chosen. Under “Repository access”, pick the repositories, then press “Generate token”.")}
+      <li><label for="github-key">Paste the key here. It stays on this computer.</label>
+        <form class="row"><input id="github-key" class="input mono grow" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" /><button type="submit" class="btn btn-primary btn-sm">Connect</button></form></li>`,
+    missing: "Paste the key first.",
+    answer: (form) => form.querySelector("input").value.trim(),
+    connect: (invoke, key) => invoke("connect_github", { key }),
+  },
+  gmail: {
+    title: "Gmail",
+    reads: "your mail",
+    leaving: "Disconnect Gmail? Keel ends the permission at Google and deletes its key. Jobs that read your mail stop working.",
+    steps: `
+      ${step("https://console.cloud.google.com/auth/overview/personal", "Open Google’s app page", "Google calls this Personal mode: only you can use it. Choose “Desktop app”, press “Continue”, then “Download JSON”.")}
+      ${step("https://console.cloud.google.com/apis/library/gmail.googleapis.com", "Turn on the Gmail API", "Check that the same project is chosen at the top, then press “Enable”.")}
+      <li><label for="gmail-file">Choose the file you downloaded, then sign in on Google’s page. Everything stays on this computer.</label>
+        <form class="row"><input id="gmail-file" class="input grow" type="file" accept=".json,application/json" /><button type="submit" class="btn btn-primary btn-sm">Sign in</button></form></li>`,
+    missing: "Choose the file from Google first.",
+    waiting: "Finish the sign-in in your browser. Keel waits for five minutes.",
+    answer: async (form) => (await form.querySelector("input").files[0]?.text()) || "",
+    connect: (invoke, clientFile) => invoke("connect_gmail", { clientFile }),
+  },
+};
+
+export function accountCardHtml(id, name) {
+  const { title, reads, steps } = ACCOUNTS[id];
+  const intro = name ? `Keelbot can read ${reads}. It cannot change or send anything.` : `Let Keelbot read ${reads}. It cannot change or send anything.`;
   return `
     <div class="row">
-      <strong class="grow">GitHub</strong>
+      <strong class="grow">${title}</strong>
       <span class="status-dot ${name ? "ready" : ""}"></span>
-      ${name ? `<span class="muted">${escapeHtml(name)} · reading only</span><button type="button" class="btn btn-ghost btn-sm" id="github-disconnect">Disconnect</button>` : ""}
-    </div>${body}`;
+      ${name ? `<span class="muted">${escapeHtml(name)} · reading only</span><button type="button" class="btn btn-ghost btn-sm" data-disconnect>Disconnect</button>` : ""}
+    </div>
+    <p class="muted">${intro}</p>
+    ${name ? "" : `<ol class="account-steps">${steps}</ol><p class="account-note muted" role="status"></p><p class="keelbot-form-error" role="alert"></p>`}`;
 }
 
-/** Fills the GitHub card on the Connectors page. */
-export async function renderAccounts({ invoke, card, toast }) {
-  const show = (accounts) => {
-    card.innerHTML = githubCardHtml(accounts.find((item) => item.account === "github")?.name || null);
-    const on = (id, handler) => { const node = card.querySelector(id); if (node) node.onclick = handler; };
-    on("#github-key-page", () => invoke("open_external_link", { url: GITHUB_KEY_PAGE }).catch((error) => toast(String(error))));
-    on("#github-disconnect", () => {
-      if (!window.confirm("Disconnect GitHub? Keel deletes its key. Jobs that read GitHub stop working. To end the key itself, delete it on GitHub too.")) return;
-      invoke("disconnect_account", { account: "github" }).then(show).catch((error) => toast(String(error)));
+/** Fills the account cards on the Connectors page. */
+export async function renderAccounts({ invoke, cards, toast }) {
+  function show(id, accounts) {
+    const card = cards[id];
+    const account = ACCOUNTS[id];
+    card.innerHTML = accountCardHtml(id, accounts.find((item) => item.account === id)?.name || null);
+    card.querySelectorAll("[data-page]").forEach((node) => {
+      node.onclick = () => invoke("open_external_link", { url: node.dataset.page }).catch((error) => toast(String(error)));
     });
-    const form = card.querySelector("#github-form");
+    const leave = card.querySelector("[data-disconnect]");
+    if (leave) leave.onclick = () => {
+      if (!window.confirm(account.leaving)) return;
+      leave.disabled = true;
+      invoke("disconnect_account", { account: id }).then((next) => show(id, next)).catch((error) => { toast(String(error)); leave.disabled = false; });
+    };
+    const form = card.querySelector("form");
     if (!form) return;
     form.onsubmit = async (event) => {
       event.preventDefault();
-      const field = form.querySelector("#github-key");
       const button = form.querySelector("[type=submit]");
-      const problem = card.querySelector("#github-error");
+      const problem = card.querySelector(".keelbot-form-error");
+      const note = card.querySelector(".account-note");
       problem.textContent = "";
-      if (!field.value.trim()) { problem.textContent = "Paste the key first."; return; }
       button.disabled = true;
-      try { show(await invoke("connect_github", { key: field.value })); }
-      catch (error) { problem.textContent = String(error); button.disabled = false; }
+      try {
+        const answer = await account.answer(form);
+        if (!answer) throw account.missing;
+        note.textContent = account.waiting || "";
+        show(id, await account.connect(invoke, answer));
+      } catch (error) {
+        note.textContent = "";
+        problem.textContent = String(error);
+        button.disabled = false;
+      }
     };
-  };
-  try { show(await invoke("list_accounts")); } catch (error) { toast(String(error)); }
+  }
+  try {
+    const accounts = await invoke("list_accounts");
+    for (const id of Object.keys(cards)) show(id, accounts);
+  } catch (error) { toast(String(error)); }
 }
