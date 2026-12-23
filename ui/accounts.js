@@ -16,7 +16,7 @@ const ACCOUNTS = {
   github: {
     title: "GitHub",
     reads: "your issues, pull requests and check results",
-    leaving: "Disconnect GitHub? Keel deletes its key. Jobs that read GitHub stop working. To end the key itself, delete it on GitHub too.",
+    leaving: "Keel deletes its key. Jobs that read GitHub stop working. To end the key itself, delete it on GitHub too.",
     steps: `
       ${step(GITHUB_KEY_PAGE, "Open GitHub’s key page", "Reading is already chosen. Under “Repository access”, pick the repositories, then press “Generate token”.")}
       <li><label for="github-key">Paste the key here. It stays on this computer.</label>
@@ -28,7 +28,7 @@ const ACCOUNTS = {
   gmail: {
     title: "Gmail",
     reads: "your mail",
-    leaving: "Disconnect Gmail? Keel ends the permission at Google and deletes its key. Jobs that read your mail stop working.",
+    leaving: "Keel ends the permission at Google and deletes its key. Jobs that read your mail stop working.",
     steps: `
       ${step("https://console.cloud.google.com/auth/overview/personal", "Open Google’s app page", "Google calls this Personal mode: only you can use it. Choose “Desktop app”, press “Continue”, then “Download JSON”.")}
       ${step("https://console.cloud.google.com/apis/library/gmail.googleapis.com", "Turn on the Gmail API", "Check that the same project is chosen at the top, then press “Enable”.")}
@@ -55,7 +55,7 @@ export function accountCardHtml(id, name) {
 }
 
 /** Fills the account cards on the Connectors page. */
-export async function renderAccounts({ invoke, cards, toast }) {
+export async function renderAccounts({ invoke, confirmAction, cards, toast }) {
   function show(id, accounts) {
     const card = cards[id];
     const account = ACCOUNTS[id];
@@ -64,11 +64,10 @@ export async function renderAccounts({ invoke, cards, toast }) {
       node.onclick = () => invoke("open_external_link", { url: node.dataset.page }).catch((error) => toast(String(error)));
     });
     const leave = card.querySelector("[data-disconnect]");
-    if (leave) leave.onclick = () => {
-      if (!window.confirm(account.leaving)) return;
+    if (leave) leave.onclick = () => confirmAction(`Disconnect ${account.title}?`, account.leaving, "Disconnect", () => {
       leave.disabled = true;
       invoke("disconnect_account", { account: id }).then((next) => show(id, next)).catch((error) => { toast(String(error)); leave.disabled = false; });
-    };
+    });
     const form = card.querySelector("form");
     if (!form) return;
     form.onsubmit = async (event) => {

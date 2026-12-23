@@ -247,7 +247,7 @@ function formHtml(form, editing, connected) {
  * The Keelbot page, plus a quiet check that runs on every page so a finished
  * or waiting job can put a dot in the sidebar and send a notification.
  */
-export function createKeelbot({ invoke, container, badge, openThread, notify, toast, inBackground, keepRunning, isShown, onFinished, openConnectors }) {
+export function createKeelbot({ invoke, confirmAction, container, badge, openThread, notify, toast, inBackground, keepRunning, isShown, onFinished, openConnectors }) {
   let jobs = [];
   let form = null;
   let editingId = null;
@@ -364,8 +364,8 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
     on("[data-job-pause]", (node) => act(() => invoke("set_host_schedule_enabled", { id: node.dataset.jobPause, enabled: node.dataset.enabled === "true" })));
     on("[data-job-edit]", (node) => openForm(formFromJob(find(node.dataset.jobEdit)), node.dataset.jobEdit));
     on("[data-job-delete]", (node) => {
-      if (!window.confirm(`Delete the job “${find(node.dataset.jobDelete)?.name}”? Its chat stays.`)) return;
-      act(() => invoke("delete_host_schedule", { id: node.dataset.jobDelete }));
+      confirmAction("Delete this job?", `“${find(node.dataset.jobDelete)?.name}” will not run again. Its chat stays.`, "Delete job",
+        () => act(() => invoke("delete_host_schedule", { id: node.dataset.jobDelete })));
     });
     on("[data-approve]", (node) => {
       node.disabled = true;

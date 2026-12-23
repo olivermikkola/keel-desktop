@@ -21,6 +21,8 @@ let dlQueue = {paused:false,active_model_id:null,items:[]};
 const dlQueueSnap = () => ({paused:dlQueue.paused,active_model_id:dlQueue.active_model_id,items:dlQueue.items.map(i=>({...i}))});
 const emit = (event,payload) => (listeners[event] || []).forEach(fn => fn({payload}));
 window.__test = {calls:[], emit};
+// As in the app window: a promise that fails, which `if (!confirm())` takes for a yes.
+window.confirm = () => Promise.reject(new Error('window.confirm is blocked in the app; use confirmAction'));
 window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []).push(fn); }},core:{invoke:async (cmd,args={}) => {
  window.__test.calls.push({cmd,args});
  let result;
@@ -636,8 +638,10 @@ async def keelbot_jobs(browser, port):
     await view.get_by_role('button', name='Cancel').click()
     await view.get_by_role('button', name='Pause').click()
     await view.get_by_text('All jobs are paused', exact=True).wait_for()
-    page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
     await view.get_by_role('button', name='Delete').click()
+    await page.get_by_role('button', name='Cancel', exact=True).click()
+    await view.get_by_role('button', name='Delete').click()
+    await page.get_by_role('button', name='Delete job', exact=True).click()
     await view.get_by_text('No jobs yet', exact=True).wait_for()
     assert not page.errors, page.errors
     await page.close()
@@ -669,7 +673,6 @@ async def github_account(browser, port):
     await view.get_by_text('Weekdays at 08:05 · Reads GitHub', exact=False).wait_for()
     saved = await page.evaluate("window.__test.calls.find(c=>c.cmd==='save_host_schedule').args.input")
     assert saved['accounts'] == ['github'] and not saved['allow_web'] and saved['app_preset'] == 'chat', saved
-    page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
     await page.locator('[data-view=connectors]').click()
     mail = page.locator('#gmail-card')
     await mail.get_by_role('button', name='Sign in', exact=True).click()
@@ -683,6 +686,8 @@ async def github_account(browser, port):
     await mail.get_by_role('button', name='Sign in', exact=True).click()
     await mail.get_by_text('me@example.com · reading only', exact=True).wait_for()
     await card.get_by_role('button', name='Disconnect').click()
+    assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='disconnect_account')"), 'disconnected without asking'
+    await page.locator('#confirm-ok-btn').click()
     await card.locator('#github-key').wait_for()
     assert not page.errors, page.errors
     await page.close()
@@ -844,6 +849,10 @@ async def main(port):
         await page.locator('#audio-try-status').get_by_text('TTS ok', exact=False).wait_for()
         await page.screenshot(path=str(OUTPUT / 'audio-runners.png'))
         await page.locator('#audio-artifacts-list').get_by_text('smoke-stt.txt', exact=False).wait_for()
+        await page.locator('#audio-artifacts-clear').click()
+        assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='clear_audio_artifacts')"), 'deleted without asking'
+        await page.locator('#audio-artifacts-clear').get_by_text('Click again to delete all').click()
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='clear_audio_artifacts')")
         # App updates check in Settings surfaces the 1-click Update & restart banner.
         await page.locator('[data-settings-tab="general"]').click()
         await page.evaluate("window.__test.fakeUpdate = true")
