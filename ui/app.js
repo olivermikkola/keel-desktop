@@ -19,7 +19,7 @@ import {
   voiceSetupHint,
   wavToBase64,
 } from "./voice.js";
-import { assistantStatus, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
+import { assistantStatus, billingNote, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
 import { MODES, codeProfileOptions, foundNothing, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
@@ -1548,7 +1548,7 @@ function renderModelSwitcher() {
         </span>
         <span class="switcher-check">✓</span>
       </div>
-      <div class="switcher-note">Billed by that provider on your own key. Keel does not see or track your spending.</div>
+      ${billingNote(extUrl) ? `<div class="switcher-note">${billingNote(extUrl)}</div>` : ""}
       <button type="button" class="switcher-item" id="switcher-test-provider">
         <span class="switcher-item-main">
           <strong>Test connection</strong>
