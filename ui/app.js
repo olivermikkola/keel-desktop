@@ -175,7 +175,7 @@ const images = createImageWorkspace({
   selectFolder: () => els.workspacePillBtn.click(),
   openModels: () => setActiveView("models"),
   openPreset: (presetId) => createNewSession(presetId),
-  openSettings: () => openCustomizeModal(),
+  openSettings: () => openCustomizeModal({ section: "voice" }),
   notice: showToast,
 });
 
