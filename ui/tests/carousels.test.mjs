@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createPhotoSlidesStudio,
   deckTarget,
   defaultCarouselSlides,
   isScreenshotPath,
@@ -44,4 +45,19 @@ test("Build updates the deck in the editor, and never another one", () => {
   assert.deepEqual(deckTarget(editing, "/a", "Garden"), { path: "photo-slides/garden.html", replace: false });
   assert.deepEqual(deckTarget(editing, "/b", "Trip"), { path: "photo-slides/trip.html", replace: false });
   assert.deepEqual(deckTarget(null, "/a", "Trip"), { path: "photo-slides/trip.html", replace: false });
+});
+
+test("Photo Slides explains an empty folder in words, not in code", () => {
+  const shown = (workspace) => {
+    const host = { innerHTML: "", querySelector: () => ({}), querySelectorAll: () => [] };
+    const studio = createPhotoSlidesStudio({
+      invoke: async () => [], getWorkspace: () => workspace, getWorkspaceFiles: () => ["notes.md"],
+      selectFolder() {}, refresh() {}, notice() {},
+    });
+    studio.renderInto(host);
+    return host.innerHTML;
+  };
+  assert.match(shown("/photos"), />This folder has no photos\./);
+  assert.match(shown(null), />Choose a folder that has PNG or JPG photos\./);
+  assert.doesNotMatch(shown("/photos"), /\$\{/);
 });
