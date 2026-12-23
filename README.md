@@ -43,7 +43,7 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 ### Built-in apps & live viewers
 
 - **Websites** — live sandboxed HTML/CSS/JS preview with Print/PDF and standalone **Export HTML**
-- **Sheets** — `run_sql` with CSV files and Excel (`.xlsx`) sheets auto-mounted as typed SQLite tables (`INTEGER`/`REAL`/`TEXT`) plus a read-only `files` table, row/column counts, quick table filtering, and a preview of every sheet in a workbook. Keel reads Excel files; it saves tables as CSV
+- **Sheets** — `run_sql` with CSV files and Excel (`.xlsx`) sheets auto-mounted as typed SQLite tables (`INTEGER`/`REAL`/`TEXT`) plus a read-only `files` table, row/column counts, quick table filtering, and a preview of every sheet in a workbook. Keel can make new workbooks and change cells in existing ones without touching their formatting or other sheets
 - **Docs** — Markdown writer + rendered viewer
 - **Study** — interactive `Q:`/`A:` flashcards and multiple-choice quizzes with live score tracking and reset
 - **Slides** — HTML presentation preview with slide navigation, Print/PDF export, and standalone **Export HTML**

@@ -439,7 +439,7 @@ enum ColType {
 
 /// Finds the header row and its separator, and returns the text from there on. Excel in Finnish,
 /// German, French and most other European locales writes `;` because the comma is the decimal mark.
-fn csv_table(raw: &str) -> (&str, u8) {
+pub(crate) fn csv_table(raw: &str) -> (&str, u8) {
     let mut start = 0;
     for line in raw.split_inclusive('\n') {
         let (mut commas, mut semicolons, mut tabs, mut quoted) = (0, 0, 0, false);
@@ -480,7 +480,7 @@ fn is_grouped(digits: &str, sep: char) -> bool {
 
 /// Turns "1 850,00", "1.850,00" and "24 000" into "1850.00" and "24000".
 /// Returns None for anything that is not clearly such a number (dates, phone numbers, codes).
-fn plain_number(cell: &str) -> Option<String> {
+pub(crate) fn plain_number(cell: &str) -> Option<String> {
     let text = cell.trim().replace(['\u{a0}', '\u{202f}'], " ");
     let (sign, body) = match text.strip_prefix(['-', '\u{2212}']) {
         Some(rest) => ("-", rest),
@@ -507,7 +507,7 @@ fn plain_number(cell: &str) -> Option<String> {
 }
 
 /// "8.1.2027" and "08.01.2027" become "2027-01-08", which SQLite can sort, compare and do date maths on.
-fn iso_date(cell: &str) -> Option<String> {
+pub(crate) fn iso_date(cell: &str) -> Option<String> {
     let mut parts = cell.trim().split('.');
     let mut next = |max_len: usize| {
         let part = parts.next()?;

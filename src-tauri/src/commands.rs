@@ -2536,11 +2536,36 @@ pub async fn apply_staged_edit_cmd(
         .find(|e| e.id == edit_id)
         .ok_or_else(|| "Staged edit not found".to_string())?;
 
-    apply_staged_edit(&root, edit).map_err(|e| e.to_string())?;
+    apply_staged_edit(&root, edit).map_err(|e| format!("{e:#}"))?;
     session.last_code_test = None;
     session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
+}
+
+/// The workbook a waiting change would make, for the preview.
+#[tauri::command]
+pub async fn preview_workbook_draft(
+    state: State<'_, AppState>,
+    session_id: String,
+    edit_id: String,
+) -> Result<Vec<keel_core::spreadsheets::PreviewSheet>, String> {
+    let session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
+    let root = session
+        .active_workspace()
+        .ok_or_else(|| "No workspace folder selected".to_string())?;
+    let edit = session
+        .staged_edits
+        .into_iter()
+        .find(|e| e.id == edit_id)
+        .ok_or_else(|| "Staged edit not found".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let made = keel_core::tools::workbook_bytes(&root, &edit)?;
+        keel_core::spreadsheets::read_workbook(&made.bytes).map(keel_core::spreadsheets::preview)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: anyhow::Error| format!("{e:#}"))
 }
 
 /// Forget "Allow for this chat": the next tool step asks again.

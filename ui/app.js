@@ -408,14 +408,19 @@ const CREATIVE_SAVE_LABELS = {
   slides: "Save presentation",
 };
 
+/** An Excel edit holds changed cells instead of the whole new text. */
+function hasNewContent(edit) {
+  return typeof edit.new_content === "string" || edit.cells?.length > 0;
+}
+
 function previewableDraft(edit, preset = appState.session?.app_preset) {
   return CREATIVE_SAVE_LABELS[preset] && edit.status === "pending"
-    && typeof edit.new_content === "string" && detectViewerForPreset(preset, [edit.path]);
+    && hasNewContent(edit) && detectViewerForPreset(preset, [edit.path]);
 }
 
 /** A new or changed file that waits for you: the panel shows it as it will be saved. */
 function waitingFile(edit) {
-  return edit.status === "pending" && typeof edit.new_content === "string"
+  return edit.status === "pending" && hasNewContent(edit)
     && modeForPreset(appState.session?.app_preset) !== "code";
 }
 
@@ -2378,6 +2383,15 @@ async function loadViewerContent() {
       els.viewerContent.innerHTML = '<div class="viewer-empty" role="status">Preparing the draft for preview…</div>';
       return;
     }
+    let sheets = null;
+    if (isWorkbook(file)) {
+      try {
+        sheets = await invoke("preview_workbook_draft", { sessionId, editId: draft.id });
+      } catch (err) {
+        if (!outdated()) els.viewerContent.innerHTML = `<div class="viewer-empty">${escapeHtml(String(err))}</div>`;
+        return;
+      }
+    }
     const content = /\.html?$/i.test(file)
       ? await inlineWorkspaceImages(draft.new_content, file, (relPath) =>
         invoke(relPath.toLowerCase().endsWith(".png") ? "read_workspace_png" : "read_workspace_image", {
@@ -2386,7 +2400,8 @@ async function loadViewerContent() {
       : draft.new_content;
     if (outdated() || appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
         || !appState.session.staged_edits.some((edit) => edit.id === draft.id && waitingFile(edit))) return;
-    renderViewer(els.viewerContent, file, content, { draft: true, onFixPage: askToFixPage });
+    if (sheets) renderWorkbook(els.viewerContent, sheets);
+    else renderViewer(els.viewerContent, file, content, { draft: true, onFixPage: askToFixPage });
     const bar = document.createElement("div");
     bar.className = "viewer-toolbar creative-draft-bar";
     bar.innerHTML = `

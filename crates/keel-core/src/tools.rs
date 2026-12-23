@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::spreadsheets::SHEET_HEADING;
 use crate::sql_sandbox::run_sql_in_workspace;
+use crate::workbook_edit::{self, CellChange};
 
 const DEFAULT_READ_BYTES: usize = 16 * 1024;
 const MAX_RANGE_READ_BYTES: usize = 24 * 1024;
@@ -79,6 +80,9 @@ pub struct StagedEdit {
     pub added_lines: usize,
     #[serde(default)]
     pub removed_lines: usize,
+    /// The changed cells, when this edits an Excel workbook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<CellChange>,
     pub status: StagedEditStatus,
 }
 
@@ -101,10 +105,14 @@ pub fn waiting_draft<'a>(
     let resolved = confine_path(root, path).ok()?;
     let draft = edits.iter().rev().find(|edit| {
         edit.status == StagedEditStatus::Pending
-            && edit.new_content.is_some()
+            && (edit.new_content.is_some() || !edit.cells.is_empty())
             && matches!(edit.kind, StagedEditKind::Edit | StagedEditKind::Create)
             && confine_path(root, &edit.path).is_ok_and(|waiting| waiting == resolved)
     })?;
+    if !draft.cells.is_empty() {
+        // Fails when the workbook has other values now than the draft was made from.
+        return workbook_bytes(root, draft).is_ok().then_some(draft);
+    }
     let saved = std::fs::read_to_string(&resolved).ok();
     (saved == draft.old_content).then_some(draft)
 }
@@ -302,7 +310,7 @@ pub fn read_workspace_file(
 pub fn read_workspace_file_or_draft(
     root: &Path,
     rel: &str,
-    draft: Option<&str>,
+    draft: Option<&StagedEdit>,
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<String> {
@@ -320,6 +328,14 @@ pub fn read_workspace_file_or_draft(
         DEFAULT_READ_BYTES
     };
     let workbook = crate::spreadsheets::is_workbook(&path);
+    // A workbook's draft is shown as the workbook it will become.
+    let draft_book = match draft {
+        Some(draft) if workbook => Some(crate::spreadsheets::to_text(
+            &crate::spreadsheets::read_workbook(&workbook_bytes(root, draft)?.bytes)?,
+        )),
+        _ => None,
+    };
+    let draft = draft.and_then(|edit| edit.new_content.as_deref());
     let start = start_line.unwrap_or(1).max(1);
     let requested_end = end_line.unwrap_or_else(|| {
         if explicit_range {
@@ -336,9 +352,15 @@ pub fn read_workspace_file_or_draft(
         || crate::spreadsheets::is_other_spreadsheet(&path)
         || crate::documents::is_image_extension(extension)
     {
-        let document = crate::documents::import_document(&path)
-            .with_context(|| format!("Failed to extract text from {rel}"))?;
-        let all_lines: Vec<&str> = document.text.lines().collect();
+        let (text, truncated) = match draft_book {
+            Some(text) => (text, false),
+            None => {
+                let document = crate::documents::import_document(&path)
+                    .with_context(|| format!("Failed to extract text from {rel}"))?;
+                (document.text, document.truncated)
+            }
+        };
+        let all_lines: Vec<&str> = text.lines().collect();
         let total = all_lines.len();
         let mut out = String::new();
         let mut last_shown = 0usize;
@@ -361,7 +383,7 @@ pub fn read_workspace_file_or_draft(
             out.push_str(&formatted);
             last_shown = ln;
         }
-        (out, total, last_shown, capped, document.truncated)
+        (out, total, last_shown, capped, truncated)
     } else {
         let mut reader: Box<dyn BufRead> = match draft {
             Some(text) => Box::new(text.as_bytes()),
@@ -560,12 +582,80 @@ fn ensure_text_file(rel: &str) -> Result<()> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let instead = match ext.as_str() {
-        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => ".csv, which Excel opens",
+        "xlsm" | "xls" | "xlsb" | "ods" => ".xlsx",
         "docx" | "doc" | "odt" | "pdf" => ".md or .html",
         "pptx" | "ppt" | "odp" => ".html",
         _ => return Ok(()),
     };
     bail!("Keel cannot write .{ext} files yet. Nothing was changed. Save a new file as {instead}, and tell the user.");
+}
+
+/// The workbook that a waiting change makes.
+pub fn workbook_bytes(root: &Path, edit: &StagedEdit) -> Result<workbook_edit::Edited> {
+    if edit.cells.is_empty() {
+        let content = edit.new_content.as_deref().context("Nothing to write")?;
+        return workbook_edit::create_workbook(content);
+    }
+    let saved = std::fs::read(confine_path(root, &edit.path)?)
+        .with_context(|| format!("Cannot read {}", edit.path))?;
+    workbook_edit::apply_changes(&saved, &edit.cells)
+}
+
+/// Replaces a workbook in one step, so a full disk or a crash cannot leave half a file.
+fn save_workbook(path: &Path, bytes: &[u8]) -> Result<()> {
+    workbook_edit::ensure_not_open(path)?;
+    let temporary = path.with_file_name(format!(".keel-{}.tmp", uuid::Uuid::new_v4()));
+    let saved = std::fs::write(&temporary, bytes)
+        .and_then(|()| match std::fs::metadata(path) {
+            Ok(old) => std::fs::set_permissions(&temporary, old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    saved.with_context(|| format!("Could not save {}", path.display()))
+}
+
+/// Stages changes to cells of a workbook, on top of the `draft` that already waits for it.
+/// Also returns what the changes do to the workbook's totals.
+pub fn build_workbook_edit(
+    root: &Path,
+    draft: Option<&StagedEdit>,
+    path: &str,
+    changes: &serde_json::Value,
+) -> Result<(StagedEdit, String)> {
+    ensure_not_mcp_config(path)?;
+    let resolved = confine_path(root, path)?;
+    if !crate::spreadsheets::is_workbook(&resolved) {
+        bail!("{path} is not an Excel file (.xlsx). Use propose_edit for text files.");
+    }
+    if draft.is_some_and(|edit| edit.new_content.is_some()) {
+        bail!("{path} is new and waits for the user. To change it, call create_file again with its full content.");
+    }
+    let sheets = crate::spreadsheets::read_workbook_file(&resolved)
+        .with_context(|| format!("Cannot read {path}"))?;
+    let cells = workbook_edit::merge_changes(
+        draft.map_or(&[], |edit| edit.cells.as_slice()),
+        workbook_edit::parse_changes(&sheets, changes)?,
+    );
+    let edit = StagedEdit {
+        id: draft.map_or_else(|| uuid::Uuid::new_v4().to_string(), |edit| edit.id.clone()),
+        kind: StagedEditKind::Edit,
+        path: path.to_string(),
+        new_path: None,
+        summary: format!("Edit {path}"),
+        old_content: None,
+        new_content: None,
+        diff: workbook_edit::diff(path, &cells),
+        added_lines: cells.len(),
+        removed_lines: cells.len(),
+        cells,
+        status: StagedEditStatus::Pending,
+    };
+    // Finds problems while the model can still fix them.
+    let note = workbook_bytes(root, &edit)?.note;
+    Ok((edit, note))
 }
 
 pub fn build_staged_edit(
@@ -592,6 +682,19 @@ pub fn build_staged_edit_on(
 ) -> Result<StagedEdit> {
     if matches!(kind, StagedEditKind::Edit | StagedEditKind::Create) {
         ensure_text_file(path)?;
+    }
+    if crate::spreadsheets::is_workbook(Path::new(path.trim())) {
+        match kind {
+            StagedEditKind::Edit => bail!("Use edit_workbook to change cells in {path}."),
+            StagedEditKind::Create => {
+                let waits = draft.is_some_and(|edit| edit.new_content.is_some());
+                if !waits && confine_path(root, path)?.exists() {
+                    bail!("{path} exists already, and a new file would lose its formatting and other sheets. Change its cells with edit_workbook, or create a file with another name.");
+                }
+                workbook_edit::create_workbook(replacement.unwrap_or(""))?;
+            }
+            _ => {}
+        }
     }
     if let (Some(draft), StagedEditKind::Edit | StagedEditKind::Create) = (draft, kind) {
         ensure_not_mcp_config(path)?;
@@ -651,6 +754,7 @@ pub fn build_staged_edit_on(
                 diff,
                 added_lines,
                 removed_lines,
+                cells: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -678,6 +782,7 @@ pub fn build_staged_edit_on(
                 diff,
                 added_lines,
                 removed_lines,
+                cells: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -699,6 +804,7 @@ pub fn build_staged_edit_on(
                 diff,
                 added_lines,
                 removed_lines,
+                cells: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -714,6 +820,9 @@ pub fn build_staged_edit_on(
             };
             if extension(path) != extension(dest) {
                 ensure_text_file(dest)?;
+                if crate::spreadsheets::is_workbook(Path::new(dest.trim())) {
+                    bail!("Renaming does not turn {path} into an Excel file. Read it and use create_file to make {dest}.");
+                }
             }
             let _ = confine_path(root, dest)?;
             let diff = format!("--- {path}\n+++ {dest}\nrename {path} -> {dest}");
@@ -728,6 +837,7 @@ pub fn build_staged_edit_on(
                 diff,
                 added_lines: 0,
                 removed_lines: 0,
+                cells: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -841,6 +951,23 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             }
             std::fs::rename(&moved, &resolved)?;
         }
+        _ if !edit.cells.is_empty() => {
+            let saved = std::fs::read(&resolved)
+                .with_context(|| format!("Reading {} before undoing", edit.path))?;
+            let restored =
+                workbook_edit::apply_changes(&saved, &workbook_edit::reversed(&edit.cells))?;
+            save_workbook(&resolved, &restored.bytes)?;
+        }
+        StagedEditKind::Create if crate::spreadsheets::is_workbook(&resolved) => {
+            let text = |bytes: &[u8]| {
+                crate::spreadsheets::read_workbook(bytes)
+                    .map(|sheets| crate::spreadsheets::to_text(&sheets))
+            };
+            if text(&std::fs::read(&resolved)?)? != text(&workbook_bytes(root, edit)?.bytes)? {
+                bail!("{} has other content now, so it wasn't removed", edit.path);
+            }
+            std::fs::remove_file(&resolved)?;
+        }
         _ => {
             if edit.diff.trim().is_empty() {
                 bail!("This change has no diff to undo it from");
@@ -951,6 +1078,18 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
     }
     let resolved = confine_path(root, &edit.path)?;
     match edit.kind {
+        StagedEditKind::Edit | StagedEditKind::Create
+            if crate::spreadsheets::is_workbook(&resolved) =>
+        {
+            if edit.cells.is_empty() && resolved.exists() {
+                bail!("{} exists already, so it was not replaced", edit.path);
+            }
+            let made = workbook_bytes(root, edit)?;
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            save_workbook(&resolved, &made.bytes)?;
+        }
         StagedEditKind::Edit | StagedEditKind::Create => {
             if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1222,7 +1361,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "create_file",
-                "description": "Create or overwrite a file in the workspace.",
+                "description": "Create or overwrite a file in the workspace. For a new Excel file, use a .xlsx path and write the content as CSV: Keel makes the real workbook. Cells starting with = become formulas.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1230,6 +1369,31 @@ pub fn openai_tool_schemas(
                         "content": { "type": "string" }
                     },
                     "required": ["path", "content"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "edit_workbook",
+                "description": "Change cells in an existing Excel file (.xlsx). Formatting, formulas and other sheets stay as they are, and totals are recalculated. To add a row, fill the cells of the first free row. An empty value clears a cell.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "changes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "cell": { "type": "string", "description": "Sheet and cell, such as Sheet1!B4" },
+                                    "value": { "type": "string", "description": "Text, 1850.5, 2027-01-08 or =SUM(B2:B9)" }
+                                },
+                                "required": ["cell", "value"]
+                            }
+                        }
+                    },
+                    "required": ["path", "changes"]
                 }
             }
         }),
@@ -1370,6 +1534,7 @@ mod tests {
             diff: diff.into(),
             added_lines: 0,
             removed_lines: 0,
+            cells: Vec::new(),
             status: StagedEditStatus::Applied,
         }
     }
@@ -1580,6 +1745,7 @@ mod tests {
             diff: diff.into(),
             added_lines: 1,
             removed_lines: 1,
+            cells: Vec::new(),
             status: StagedEditStatus::Pending,
         };
         apply_staged_edit(&dir, &mut edit).unwrap();
@@ -1599,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn excel_files_are_read_and_searched_but_never_overwritten_with_text() {
+    fn excel_files_are_read_searched_and_never_overwritten_with_text() {
         let dir = std::env::temp_dir().join(format!("keel_xlsx_tools_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let book = crate::spreadsheets::tests::expenses();
@@ -1617,18 +1783,84 @@ mod tests {
         assert!(found.starts_with("Kulut.xlsx/Kulut: row 7:"), "{found}");
 
         let write = |kind, path: &str, new_path| {
-            build_staged_edit(&dir, kind, path, None, Some("a,b"), new_path)
+            build_staged_edit(&dir, kind, path, None, Some("a,b\n1,2"), new_path)
         };
-        for name in ["Kulut.xlsx", "uusi.xlsx", "raportti.docx"] {
-            for kind in [StagedEditKind::Create, StagedEditKind::Edit] {
-                let error = write(kind, name, None).unwrap_err().to_string();
-                assert!(error.contains("cannot write"), "{error}");
-            }
+        for (kind, name, reason) in [
+            (StagedEditKind::Create, "Kulut.xlsx", "exists already"),
+            (StagedEditKind::Edit, "Kulut.xlsx", "edit_workbook"),
+            (StagedEditKind::Create, "raportti.docx", "cannot write"),
+            (
+                StagedEditKind::Create,
+                "vanha.xls",
+                "Save a new file as .xlsx",
+            ),
+        ] {
+            let error = write(kind, name, None).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
         }
         write(StagedEditKind::Rename, "a.csv", Some("a.xlsx")).unwrap_err();
         write(StagedEditKind::Rename, "Kulut.xlsx", Some("Menot.xlsx")).unwrap();
-        write(StagedEditKind::Create, "b.csv", None).unwrap();
         assert_eq!(std::fs::read(dir.join("Kulut.xlsx")).unwrap(), book);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workbook_edit_waits_grows_saves_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("keel_xlsx_edit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Kulut.xlsx");
+        let book = crate::spreadsheets::tests::expenses();
+        std::fs::write(&file, &book).unwrap();
+        let change = |cell: &str, value: &str| serde_json::json!([{"cell": cell, "value": value}]);
+
+        let (first, note) =
+            build_workbook_edit(&dir, None, "Kulut.xlsx", &change("Kulut!C5", "138.9")).unwrap();
+        assert_eq!(note, "Recalculated: Kulut!C8 = 200.");
+        let waiting = vec![first.clone()];
+        let draft = waiting_draft(&dir, &waiting, "Kulut.xlsx");
+        let (mut edit, _) =
+            build_workbook_edit(&dir, draft, "Kulut.xlsx", &change("Kulut!B5", "Prisma")).unwrap();
+        assert_eq!((edit.id.as_str(), edit.cells.len()), (first.id.as_str(), 2));
+        assert!(
+            edit.diff.contains("- Kulut!C5: 38.9\n+ Kulut!C5: 138.9"),
+            "{}",
+            edit.diff
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            book,
+            "nothing is saved before approval"
+        );
+        let text = read_workspace_file_or_draft(&dir, "Kulut.xlsx", Some(&edit), None, None);
+        assert!(text.unwrap().contains("Prisma | 138.9"));
+
+        // A session is stored as JSON between staging and approval.
+        edit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        std::fs::write(dir.join("~$Kulut.xlsx"), "").unwrap();
+        let open = apply_staged_edit(&dir, &mut edit).unwrap_err().to_string();
+        assert!(open.contains("open in another program"), "{open}");
+        std::fs::remove_file(dir.join("~$Kulut.xlsx")).unwrap();
+        apply_staged_edit(&dir, &mut edit).unwrap();
+        let read = || read_workspace_file(&dir, "Kulut.xlsx", None, None).unwrap();
+        assert!(read().contains("row 5: 2027-01-08 | Prisma | 138.9"));
+        undo_applied_edit(&dir, &mut edit).unwrap();
+        assert!(read().contains("row 5: 2027-01-08 | K-Market | 38.9") && read().contains("| 100"));
+
+        let content = "Asiakas;Summa\nNurmi;12,5\nYhteensä;=SUM(B2:B2)\n";
+        let mut new = build_staged_edit(
+            &dir,
+            StagedEditKind::Create,
+            "uusi/lista.xlsx",
+            None,
+            Some(content),
+            None,
+        )
+        .unwrap();
+        apply_staged_edit(&dir, &mut new).unwrap();
+        let made = read_workspace_file(&dir, "uusi/lista.xlsx", None, None).unwrap();
+        assert!(made.contains("row 3: Yhteensä | 12.5"), "{made}");
+        undo_applied_edit(&dir, &mut new).unwrap();
+        assert!(!dir.join("uusi/lista.xlsx").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
