@@ -64,7 +64,7 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 - **Easy model discovery & bring-your-own `.gguf`:** Browse trending or searched Hugging Face GGUF repos right inside **Models → Discover** (with automatic best-quantization selection and hardware fit filtering), drag and drop `.gguf` files anywhere onto the Keel window, click **Scan ~/Models**, paste a Hugging Face repo URL or `owner/repo` string, or connect any OpenAI-compatible local or remote server (`http://127.0.0.1:8080/v1`, Ollama, LM Studio). Guided setup notices your RAM and graphics chip before recommending a model. Settings can choose Automatic, Graphics chip, or Processor; that choice reaches the runner, and a later message reuses the process when the model, context, and choice are unchanged. **Check this model** runs three short questions; a model that fails is not offered as the one for this computer (it stays installed and can still be started by hand). The status line shows answer speed, duration, and live context-window usage.
 - **Optional Images:** Connect a local AUTOMATIC1111 / Forge server, choose its checkpoint, generate PNGs into your workspace, and use them in website/slide previews. Job history, failure states, and stop-waiting controls are included. Audio STT/TTS packs ship in Settings (try-run + artifacts); video remains planned.
 
-See [everyday assistant validation](docs/everyday-readiness.md) for tested flows and real-model limitations.
+See [the road to 1.0](docs/roadmap-1.0.md) for what works, what does not, and what comes next, and [everyday assistant validation](docs/everyday-readiness.md) for tested flows and real-model limitations.
 
 ## Optional image setup
 

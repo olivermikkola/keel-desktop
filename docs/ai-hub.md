@@ -37,6 +37,8 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 
 ## Next milestones
 
+The order of work towards 1.0 is in [the 1.0 roadmap](roadmap-1.0.md).
+
 1. **Reliable everyday use:** attachments, projects, saved preferences, Library, durable replies, guided setup, web search, vision, Home attention state, and schedules are implemented. Next: broader real-model evaluations (Apple Metal row, 27B row, a mid-turn recovery fixture), packaging the Keel CLI with the app instead of requiring a PATH install, and lower CPU latency.
 2. **Model packs:** adapters, manifests, resumable downloads, a persistent background download queue (enqueue multiple models, pause/resume, prioritize, and cancel), removal, VRAM scheduling, and per-tier memory guidance exist. Interrupted or queued downloads are remembered and pick up where they stopped on the next launch.
 3. **Voice in the product:** the Settings try-run and the composer mic/read-aloud share the same local STT/TTS runners. Whisper base is still an unpinned placeholder; a voice pack has to be installed in Settings before either button works.
