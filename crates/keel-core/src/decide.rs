@@ -293,9 +293,16 @@ pub fn parse_check_answer(raw: &str, question: &CheckQuestion, chunk_text: &str)
     };
     let raw_answer = raw_answer.trim_matches(['"', '\'', '*']);
     let options = question.effective_options();
-    let option = options
-        .iter()
-        .find(|option| option.eq_ignore_ascii_case(raw_answer));
+    // The prompt numbers the options, and models often copy the number: "2. Receipt".
+    let unnumbered = raw_answer
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['.', ')'])
+        .trim();
+    let option = [raw_answer, unnumbered].into_iter().find_map(|answer| {
+        options
+            .iter()
+            .find(|option| option.to_lowercase() == answer.to_lowercase())
+    });
     let number = raw_answer
         .parse::<usize>()
         .ok()
@@ -310,10 +317,22 @@ pub fn parse_check_answer(raw: &str, question: &CheckQuestion, chunk_text: &str)
     else {
         return result;
     };
-    let source = chunk_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let matching_quote = |quote: &str| {
-        let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!quote.is_empty() && source.contains(&quote)).then_some(quote)
+    let words = |text: &str| -> Vec<char> {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.chars().collect()
+    };
+    let source = words(chunk_text);
+    // The document's own words, also when the model wrote a letter as a capital.
+    let matching_quote = |quote: &str| -> Option<String> {
+        let quote = words(quote);
+        if quote.is_empty() {
+            return None;
+        }
+        let same = |a: &char, b: &char| a == b || a.to_lowercase().eq(b.to_lowercase());
+        source
+            .windows(quote.len())
+            .find(|part| part.iter().zip(&quote).all(|(a, b)| same(a, b)))
+            .map(|part| part.iter().collect())
     };
     let Some(evidence) = matching_quote(evidence)
         .or_else(|| matching_quote(evidence.trim_matches(['"', '\'', '“', '”', '‘', '’'])))
@@ -479,6 +498,36 @@ pub fn save_csv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_option_numbers_and_capital_letters_do_not_lose_the_answer() {
+        // Replies of a local 27B model to Finnish documents.
+        let question = |options: &[&str]| CheckQuestion {
+            id: "q".into(),
+            kind: CheckQuestionKind::Choice,
+            prompt: "What kind of document is this?".into(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+        };
+        let reply = |answer: &str, quote: &str| {
+            format!("ANSWER: {answer}\nCONFIDENCE: 100%\nEVIDENCE: {quote}")
+        };
+        let lease = "Liiketilan vuokrasopimus\nÄäniasetukset";
+        let kinds = question(&["Bill", "Receipt", "Contract", "7 days"]);
+        for (answer, quote, expected, found) in [
+            ("3. Contract", "vuokrasopimus", "Contract", "vuokrasopimus"),
+            ("2) Receipt", "Liiketilan", "Receipt", "Liiketilan"),
+            ("Contract", "Vuokrasopimus", "Contract", "vuokrasopimus"),
+            ("7 days", "ääniasetukset", "7 days", "Ääniasetukset"),
+            ("4. 7 days", "Liiketilan", "7 days", "Liiketilan"),
+        ] {
+            let parsed = parse_check_answer(&reply(answer, quote), &kinds, lease);
+            assert_eq!(parsed.answer, expected, "{answer}");
+            assert_eq!(parsed.evidence.as_deref(), Some(found));
+        }
+        for (answer, quote) in [("3. Letter", "vuokrasopimus"), ("Contract", "Kauppakirja")] {
+            assert!(parse_check_answer(&reply(answer, quote), &kinds, lease).unsure);
+        }
+    }
 
     #[test]
     fn blank_photo_keeps_pixels_but_its_fallback_caption_is_not_source_text() {
