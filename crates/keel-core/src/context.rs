@@ -123,44 +123,114 @@ pub fn history_with_vision(
                 .take(MAX_VISION_IMAGES)
                 .collect();
         }
-        let note = pending_edit_note(&session.staged_edits);
-        if !note.is_empty() {
-            last_user.content.push_str(&note);
-        }
     }
+    push_edit_note(session, &mut result);
     result
 }
 
-fn pending_edit_note(edits: &[StagedEdit]) -> String {
+/// How many earlier edits the model is reminded of, newest kept.
+const MAX_EDITS_IN_NOTE: usize = 6;
+
+/// Tell the model, with the newest user message, which changes wait, were saved,
+/// or were turned down.
+pub fn push_edit_note(session: &ChatSession, messages: &mut [ChatTurnMessage]) {
+    let interrupted = session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .is_some_and(|message| message.status == "failed");
+    let note = edit_note(&session.staged_edits, interrupted);
+    if let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
+        last_user.content.push_str(&note);
+    }
+}
+
+/// What happened to the changes proposed so far. The model's own earlier replies
+/// only say what it proposed, so without this it takes an undone change as made.
+fn edit_note(edits: &[StagedEdit], interrupted: bool) -> String {
+    let mut note = String::new();
     let pending: Vec<&StagedEdit> = edits
         .iter()
         .filter(|edit| edit.status == StagedEditStatus::Pending)
-        .take(6)
+        .take(MAX_EDITS_IN_NOTE)
         .collect();
-    if pending.is_empty() {
-        return String::new();
+    if !pending.is_empty() {
+        note.push_str(
+            "\n\nProposed edits are already staged. Keep them unless asked to change them; read_file shows each file with its staged edit included.",
+        );
+        if interrupted {
+            note.push_str(" Finish the interrupted work from the partial answer.");
+        }
+        for edit in pending {
+            note.push_str(&format!(
+                "\n\n- {} {} — {}",
+                kind_name(edit.kind),
+                edit.path,
+                edit.summary
+            ));
+            push_diff(&mut note, &edit.diff, 1200);
+        }
     }
-    let mut note = String::from(
-        "\n\nProposed edits are already staged. Keep them unless asked to change them; read_file shows each file with its staged edit included. Finish the interrupted work from the partial answer.",
-    );
-    for edit in pending {
-        let kind = match edit.kind {
-            StagedEditKind::Create => "create",
-            StagedEditKind::Delete => "delete",
-            StagedEditKind::Rename => "rename",
-            StagedEditKind::Edit => "edit",
-        };
-        note.push_str(&format!("\n\n- {kind} {} — {}", edit.path, edit.summary));
-        if !edit.diff.trim().is_empty() {
-            let diff: String = edit.diff.chars().take(1200).collect();
-            note.push('\n');
-            note.push_str(&diff);
-            if edit.diff.chars().count() > 1200 {
-                note.push_str("\n…");
+
+    let mut decided: Vec<&StagedEdit> = edits
+        .iter()
+        .rev()
+        .filter(|edit| edit.status != StagedEditStatus::Pending)
+        .take(MAX_EDITS_IN_NOTE)
+        .collect();
+    decided.reverse();
+    if !decided.is_empty() {
+        note.push_str("\n\nWhat happened to your earlier proposed changes, oldest first:");
+        for edit in &decided {
+            let (outcome, refused) = match edit.status {
+                StagedEditStatus::Discarded => ("REJECTED by the user, never saved", true),
+                StagedEditStatus::Reverted => (
+                    "saved, then UNDONE by the user, so the file no longer has it",
+                    true,
+                ),
+                StagedEditStatus::Applied | StagedEditStatus::Pending => ("saved", false),
+            };
+            note.push_str(&format!(
+                "\n- {} {}: {outcome}",
+                kind_name(edit.kind),
+                edit.path
+            ));
+            // The change itself matters only when it must not be assumed.
+            if refused {
+                push_diff(&mut note, &edit.diff, 400);
             }
+        }
+        if decided
+            .iter()
+            .any(|edit| edit.status != StagedEditStatus::Applied)
+        {
+            note.push_str(
+                "\nRejected and undone changes are not in effect. Work from what the files say now, and do not propose those changes again unless the user asks for them.",
+            );
         }
     }
     note
+}
+
+fn kind_name(kind: StagedEditKind) -> &'static str {
+    match kind {
+        StagedEditKind::Create => "create",
+        StagedEditKind::Delete => "delete",
+        StagedEditKind::Rename => "rename",
+        StagedEditKind::Edit => "edit",
+    }
+}
+
+fn push_diff(note: &mut String, diff: &str, limit: usize) {
+    if diff.trim().is_empty() {
+        return;
+    }
+    note.push('\n');
+    note.extend(diff.chars().take(limit));
+    if diff.chars().count() > limit {
+        note.push_str("\n…");
+    }
 }
 
 pub fn export_markdown(session: &ChatSession) -> String {

@@ -615,6 +615,61 @@ fn continue_history_includes_pending_proposed_edits() {
         .contains(".github/pull_request_template.md"));
     assert!(history[2].content.contains("## Test plan"));
     assert!(history[2].content.contains("already staged"));
+    assert!(history[2].content.contains("Finish the interrupted work"));
+
+    session.messages[1].status = "complete".into();
+    let finished = keel_core::context::history(&session, None, 8192);
+    assert!(finished[2].content.contains("already staged"));
+    assert!(!finished[2].content.contains("interrupted"));
+}
+
+#[test]
+fn the_model_hears_which_changes_were_saved_rejected_or_undone() {
+    use keel_core::tools::{
+        apply_staged_edit, build_staged_edit, StagedEditKind, StagedEditStatus,
+    };
+    let root = temp();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let create = |path: &str, text: &str| {
+        build_staged_edit(
+            &workspace,
+            StagedEditKind::Create,
+            path,
+            None,
+            Some(text),
+            None,
+        )
+        .unwrap()
+    };
+    let mut saved = create("saved.md", "saved text");
+    apply_staged_edit(&workspace, &mut saved).unwrap();
+    let mut undone = create("undone.md", "undone text");
+    undone.status = StagedEditStatus::Reverted;
+    let mut rejected = create("rejected.md", "rejected text");
+    rejected.status = StagedEditStatus::Discarded;
+
+    let mut session = empty_session();
+    session.messages.push(user("What is in the folder?"));
+    session.staged_edits = vec![saved.clone()];
+    let only_saved = keel_core::context::history(&session, None, 8192);
+    let text = &only_saved.last().unwrap().content;
+    assert!(text.contains("create saved.md: saved"));
+    assert!(
+        !text.contains("saved text"),
+        "a saved change is in the file"
+    );
+    assert!(!text.contains("not in effect"));
+
+    session.staged_edits = vec![saved, undone, rejected];
+    let history = keel_core::context::history(&session, None, 8192);
+    let text = &history.last().unwrap().content;
+    assert!(text.contains("undone.md: saved, then UNDONE"));
+    assert!(text.contains("undone text"));
+    assert!(text.contains("rejected.md: REJECTED"));
+    assert!(text.contains("not in effect"));
+    assert!(!text.contains("already staged"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
