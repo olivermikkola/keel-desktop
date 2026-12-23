@@ -1,5 +1,5 @@
 use keel_core::agent::{
-    run_agent_turn, AgentEvent, ApprovalDecision, EndpointUnreachable, TurnParams,
+    run_agent_turn, AgentEvent, ApprovalDecision, EndpointUnreachable, TurnParams, WaitClock,
 };
 use keel_core::apps::{AppPreset, AppPresetInfo};
 use keel_core::audio::{self, AudioArtifact, AudioPackManifest};
@@ -2319,6 +2319,7 @@ async fn stream_keel_cli(
     *state.active_cli_stop.lock().await = Some(stop);
     let mut recording_error = None;
     let started = Instant::now();
+    let waits = WaitClock::default();
     let allowance_key = format!(
         "{}:{}",
         recorder.session.id,
@@ -2345,6 +2346,7 @@ async fn stream_keel_cli(
         let approvals = Arc::clone(&approvals);
         let app_for_approval = app_for_approval.clone();
         let allowance_key = allowance_key.clone();
+        let waits = waits.clone();
         async move {
             if always_allowed
                 .lock()
@@ -2365,7 +2367,7 @@ async fn stream_keel_cli(
                     arguments,
                 },
             );
-            let decision = receiver.await.unwrap_or(ApprovalDecision::Deny);
+            let decision = waits.time(receiver).await.unwrap_or(ApprovalDecision::Deny);
             if decision == ApprovalDecision::AllowAlways {
                 always_allowed
                     .lock()
@@ -2455,7 +2457,7 @@ async fn stream_keel_cli(
                     completion_tokens: 0,
                     context_tokens: outcome.context_tokens,
                     tokens_per_sec: 0.0,
-                    elapsed_secs: started.elapsed().as_secs_f64(),
+                    elapsed_secs: waits.worked_since(started).as_secs_f64(),
                 };
                 let _ = app.emit("keel://agent-event", &event);
                 recorder.record(&event)
