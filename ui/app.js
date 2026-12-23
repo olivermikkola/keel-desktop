@@ -190,6 +190,7 @@ const arena = createArenaCompare({
 const drafts = new Map();
 const keelbot = createKeelbot({
   invoke,
+  confirmAction,
   container: document.getElementById("view-keelbot"),
   badge: document.getElementById("keelbot-dot"),
   isShown: () => appState.activeView === "keelbot",
@@ -1442,6 +1443,7 @@ async function toggleDownloadQueuePaused() {
   }
 }
 
+/** Use this, not window.confirm: the app window blocks that one, and the answer counts as yes. */
 function confirmAction(title, message, confirmLabel, onConfirm) {
   openModal(title, (body) => {
     body.innerHTML = `
@@ -1457,6 +1459,23 @@ function confirmAction(title, message, confirmLabel, onConfirm) {
       await onConfirm();
     };
   });
+}
+
+/** Asks in place, for buttons inside Settings, where confirmAction would replace the window. */
+function onSecondClick(btn, question, run) {
+  const label = btn.dataset.label;
+  if (label) {
+    delete btn.dataset.label;
+    btn.textContent = label;
+    return run();
+  }
+  btn.dataset.label = btn.textContent;
+  btn.textContent = question;
+  setTimeout(() => {
+    if (!btn.dataset.label) return;
+    btn.textContent = btn.dataset.label;
+    delete btn.dataset.label;
+  }, 5000);
 }
 
 function modelIdForFile(path) {
@@ -3440,7 +3459,7 @@ function renderConnectorsWorkspace() {
     </div>
   `;
 
-  renderAccounts({ invoke, cards: { gmail: document.getElementById("gmail-card"), github: document.getElementById("github-card") }, toast: showToast });
+  renderAccounts({ invoke, confirmAction, cards: { gmail: document.getElementById("gmail-card"), github: document.getElementById("github-card") }, toast: showToast });
   document.getElementById("conn-pick-ws").onclick = () => els.workspacePillBtn.click();
   const trustBtn = document.getElementById("mcp-trust-ws-btn");
   if (trustBtn) {
@@ -4079,15 +4098,17 @@ function openCustomizeModal({ section = "general" } = {}) {
     audioCard.querySelector("#audio-artifacts-refresh").addEventListener("click", () => {
       renderAudioArtifacts();
     });
-    audioCard.querySelector("#audio-artifacts-clear").addEventListener("click", async () => {
-      if (!window.confirm("Clear all local audio artifacts from disk?")) return;
-      try {
-        await invoke("clear_audio_artifacts");
-        showToast("Audio artifacts cleared.");
-        await renderAudioArtifacts();
-      } catch (err) {
-        showToast(friendlyRuntimeError(err));
-      }
+    const clearBtn = audioCard.querySelector("#audio-artifacts-clear");
+    clearBtn.addEventListener("click", () => {
+      onSecondClick(clearBtn, "Click again to delete all", async () => {
+        try {
+          await invoke("clear_audio_artifacts");
+          showToast("Audio artifacts cleared.");
+          await renderAudioArtifacts();
+        } catch (err) {
+          showToast(friendlyRuntimeError(err));
+        }
+      });
     });
     renderAudioArtifacts();
     wireAudioTryControls();
@@ -4160,17 +4181,18 @@ function openCustomizeModal({ section = "general" } = {}) {
           });
         });
         slot.querySelectorAll("[data-audio-remove]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
-            if (!window.confirm("Remove this installed audio pack from disk?")) return;
-            btn.disabled = true;
-            try {
-              await invoke("remove_audio_pack", { packId: btn.getAttribute("data-audio-remove") });
-              showToast("Audio pack removed.");
-              await renderAudioPacks();
-            } catch (err) {
-              showToast(friendlyRuntimeError(err));
-              btn.disabled = false;
-            }
+          btn.addEventListener("click", () => {
+            onSecondClick(btn, "Click again to remove", async () => {
+              btn.disabled = true;
+              try {
+                await invoke("remove_audio_pack", { packId: btn.getAttribute("data-audio-remove") });
+                showToast("Audio pack removed.");
+                await renderAudioPacks();
+              } catch (err) {
+                showToast(friendlyRuntimeError(err));
+                btn.disabled = false;
+              }
+            });
           });
         });
         slot.querySelectorAll("[data-audio-runner]").forEach((btn) => {
