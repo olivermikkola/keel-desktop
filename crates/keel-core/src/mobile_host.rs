@@ -1139,8 +1139,9 @@ pub fn compute_watch_hash(path: &Path) -> Result<String> {
     watch_hash_without(path, &HashMap::new())
 }
 
-/// As [`compute_watch_hash`], leaving out files that still hold exactly what
-/// the job itself wrote. Otherwise its own report would start it again.
+/// As [`compute_watch_hash`], leaving out files that are still exactly as the
+/// job itself saved them (`own`: SHA-256 by path). Otherwise its own report
+/// would start it again.
 fn watch_hash_without(path: &Path, own: &HashMap<String, String>) -> Result<String> {
     let meta = std::fs::metadata(path).context("watch path does not exist")?;
     let mut entries: Vec<(String, u64, u64)> = Vec::new();
@@ -1181,6 +1182,15 @@ fn watch_hash_without(path: &Path, own: &HashMap<String, String>) -> Result<Stri
                 ) {
                     continue;
                 }
+                // Office programs leave these while a file is open, and
+                // browsers while one is still coming.
+                if name.starts_with("~$")
+                    || name.starts_with(".~lock.")
+                    || name.ends_with(".crdownload")
+                    || name.ends_with(".part")
+                {
+                    continue;
+                }
                 let Ok(m) = item.metadata() else { continue };
                 if m.is_dir() {
                     walk(root, &p, depth + 1, own, out)?;
@@ -1190,9 +1200,8 @@ fn watch_hash_without(path: &Path, own: &HashMap<String, String>) -> Result<Stri
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .into_owned();
-                    let is_own = own.get(&rel.replace('\\', "/")).is_some_and(|text| {
-                        text.len() as u64 == m.len()
-                            && std::fs::read(&p).is_ok_and(|now| now == text.as_bytes())
+                    let is_own = own.get(&rel.replace('\\', "/")).is_some_and(|saved| {
+                        std::fs::read(&p).is_ok_and(|now| crate::tools::file_sha256(&now) == *saved)
                     });
                     if is_own {
                         continue;
@@ -2452,7 +2461,7 @@ impl MobileHostRuntime {
         saved
     }
 
-    /// Text files the job's chat wrote into its folder, by path.
+    /// Files the job's chat saved in its folder: SHA-256 by path.
     fn own_files(&self, schedule: &HostSchedule) -> HashMap<String, String> {
         schedule
             .last_thread_id
@@ -2463,7 +2472,7 @@ impl MobileHostRuntime {
                     .staged_edits
                     .into_iter()
                     .filter(|edit| edit.status == StagedEditStatus::Applied)
-                    .filter_map(|edit| Some((edit.path.replace('\\', "/"), edit.new_content?)))
+                    .filter_map(|edit| Some((edit.path.replace('\\', "/"), edit.saved_sha256?)))
                     .collect()
             })
             .unwrap_or_default()
@@ -4202,13 +4211,30 @@ mod tests {
         assert_eq!(back.runs[0].status, ScheduleRunStatus::SkippedUnchanged);
         assert_eq!(asked(), 1);
 
-        // The job's own file does not count until someone else changes it.
-        let before = compute_watch_hash(&folder).unwrap();
-        std::fs::write(folder.join("report.md"), "mine").unwrap();
-        let own = HashMap::from([("report.md".to_string(), "mine".to_string())]);
-        assert_eq!(watch_hash_without(&folder, &own).unwrap(), before);
-        std::fs::write(folder.join("report.md"), "ours").unwrap();
-        assert_ne!(watch_hash_without(&folder, &own).unwrap(), before);
+        // Opening a file in Office, or a download that is not ready.
+        std::fs::write(folder.join("~$new.docx"), "x").unwrap();
+        std::fs::write(folder.join("big.pdf.crdownload"), "x").unwrap();
+
+        // What the job saved itself, also as a workbook, does not count until
+        // someone else changes it.
+        let chat = back.last_thread_id.as_ref().unwrap();
+        for path in ["report.md", "table.xlsx"] {
+            let mut edit = crate::eval_cases::fixture_edit(path, "", "a,b\n1,2\n");
+            edit.kind = crate::tools::StagedEditKind::Create;
+            edit.old_content = None;
+            apply_staged_edit(&folder, &mut edit).unwrap();
+            let mut session = load_session(&dir, chat).unwrap();
+            session.staged_edits.push(edit);
+            save_session(&dir, &session).unwrap();
+        }
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        assert_eq!(asked(), 1);
+        std::fs::write(folder.join("report.md"), "changed by hand").unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        wait_until_done(&host, 5).await;
+        assert_eq!(asked(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

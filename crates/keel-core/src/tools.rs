@@ -87,6 +87,9 @@ pub struct StagedEdit {
     /// The changed cells, when this edits an Excel workbook.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<CellChange>,
+    /// SHA-256 of the file as this edit saved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_sha256: Option<String>,
     pub status: StagedEditStatus,
 }
 
@@ -779,6 +782,7 @@ pub fn build_workbook_edit(
         added_lines: cells.len(),
         removed_lines: cells.len(),
         cells,
+        saved_sha256: None,
         status: StagedEditStatus::Pending,
     };
     // Finds problems while the model can still fix them.
@@ -891,6 +895,7 @@ pub fn build_staged_edit_on(
                 added_lines,
                 removed_lines,
                 cells: Vec::new(),
+                saved_sha256: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -919,6 +924,7 @@ pub fn build_staged_edit_on(
                 added_lines,
                 removed_lines,
                 cells: Vec::new(),
+                saved_sha256: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -941,6 +947,7 @@ pub fn build_staged_edit_on(
                 added_lines,
                 removed_lines,
                 cells: Vec::new(),
+                saved_sha256: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -974,6 +981,7 @@ pub fn build_staged_edit_on(
                 added_lines: 0,
                 removed_lines: 0,
                 cells: Vec::new(),
+                saved_sha256: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1326,8 +1334,16 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             std::fs::rename(&resolved, &dest)?;
         }
     }
+    if matches!(edit.kind, StagedEditKind::Edit | StagedEditKind::Create) {
+        edit.saved_sha256 = std::fs::read(&resolved).ok().map(|b| file_sha256(&b));
+    }
     edit.status = StagedEditStatus::Applied;
     Ok(())
+}
+
+pub(crate) fn file_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn compute_diff(path: &str, old: Option<&str>, new: Option<&str>) -> (String, usize, usize) {
@@ -1736,6 +1752,7 @@ mod tests {
             added_lines: 0,
             removed_lines: 0,
             cells: Vec::new(),
+            saved_sha256: None,
             status: StagedEditStatus::Applied,
         }
     }
@@ -2018,6 +2035,7 @@ mod tests {
             added_lines: 1,
             removed_lines: 1,
             cells: Vec::new(),
+            saved_sha256: None,
             status: StagedEditStatus::Pending,
         };
         apply_staged_edit(&dir, &mut edit).unwrap();

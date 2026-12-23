@@ -297,7 +297,7 @@ function formHtml(form, editing, connected) {
       </div>
       ${form.when === "days" ? `<fieldset class="keelbot-days"><legend>Days</legend>${DAYS.map((day, index) => `<label><input type="checkbox" name="days" value="${index + 1}" ${form.days.includes(index + 1) ? "checked" : ""} />${day}</label>`).join("")}</fieldset>` : ""}
       ${form.when === "once" ? '<p class="muted">Runs the next time the clock shows this time, then stops.</p>' : ""}
-      ${form.when === "change" ? `<p class="muted">Keelbot looks every ${LOOK_MINUTES} minutes and starts only when a file was added, changed or removed. Looking does not use the AI. Files it wrote itself do not count.</p>` : ""}
+      ${form.when === "change" ? `<p class="muted">Keelbot looks every ${LOOK_MINUTES} minutes and starts only when a file was added, changed or removed. Looking does not use the AI. Files it made itself do not count.</p>` : ""}
       ${form.where === "folder" ? `
         <div class="row home-actions">
           <button type="button" class="btn btn-sm" id="keelbot-folder">${form.folder ? "Change folder" : "Choose folder"}</button>
