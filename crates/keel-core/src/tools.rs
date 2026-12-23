@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -17,6 +17,10 @@ const MAX_LIST_ENTRIES: usize = 200;
 const AGENT_LIST_ENTRIES: usize = 120;
 const MAX_SEARCH_WORKBOOK_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 50;
+/// A search opens every document it passes. In a folder with hundreds of PDFs it
+/// stops here and says so.
+const MAX_SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+const MAX_SKIPPED_LISTED: usize = 8;
 const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
 const SHELL_TIMEOUT_SECS: u64 = 45;
 
@@ -385,7 +389,15 @@ pub fn read_workspace_file_or_draft(
         }
         (out, total, last_shown, capped, truncated)
     } else {
-        let mut reader: Box<dyn BufRead> = match draft {
+        let small = std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= crate::documents::MAX_FILE);
+        let decoded = match draft {
+            None if small => crate::documents::decode_text(
+                &std::fs::read(&path).with_context(|| format!("Failed to read {rel}"))?,
+            ),
+            _ => None,
+        };
+        let mut reader: Box<dyn BufRead> = match draft.or(decoded.as_deref()) {
             Some(text) => Box::new(text.as_bytes()),
             None => Box::new(BufReader::new(
                 std::fs::File::open(&path).with_context(|| format!("Failed to read {rel}"))?,
@@ -456,103 +468,219 @@ pub fn search_workspace_files_in(
     if pattern.trim().is_empty() {
         bail!("Search pattern must not be empty");
     }
-    let re = Regex::new(pattern)
-        .unwrap_or_else(|_| Regex::new(&regex::escape(pattern)).expect("escaped regex"));
     let canon_root = validate_workspace_root(root)?;
     let start = match subdir {
         Some(s) if !s.trim().is_empty() && s.trim() != "." => confine_path(&canon_root, s)?,
         _ => canon_root.clone(),
     };
-    let mut matches = Vec::new();
+    let build = |any_case: bool| {
+        let build = |text: &str| RegexBuilder::new(text).case_insensitive(any_case).build();
+        build(pattern).unwrap_or_else(|_| build(&regex::escape(pattern)).expect("escaped regex"))
+    };
+    let mut search = Search {
+        root: &canon_root,
+        exact: build(false),
+        any_case: build(true),
+        matches: Vec::new(),
+        other_case: Vec::new(),
+        skipped: Vec::new(),
+        started: std::time::Instant::now(),
+        out_of_time: false,
+    };
     if start.is_file() {
-        search_file(&canon_root, &start, &re, &mut matches);
+        search.file(&start);
     } else {
-        search_dir(&canon_root, &start, &re, &mut matches);
+        search.dir(&start);
     }
-    if matches.is_empty() {
-        return Ok(format!("No matches found for `{pattern}`."));
-    }
-    let truncated = matches.len() >= MAX_SEARCH_MATCHES;
-    let mut out = matches.join("\n");
-    if truncated {
-        out.push_str(&format!(
-            "\n... (stopped at {MAX_SEARCH_MATCHES} matches; narrow `pattern` or pass a subdirectory in `path`)"
-        ));
-    }
-    Ok(out)
+    Ok(search.report(pattern))
 }
 
-fn search_file(root: &Path, path: &Path, re: &Regex, out: &mut Vec<String>) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    let workbook = crate::spreadsheets::is_workbook(path);
-    let content = if workbook {
-        if meta.len() > MAX_SEARCH_WORKBOOK_BYTES {
+struct Search<'a> {
+    root: &'a Path,
+    exact: Regex,
+    any_case: Regex,
+    matches: Vec<String>,
+    /// Lines that match only when capitals are ignored, shown when nothing else is found.
+    other_case: Vec<String>,
+    /// Documents that were not searched, or only partly, and why.
+    skipped: Vec<String>,
+    started: std::time::Instant,
+    out_of_time: bool,
+}
+
+impl Search<'_> {
+    fn done(&mut self) -> bool {
+        self.out_of_time |= self.started.elapsed() > MAX_SEARCH_TIME;
+        self.out_of_time || self.matches.len() >= MAX_SEARCH_MATCHES
+    }
+
+    fn dir(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<_> = entries
+            .flatten()
+            .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+            .collect();
+        children.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+        for entry in children {
+            if self.done() {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if !is_ignored_dir_name(&entry.file_name().to_string_lossy()) {
+                    self.dir(&path);
+                }
+            } else if path.is_file() {
+                self.file(&path);
+            }
+        }
+    }
+
+    fn file(&mut self, path: &Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let rel = path
+            .strip_prefix(self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // Office programs keep a "~$name" lock file next to an open document.
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("~$"))
+        {
             return;
         }
-        crate::spreadsheets::read_workbook_file(path)
-            .map(|sheets| crate::spreadsheets::to_text(&sheets))
-    } else if meta.len() > 512 * 1024 {
-        return;
-    } else {
-        std::fs::read_to_string(path).map_err(Into::into)
-    };
-    let Ok(content) = content else {
-        return;
-    };
-    let rel = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let mut sheet = "";
-    for (idx, line) in content.lines().enumerate() {
-        if workbook {
-            sheet = line.strip_prefix(SHEET_HEADING).unwrap_or(sheet);
+        let workbook = crate::spreadsheets::is_workbook(path);
+        let limit = if workbook {
+            MAX_SEARCH_WORKBOOK_BYTES
+        } else {
+            crate::documents::MAX_FILE
+        };
+        let document = matches!(extension.as_str(), "pdf" | "docx");
+        if matches!(
+            extension.as_str(),
+            "doc" | "odt" | "rtf" | "ppt" | "pptx" | "odp" | "xls" | "xlsb" | "ods"
+        ) {
+            self.skipped
+                .push(format!("{rel} (Keel cannot read .{extension} files)"));
+            return;
         }
-        if re.is_match(line) {
-            let clipped: String = line.chars().take(140).collect();
-            out.push(if workbook {
-                format!("{rel}/{sheet}: {clipped}")
-            } else {
-                format!("{rel}:{}: {clipped}", idx + 1)
-            });
-            if out.len() >= MAX_SEARCH_MATCHES {
+        if meta.len() > limit {
+            if workbook || document || crate::documents::is_text_extension(&extension) {
+                self.skipped
+                    .push(format!("{rel} (larger than {} MB)", limit / 1024 / 1024));
+            }
+            return;
+        }
+        let content = if workbook {
+            crate::spreadsheets::read_workbook_file(path)
+                .map(|sheets| crate::spreadsheets::to_text(&sheets))
+        } else if document {
+            crate::documents::import_document(path).map(|document| {
+                if document.truncated {
+                    self.skipped
+                        .push(format!("{rel} (only its first part was searched)"));
+                }
+                document.text
+            })
+        } else {
+            match std::fs::read(path).map(|bytes| crate::documents::decode_text(&bytes)) {
+                Ok(Some(text)) => Ok(text),
+                // Pictures, programs and other files without text.
+                Ok(None) | Err(_) => return,
+            }
+        };
+        let content = match content {
+            Ok(content) => content,
+            Err(_) => {
+                self.skipped.push(format!("{rel} (no readable text)"));
                 return;
             }
+        };
+        let mut sheet = "";
+        for (index, line) in content.lines().enumerate() {
+            if workbook {
+                sheet = line.strip_prefix(SHEET_HEADING).unwrap_or(sheet);
+            }
+            let exact = self.exact.find(line);
+            let Some(found) = exact.or_else(|| self.any_case.find(line)) else {
+                continue;
+            };
+            let shown = clip_around(line, found.start());
+            let shown = if workbook {
+                format!("{rel}/{sheet}: {shown}")
+            } else {
+                format!("{rel}:{}: {shown}", index + 1)
+            };
+            if exact.is_some() {
+                self.matches.push(shown);
+                if self.matches.len() >= MAX_SEARCH_MATCHES {
+                    return;
+                }
+            } else if self.other_case.len() < MAX_SEARCH_MATCHES {
+                self.other_case.push(shown);
+            }
         }
+    }
+
+    fn report(self, pattern: &str) -> String {
+        let (lines, note) = if self.matches.is_empty() && !self.other_case.is_empty() {
+            (
+                self.other_case,
+                "(found with different capital letters)\n".to_string(),
+            )
+        } else {
+            (self.matches, String::new())
+        };
+        let mut out = if lines.is_empty() {
+            format!("No matches found for `{pattern}`.")
+        } else {
+            note + &lines.join("\n")
+        };
+        if lines.len() >= MAX_SEARCH_MATCHES {
+            out.push_str(&format!(
+                "\n... (stopped at {MAX_SEARCH_MATCHES} matches; narrow `pattern` or pass a subdirectory in `path`)"
+            ));
+        }
+        if self.out_of_time {
+            out.push_str(&format!(
+                "\n... (stopped after {} seconds, so some files were not searched; pass a subdirectory in `path`)",
+                MAX_SEARCH_TIME.as_secs()
+            ));
+        }
+        if !self.skipped.is_empty() {
+            let more = self.skipped.len().saturating_sub(MAX_SKIPPED_LISTED);
+            let listed = self.skipped[..self.skipped.len() - more].join(", ");
+            out.push_str(&format!("\nNot searched: {listed}"));
+            if more > 0 {
+                out.push_str(&format!(", and {more} more"));
+            }
+            out.push_str(". Say so if the answer could be in them.");
+        }
+        out
     }
 }
 
-fn search_dir(root: &Path, dir: &Path, re: &Regex, out: &mut Vec<String>) {
-    if out.len() >= MAX_SEARCH_MATCHES {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<_> = entries
-        .flatten()
-        .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
-        .collect();
-    children.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
-
-    for entry in children {
-        if out.len() >= MAX_SEARCH_MATCHES {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if path.is_dir() {
-            if is_ignored_dir_name(&name_str) {
-                continue;
-            }
-            search_dir(root, &path, re, out);
-        } else if path.is_file() {
-            search_file(root, &path, re, out);
-        }
+/// Up to 140 characters of a line with the match in view. A paragraph from a
+/// document is one long line.
+fn clip_around(line: &str, at: usize) -> String {
+    const WIDTH: usize = 140;
+    let before = line[..at].chars().count();
+    let skip = if before + 40 > WIDTH { before - 60 } else { 0 };
+    let shown: String = line.chars().skip(skip).take(WIDTH).collect();
+    if skip > 0 {
+        format!("…{shown}")
+    } else {
+        shown
     }
 }
 
@@ -728,8 +856,11 @@ pub fn build_staged_edit_on(
     let resolved = confine_path(root, path)?;
     match kind {
         StagedEditKind::Edit => {
-            let old_content = std::fs::read_to_string(&resolved)
-                .with_context(|| format!("Cannot read {path} for edit"))?;
+            let old_content =
+                std::fs::read(&resolved).with_context(|| format!("Cannot read {path} for edit"))?;
+            let old_content = String::from_utf8(old_content).ok().with_context(|| {
+                format!("{path} is saved in an older text format (not UTF-8), and changing it could garble its letters. Nothing was changed. Save the result as a new file.")
+            })?;
             let new_content = match target {
                 Some(t) if !t.is_empty() => {
                     if !old_content.contains(t) {
@@ -1330,7 +1461,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "Search workspace files for text or a regex pattern. Pass optional `path` to restrict search to one subfolder or file.",
+                "description": "Search the text of workspace files, including PDF, Word and Excel files, for text or a regex pattern. Pass optional `path` to restrict search to one subfolder or file.",
                 "parameters": {
                     "type": "object",
                     "properties": {

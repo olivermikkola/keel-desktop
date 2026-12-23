@@ -1,7 +1,7 @@
 use crate::spreadsheets::{
     is_other_spreadsheet, is_workbook, read_workbook_file, OTHER_SPREADSHEET,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{types::Value as SqlValue, types::ValueRef, Connection};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -223,8 +223,11 @@ fn mount_workspace_csvs(conn: &Connection, root: &Path, mounted: &mut Mounted) -
                 "it is larger than {} MB",
                 MAX_CSV_BYTES / 1024 / 1024
             )),
-            _ => std::fs::read_to_string(&path)
+            _ => std::fs::read(&path)
                 .map_err(anyhow::Error::from)
+                .and_then(|bytes| {
+                    crate::documents::decode_text(&bytes).context("it is not a text file")
+                })
                 .and_then(|raw| load_csv_into_table(conn, &name, &raw)),
         };
         match loaded {

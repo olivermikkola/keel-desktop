@@ -57,6 +57,57 @@ fn document(text: &str) -> Document {
 }
 
 #[test]
+fn files_saved_by_older_excel_versions_read_search_query_and_attach() {
+    let root = temp();
+    let text = "Asiakas;Määrä;Hinta\r\nHämeen Sähkö Oy;3;49,90 €\r\n";
+    let windows: Vec<u8> = text
+        .chars()
+        .map(|c| if c == '€' { 0x80 } else { c as u32 as u8 })
+        .collect();
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    for (name, bytes) in [("windows.csv", windows), ("unicode.csv", utf16)] {
+        std::fs::write(root.join(name), &bytes).unwrap();
+        let read = keel_core::tools::read_workspace_file(&root, name, None, None).unwrap();
+        assert!(read.contains("Hämeen Sähkö Oy;3;49,90 €"), "{read}");
+        let attached = documents::import_document(&root.join(name)).unwrap();
+        assert_eq!(attached.text, text);
+        let rows = keel_core::sql_sandbox::run_sql_in_workspace(
+            Some(&root),
+            &format!("SELECT \"Määrä\" FROM \"{name}\" WHERE Asiakas LIKE 'Hämeen%'"),
+        )
+        .unwrap();
+        assert!(rows.contains('3'), "{rows}");
+        // Saving it as UTF-8 would garble it for the program that made it.
+        let edit = keel_core::tools::build_staged_edit(
+            &root,
+            keel_core::tools::StagedEditKind::Edit,
+            name,
+            Some("Oy;3"),
+            Some("Oy;4"),
+            None,
+        );
+        assert!(edit.unwrap_err().to_string().contains("older text format"));
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes);
+    }
+    let found = keel_core::tools::search_workspace_files(&root, "Sähkö").unwrap();
+    assert_eq!(found.lines().count(), 2, "{found}");
+
+    // The match stays in view on a long line.
+    std::fs::write(
+        root.join("long.txt"),
+        format!("{} viivästyskorko 8 %", "ä".repeat(900)),
+    )
+    .unwrap();
+    let long = keel_core::tools::search_workspace_files(&root, "viivästyskorko").unwrap();
+    assert!(long.contains("viivästyskorko 8 %"), "{long}");
+    assert!(long.chars().count() < 200, "{long}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn documents_extract_text_docx_and_pdf_without_external_programs() {
     let root = temp();
     std::fs::write(root.join("notes.txt"), "Café budget: €4800").unwrap();
@@ -108,6 +159,28 @@ fn documents_extract_text_docx_and_pdf_without_external_programs() {
             .unwrap()
             .contains("Harbor budget 4800")
     );
+    // Search looks inside both, and says what it could not look inside.
+    std::fs::write(root.join("scan.pdf"), "%PDF-1.4 damaged").unwrap();
+    std::fs::write(root.join("old.doc"), "x").unwrap();
+    std::fs::write(root.join("photo.png"), [0x89, 0, 1]).unwrap();
+    let search = |text: &str| keel_core::tools::search_workspace_files(&root, text).unwrap();
+    let found = search("4800");
+    assert!(found.contains("brief.docx:2: Budget 4800"), "{found}");
+    assert!(found.contains("brief.pdf:"), "{found}");
+    let other_case = search("project HARBOR");
+    assert!(
+        other_case.contains("different capital letters"),
+        "{other_case}"
+    );
+    assert!(other_case.contains("brief.docx:1:"), "{other_case}");
+    let none = search("nowhere");
+    assert!(none.starts_with("No matches found"), "{none}");
+    assert!(none.contains("scan.pdf (no readable text)"), "{none}");
+    assert!(
+        none.contains("old.doc (Keel cannot read .doc files)"),
+        "{none}"
+    );
+    assert!(!none.contains("photo.png"), "{none}");
     std::fs::write(root.join("binary.txt"), [0xff, 0xfe, 0x00]).unwrap();
     assert!(documents::import_document(&root.join("binary.txt")).is_err());
     std::fs::write(root.join("blob.bin"), [0x01, 0x02, 0x03]).unwrap();

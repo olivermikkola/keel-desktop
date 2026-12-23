@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_FILE: u64 = 20 * 1024 * 1024;
+pub const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TEXT_CHARS: usize = 300_000;
 
@@ -21,6 +21,30 @@ pub struct Document {
     pub image_data_url: Option<String>,
     #[serde(default)]
     pub image_only: bool,
+}
+
+/// Text in the encodings office programs write. Excel on Windows saves a plain
+/// "CSV" as Windows-1252 and "Unicode text" as UTF-16. None means not text.
+pub fn decode_text(bytes: &[u8]) -> Option<String> {
+    if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, bad) = encoding.decode_without_bom_handling(&bytes[mark..]);
+        return (!bad).then(|| text.into_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_owned());
+    }
+    // Text has no zero bytes; programs, pictures and archives nearly always do.
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned())
+}
+
+/// The PDF library panics on some damaged files. One of those must not end the answer.
+fn extract_pdf(bytes: &[u8]) -> Result<String> {
+    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
+        .map_err(|_| anyhow::anyhow!("The PDF is damaged"))?
+        .map_err(Into::into)
 }
 
 pub fn is_image_extension(ext: &str) -> bool {
@@ -135,7 +159,7 @@ pub fn import_document_base64(name: &str, base64_data: &str) -> Result<Document>
     import_document_bytes(name, &bytes)
 }
 
-fn is_text_extension(ext: &str) -> bool {
+pub(crate) fn is_text_extension(ext: &str) -> bool {
     matches!(
         ext,
         "txt"
@@ -201,7 +225,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
     let mut image_data_url = None;
     let mut image_only = false;
     let text = match kind.as_str() {
-        "pdf" => pdf_extract::extract_text_from_mem(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
+        "pdf" => extract_pdf(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => extract_docx(bytes)?,
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
@@ -218,7 +242,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
             text
         }
         ext if is_text_extension(ext) => {
-            String::from_utf8(bytes.to_vec()).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?
+            decode_text(bytes).context("This is not a text file.")?
         }
         _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
@@ -255,7 +279,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
     let mut image_data_url = None;
     let mut image_only = false;
     let text = match kind.as_str() {
-        "pdf" => pdf_extract::extract_text_from_mem(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
+        "pdf" => extract_pdf(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => extract_docx(&bytes)?,
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(&bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
@@ -268,7 +292,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
             image_only = only_pixels;
             text
         }
-        ext if is_text_extension(ext) => String::from_utf8(bytes).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?,
+        ext if is_text_extension(ext) => decode_text(&bytes).context("This is not a text file.")?,
         _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
