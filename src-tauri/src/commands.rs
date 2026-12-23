@@ -409,6 +409,7 @@ pub async fn create_session(
         allowed_tools: Vec::new(),
         allowed_tools_workspace: None,
         accounts: Vec::new(),
+        scheduled: false,
     };
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)

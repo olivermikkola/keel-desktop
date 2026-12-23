@@ -267,6 +267,7 @@ fn empty_session(case: &EvalCase, title: &str, messages: Vec<UiMessage>) -> Chat
         allowed_tools: Vec::new(),
         allowed_tools_workspace: None,
         accounts: Vec::new(),
+        scheduled: false,
         messages,
     }
 }

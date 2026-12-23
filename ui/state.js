@@ -330,8 +330,19 @@ export function upsertStagedEdit(edits, edit) {
   else edits[index] = edit;
 }
 
+/**
+ * Chats Keel may open by itself. Keelbot's job chats are only opened by a click:
+ * they hold what a job read, and new chats would take over the job's folder.
+ * Job chats made before the `scheduled` mark are known by their title.
+ */
+export function chatsToOpen(sessions) {
+  return (Array.isArray(sessions) ? sessions : []).filter(
+    (session) => session && !session.scheduled && !String(session.title || "").startsWith("Scheduled: "),
+  );
+}
+
 export function pickInitialSession(sessions = [], initialWorkspace = null) {
-  const list = Array.isArray(sessions) ? sessions : [];
+  const list = chatsToOpen(sessions);
   if (initialWorkspace) {
     const matching = list.filter((s) => s && s.workspace_path === initialWorkspace);
     const nonChat = matching.find((s) => s.app_preset && s.app_preset !== "chat");

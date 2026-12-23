@@ -1341,7 +1341,7 @@ impl MobileHostRuntime {
         app_preset: AppPreset,
         workspace_path: Option<String>,
     ) -> Result<HostThreadDetail> {
-        self.create_thread_for(title, app_preset, workspace_path, Vec::new())
+        self.create_thread_for(title, app_preset, workspace_path, Vec::new(), false)
             .await
     }
 
@@ -1351,6 +1351,7 @@ impl MobileHostRuntime {
         app_preset: AppPreset,
         workspace_path: Option<String>,
         accounts: Vec<Account>,
+        scheduled: bool,
     ) -> Result<HostThreadDetail> {
         let clean_title = title
             .map(|t| t.trim().to_string())
@@ -1378,6 +1379,7 @@ impl MobileHostRuntime {
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
             accounts,
+            scheduled,
         };
         save_session(&self.data_dir, &session)?;
         self.thread_detail(&session.id).await
@@ -2348,6 +2350,7 @@ impl MobileHostRuntime {
                     sched.app_preset,
                     sched.workspace_path.clone(),
                     sched.accounts.clone(),
+                    true,
                 )
                 .await?
                 .id
@@ -3600,6 +3603,18 @@ mod tests {
         wait_until_done(&host, 2).await;
         // The chat keeps both runs, but the model only saw the new request.
         assert_eq!(load_session(&dir, &thread_id).unwrap().messages.len(), 4);
+        // Marked as a job's chat, also in the list the app shows. The phone's own is not.
+        let own = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            // The second time the list comes from the saved index.
+            let listed = crate::sessions::list_sessions(&dir);
+            let scheduled = |id: &str| listed.iter().find(|s| s.id == id).unwrap().scheduled;
+            assert!(scheduled(&thread_id));
+            assert!(!scheduled(&own.id));
+        }
         let bodies = seen.lock().unwrap().clone();
         assert_eq!(bodies.len(), 2);
         for body in &bodies {

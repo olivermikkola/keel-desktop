@@ -152,6 +152,7 @@ mod tests {
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
             accounts: Vec::new(),
+            scheduled: false,
             messages: vec![],
         };
         let mut recorder = TurnRecorder::new(&data, session).unwrap();
