@@ -54,7 +54,7 @@ import {
   isLinkedModel,
   shortPath,
 } from "./state.js";
-import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, inlineWorkspaceImages } from "./viewers.js";
+import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, renderWorkbook, inlineWorkspaceImages, isWorkbook } from "./viewers.js";
 import { createWelcome } from "./welcome.js";
 
 const tauri = window.__TAURI__?.core;
@@ -209,8 +209,8 @@ const everyday = createEveryday({
       return;
     }
     const kind = (item.kind || "").toLowerCase();
-    const preset = ["html", "htm"].includes(kind) ? "websites" : kind === "csv" ? "sheets" : kind === "md" ? "docs" : "general";
-    const previewKinds = new Set(["html", "htm", "csv", "md", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
+    const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : kind === "md" ? "docs" : "general";
+    const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
     const existing = (appState.bootstrap?.sessions || []).find((session) => session.id === item.conversation_id)
       || (appState.bootstrap?.sessions || []).find((session) =>
         session.workspace_path === item.workspace_path && modeForPreset(session.app_preset) === "work",
@@ -1205,8 +1205,8 @@ function renderHeader() {
   const attachBtn = document.getElementById("attach-docs-btn");
   if (attachBtn) {
     attachBtn.title = b.ocr_available
-      ? "Attach or drop/paste PDF, DOCX, text, CSV, code, or image (vision models see image pixels; OCR ready as fallback)"
-      : "Attach or drop/paste PDF, DOCX, text, CSV, code, or image (vision models see image pixels; install Tesseract for OCR captions)";
+      ? "Attach or drop/paste PDF, DOCX, Excel, text, CSV, code, or image (vision models see image pixels; OCR ready as fallback)"
+      : "Attach or drop/paste PDF, DOCX, Excel, text, CSV, code, or image (vision models see image pixels; install Tesseract for OCR captions)";
   }
 
   const harness = b.harnesses.find((h) => h.id === b.config.harness_mode);
@@ -2413,6 +2413,11 @@ async function loadViewerContent() {
       }
       return;
     }
+    if (isWorkbook(appState.viewerFile)) {
+      const sheets = await invoke("read_workspace_workbook", { workspacePath: ws, relPath: appState.viewerFile });
+      if (!outdated()) renderWorkbook(els.viewerContent, sheets);
+      return;
+    }
     let content = await invoke("read_workspace_file_raw", {
       workspacePath: ws,
       relPath: appState.viewerFile,
@@ -3351,7 +3356,7 @@ function renderConnectorsWorkspace() {
           <span class="status-dot ready"></span>
           <span style="font-size:12px;color:var(--accent)">On</span>
         </div>
-        <div style="font-size:12.5px;color:var(--muted)">Keel can read and analyse the CSV files in your folder.</div>
+        <div style="font-size:12.5px;color:var(--muted)">Keel can read and analyse the CSV and Excel files in your folder.</div>
       </div>
 
       ${trustBannerHtml}

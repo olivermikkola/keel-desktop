@@ -1,12 +1,18 @@
+use crate::spreadsheets::{
+    is_other_spreadsheet, is_workbook, read_workbook_file, OTHER_SPREADSHEET,
+};
 use anyhow::{bail, Result};
 use rusqlite::{types::Value as SqlValue, types::ValueRef, Connection};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 const MAX_CSV_FILES: usize = 32;
 const MAX_CSV_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKBOOKS: usize = 32;
 const MAX_RESULT_ROWS: usize = 200;
+const MAX_LISTED_TOTALS: usize = 5;
+const MAX_LISTED_TABLES: usize = 12;
 const MAX_FILES_TABLE_ROWS: usize = 2_000;
 const SQL_QUERY_TIMEOUT_SECS: u64 = 5;
 
@@ -14,6 +20,8 @@ const SQL_QUERY_TIMEOUT_SECS: u64 = 5;
 /// Any `.csv` files in `workspace_root` (top level and `data/`) are auto-mounted
 /// as tables named after their filename (e.g. `SELECT * FROM "sales.csv"` or `sales`),
 /// with inferred INTEGER/REAL/TEXT column types so numeric comparisons and ORDER BY work naturally.
+/// Excel workbooks named in the query are mounted the same way: `"sales.xlsx"` is the first sheet
+/// and `"sales.xlsx/Q2"` the sheet Q2.
 /// A read-only `files` table also lists workspace files (`path`, `size_bytes`, `extension`).
 pub fn run_sql_in_workspace(workspace_root: Option<&Path>, query: &str) -> Result<String> {
     let trimmed = query.trim();
@@ -24,9 +32,10 @@ pub fn run_sql_in_workspace(workspace_root: Option<&Path>, query: &str) -> Resul
     let conn = Connection::open_in_memory()?;
     conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
 
-    let mut mounted = Vec::new();
+    let mut mounted = Mounted::default();
     if let Some(root) = workspace_root {
-        mounted = mount_workspace_csvs(&conn, root)?;
+        mount_workspace_csvs(&conn, root, &mut mounted)?;
+        mount_workspace_workbooks(&conn, root, trimmed, &mut mounted)?;
         let _ = mount_workspace_files_table(&conn, root);
     }
 
@@ -41,20 +50,24 @@ pub fn run_sql_in_workspace(workspace_root: Option<&Path>, query: &str) -> Resul
         }
     });
 
-    let outcome = execute_sql_inner(&conn, trimmed, &mounted);
+    let outcome = execute_sql_inner(&conn, trimmed, &mounted.tables);
     drop(done_tx);
     let _ = watchdog.join();
-    outcome
+    // The model wrote the query from a guess: show it what there is.
+    outcome.map_err(|error| match describe_tables(&conn, trimmed, &mounted) {
+        Some(tables) => anyhow::anyhow!("{error}\n{tables}"),
+        None => error,
+    })
 }
 
-fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[MountedCsv]) -> Result<String> {
+fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[MountedTable]) -> Result<String> {
     let mut stmt = conn.prepare(trimmed)?;
     let col_count = stmt.column_count();
 
     if col_count == 0 {
         let changed = stmt.execute([])?;
         return Ok(format!(
-            "Query executed ({changed} row(s) affected). Mounted CSV tables: {}",
+            "Query executed ({changed} row(s) affected). Mounted tables: {}",
             if mounted.is_empty() {
                 "none".to_string()
             } else {
@@ -106,67 +119,218 @@ fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[MountedCsv]) -
         out.push_str("(0 rows)\n");
     }
     let query = trimmed.to_lowercase();
-    for csv in mounted
+    for table in mounted
         .iter()
-        .filter(|m| query.contains(&m.stem.to_lowercase()))
+        .filter(|m| query.contains(&m.mention.to_lowercase()))
     {
-        if let Some(note) = &csv.note {
-            out.push_str(&format!("Note: in {}, {note}.\n", csv.file));
+        if let Some(note) = &table.note {
+            out.push_str(&format!("Note: in {}, {note}.\n", table.file));
         }
     }
     Ok(out)
 }
 
-struct MountedCsv {
+/// Lists the tables with their columns, and the files that could not become one.
+fn describe_tables(conn: &Connection, query: &str, mounted: &Mounted) -> Option<String> {
+    let query = query.to_lowercase();
+    let mut out = Vec::new();
+    for table in mounted.tables.iter().take(MAX_LISTED_TABLES) {
+        let columns = conn
+            .prepare(&format!(
+                "SELECT * FROM {} LIMIT 0",
+                quote_ident(&table.file)
+            ))
+            .map(|stmt| stmt.column_names().join(", "))
+            .unwrap_or_default();
+        out.push(format!("{} ({columns})", quote_ident(&table.file)));
+    }
+    out.extend(
+        mounted
+            .unopened
+            .iter()
+            .take(MAX_LISTED_TABLES)
+            .map(|file| quote_ident(file)),
+    );
+    let mut text = Vec::new();
+    if !out.is_empty() {
+        text.push(format!("Tables: {}", out.join("; ")));
+    }
+    for (file, reason) in &mounted.skipped {
+        let stem = Path::new(file).file_stem().unwrap_or_default();
+        if query.contains(&stem.to_string_lossy().to_lowercase()) {
+            text.push(format!("{file} is not a table: {reason}"));
+        }
+    }
+    (!text.is_empty()).then(|| text.join("\n"))
+}
+
+#[derive(Default)]
+struct Mounted {
+    tables: Vec<MountedTable>,
+    /// Workbooks the query does not mention, which are not read.
+    unopened: Vec<String>,
+    skipped: Vec<(String, String)>,
+}
+
+struct MountedTable {
+    /// The table's name.
     file: String,
-    stem: String,
-    /// Which columns hold rewritten dates or numbers, so the model writes its query to match.
+    /// The note is shown when the query contains this.
+    mention: String,
+    /// What Keel changed or left out, so the model writes its query to match.
     note: Option<String>,
 }
 
-fn mount_workspace_csvs(conn: &Connection, root: &Path) -> Result<Vec<MountedCsv>> {
-    let mut mounted = Vec::new();
-    let mut candidates = Vec::new();
-    collect_csvs(root, &mut candidates)?;
-    candidates.truncate(MAX_CSV_FILES);
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
 
-    for path in candidates {
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() <= MAX_CSV_BYTES => {}
-            _ => continue,
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Lets a query use `sales` for `"sales.csv"`, unless another table has that name already.
+fn add_stem_view(conn: &Connection, stem: &str, table: &str) -> bool {
+    conn.execute(
+        &format!(
+            "CREATE VIEW {} AS SELECT * FROM {}",
+            quote_ident(stem),
+            quote_ident(table)
+        ),
+        [],
+    )
+    .is_ok()
+}
+
+fn mount_workspace_csvs(conn: &Connection, root: &Path, mounted: &mut Mounted) -> Result<()> {
+    let is_csv = |path: &Path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+    };
+    for path in collect_tables(root, &is_csv)
+        .into_iter()
+        .take(MAX_CSV_FILES)
+    {
+        let (name, stem) = (file_name(&path), file_stem(&path));
+        let loaded = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_CSV_BYTES => Err(anyhow::anyhow!(
+                "it is larger than {} MB",
+                MAX_CSV_BYTES / 1024 / 1024
+            )),
+            _ => std::fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| load_csv_into_table(conn, &name, &raw)),
         };
-        let table_file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("table.csv")
-            .to_string();
-        let stem = path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("table")
-            .to_string();
-
-        if let Ok(note) = load_csv_into_table(conn, &table_file_name, &raw) {
-            mounted.push(MountedCsv {
-                file: table_file_name.clone(),
-                stem: stem.clone(),
-                note,
-            });
-            // Expose a bare stem alias as a VIEW instead of duplicating all rows.
-            if stem != table_file_name {
-                let view_sql = format!(
-                    "CREATE VIEW IF NOT EXISTS {} AS SELECT * FROM {}",
-                    quote_ident(&stem),
-                    quote_ident(&table_file_name)
-                );
-                let _ = conn.execute(&view_sql, []);
+        match loaded {
+            Ok(note) => {
+                add_stem_view(conn, &stem, &name);
+                mounted.tables.push(MountedTable {
+                    file: name,
+                    mention: stem,
+                    note,
+                });
             }
+            Err(error) => mounted.skipped.push((name, error.to_string())),
         }
     }
-    Ok(mounted)
+    Ok(())
+}
+
+/// Mounts each sheet of the workbooks that the query mentions. Reading them all would be slow.
+fn mount_workspace_workbooks(
+    conn: &Connection,
+    root: &Path,
+    query: &str,
+    mounted: &mut Mounted,
+) -> Result<()> {
+    let query = query.to_lowercase();
+    let is_table = |path: &Path| {
+        // Excel keeps a "~$name.xlsx" lock file next to an open workbook.
+        (is_workbook(path) || is_other_spreadsheet(path)) && !file_name(path).starts_with("~$")
+    };
+    for path in collect_tables(root, &is_table)
+        .into_iter()
+        .take(MAX_WORKBOOKS)
+    {
+        let (name, stem) = (file_name(&path), file_stem(&path));
+        if is_other_spreadsheet(&path) {
+            mounted.skipped.push((name, OTHER_SPREADSHEET.to_string()));
+            continue;
+        }
+        if !query.contains(&stem.to_lowercase()) && !query.contains("sqlite_master") {
+            mounted.unopened.push(name);
+            continue;
+        }
+        let sheets = match read_workbook_file(&path) {
+            Ok(sheets) => sheets,
+            Err(error) => {
+                mounted.skipped.push((name, format!("{error:#}")));
+                continue;
+            }
+        };
+        let tables: Vec<_> = sheets
+            .iter()
+            .filter_map(|sheet| Some((sheet, sheet.table()?)))
+            .collect();
+        let sheet_table = |sheet: &str| format!("{name}/{sheet}");
+        for (index, (sheet, table)) in tables.into_iter().enumerate() {
+            let full_name = sheet_table(&sheet.name);
+            let mut notes = Vec::new();
+            if table.header_row > 1 {
+                notes.push(format!("the headers are on Excel row {}", table.header_row));
+            }
+            if !table.total_rows.is_empty() {
+                let mut rows = table.total_rows;
+                rows.truncate(MAX_LISTED_TOTALS);
+                notes.push(format!(
+                    "total rows are left out of the table ({})",
+                    rows.join("; ")
+                ));
+            }
+            if table.not_calculated > 0 {
+                notes.push(format!(
+                    "{} formula cells are empty because Excel has not calculated them yet",
+                    table.not_calculated
+                ));
+            }
+            let mut records = table.records;
+            notes.extend(normalize_columns(&table.headers, &mut records));
+            if let Err(error) = load_records(conn, &full_name, &table.headers, &records) {
+                mounted.skipped.push((full_name, error.to_string()));
+                continue;
+            }
+            let mut mention = full_name.clone();
+            if index == 0 {
+                mention = stem.clone();
+                add_stem_view(conn, &name, &full_name);
+                if !add_stem_view(conn, &stem, &full_name) {
+                    notes.push(format!("the workbook is \"{name}\", not {stem}"));
+                }
+                if sheets.len() > 1 {
+                    let others: Vec<String> = sheets
+                        .iter()
+                        .filter(|other| other.name != sheet.name && !other.rows.is_empty())
+                        .map(|other| quote_ident(&sheet_table(&other.name)))
+                        .collect();
+                    if !others.is_empty() {
+                        notes.push(format!("the other sheets are {}", others.join(", ")));
+                    }
+                }
+            }
+            mounted.tables.push(MountedTable {
+                file: full_name,
+                mention,
+                note: (!notes.is_empty()).then(|| notes.join("; ")),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn mount_workspace_files_table(conn: &Connection, root: &Path) -> Result<()> {
@@ -244,48 +408,27 @@ fn collect_workspace_files_meta(
     }
 }
 
-fn collect_csvs(dir: &Path, out: &mut Vec<PathBufRef>) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+/// Files that can become tables, from the workspace folder and its `data` folder.
+fn collect_tables(root: &Path, wanted: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in [root.to_path_buf(), root.join("data")] {
+        if dir != root && std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink()) {
             continue;
         }
-        let p = entry.path();
-        if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
-        {
-            out.push(p);
-        } else if p.is_dir()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "data")
-        {
-            if let Ok(sub) = std::fs::read_dir(&p) {
-                for se in sub.flatten() {
-                    if se.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                        continue;
-                    }
-                    let sp = se.path();
-                    if sp.is_file()
-                        && sp
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
-                    {
-                        out.push(sp);
-                    }
-                }
-            }
-        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| wanted(path))
+            .collect();
+        files.sort();
+        found.extend(files);
     }
-    Ok(())
+    found
 }
-
-type PathBufRef = std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ColType {
@@ -378,7 +521,7 @@ fn iso_date(cell: &str) -> Option<String> {
 
 /// Rewrites columns of European-style numbers and dates into the form SQLite understands, and
 /// returns a note saying which. A column is only touched when every filled cell fits.
-fn normalize_columns(headers: &csv::StringRecord, records: &mut [Vec<String>]) -> Option<String> {
+fn normalize_columns(headers: &[String], records: &mut [Vec<String>]) -> Option<String> {
     let (mut numbers, mut dates) = (Vec::new(), Vec::new());
     for (i, header) in headers.iter().enumerate() {
         let filled = || {
@@ -469,7 +612,7 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
         .flexible(true)
         .delimiter(delimiter)
         .from_reader(table.as_bytes());
-    let headers = reader.headers()?.clone();
+    let headers: Vec<String> = reader.headers()?.iter().map(String::from).collect();
     if headers.is_empty() {
         return Ok(None);
     }
@@ -486,24 +629,51 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
     } else {
         normalize_columns(&headers, &mut records)
     };
+    load_records(conn, table_name, &headers, &records)?;
+    Ok(note)
+}
 
-    let col_types = infer_column_types(headers.len(), &records);
+/// Column names SQLite accepts: blanks get a name, and a repeated name gets a number.
+fn column_names(headers: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (i, header) in headers.iter().enumerate() {
+        let base = match header.trim() {
+            "" => format!("col_{i}"),
+            text => text.to_string(),
+        };
+        let taken = |name: &str| {
+            let name = name.to_lowercase();
+            names.iter().any(|n| n.to_lowercase() == name)
+        };
+        let mut name = base.clone();
+        let mut number = 2;
+        while taken(&name) {
+            name = format!("{base}_{number}");
+            number += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn load_records(
+    conn: &Connection,
+    table_name: &str,
+    headers: &[String],
+    records: &[Vec<String>],
+) -> Result<()> {
+    let col_types = infer_column_types(headers.len(), records);
     let safe_table = quote_ident(table_name);
-    let col_defs: Vec<String> = headers
+    let col_defs: Vec<String> = column_names(headers)
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let name = if h.trim().is_empty() {
-                format!("col_{i}")
-            } else {
-                h.trim().to_string()
-            };
+        .map(|(i, name)| {
             let sql_type = match col_types[i] {
                 ColType::Integer => "INTEGER",
                 ColType::Real => "REAL",
                 ColType::Text => "TEXT",
             };
-            format!("{} {sql_type}", quote_ident(&name))
+            format!("{} {sql_type}", quote_ident(name))
         })
         .collect();
 
@@ -519,7 +689,7 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
     let insert_sql = format!("INSERT INTO {safe_table} VALUES ({placeholders})");
     let mut stmt = conn.prepare(&insert_sql)?;
 
-    for fields in &records {
+    for fields in records {
         let values: Vec<SqlValue> = fields
             .iter()
             .enumerate()
@@ -552,7 +722,7 @@ fn load_csv_into_table(conn: &Connection, table_name: &str, raw: &str) -> Result
             values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         stmt.execute(params.as_slice())?;
     }
-    Ok(note)
+    Ok(())
 }
 
 fn quote_ident(name: &str) -> String {
@@ -656,6 +826,62 @@ mod tests {
         let out = query_csv("b.csv", csv, "SELECT item, note, amount FROM b");
         assert!(out.contains("Tea | a; b; c | 1,850"), "{out}");
         assert!(!out.contains("Note:"), "{out}");
+    }
+
+    #[test]
+    fn queries_an_excel_workbook() {
+        let dir = std::env::temp_dir().join(format!("keel_sql_xlsx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("kulut.xlsx"),
+            crate::spreadsheets::tests::expenses(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("vanha.xls"), "x").unwrap();
+        let run = |sql: &str| run_sql_in_workspace(Some(&dir), sql);
+
+        let sum = run("SELECT SUM(Summa), SUM(Summa_2), MIN(Koodi) FROM \"kulut.xlsx\" WHERE \"Päivä\" > '2027-01-10'").unwrap();
+        assert!(sum.contains("61.1 | 122.2 | 00200"), "{sum}");
+        assert!(
+            sum.contains("Note: in kulut.xlsx/Kulut, the headers are on Excel row 4; total rows are left out of the table (row 8:  | Yhteensä | 100)"),
+            "{sum}"
+        );
+        assert!(sum.contains("\"kulut.xlsx/Budjetti Q1\""), "{sum}");
+        let by_stem = run("SELECT COUNT(*) FROM kulut").unwrap();
+        assert!(by_stem.contains("\n3\n"), "{by_stem}");
+        let other = run("SELECT EUR FROM \"kulut.xlsx/Budjetti Q1\"").unwrap();
+        assert!(other.contains("1500"), "{other}");
+
+        let wrong = run("SELECT amount FROM kulut").unwrap_err().to_string();
+        assert!(
+            wrong.contains("\"kulut.xlsx/Kulut\" (Päivä, Toimittaja, Summa, Koodi, Summa_2)"),
+            "{wrong}"
+        );
+        let missing = run("SELECT * FROM menot").unwrap_err().to_string();
+        assert!(missing.contains("Tables: \"kulut.xlsx\""), "{missing}");
+        let old = run("SELECT * FROM vanha").unwrap_err().to_string();
+        assert!(old.contains("save it as .xlsx"), "{old}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workbook_never_hides_behind_a_csv_of_the_same_name() {
+        let dir = std::env::temp_dir().join(format!("keel_sql_same_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("kulut.xlsx"),
+            crate::spreadsheets::tests::expenses(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("kulut.csv"), "a,A\n1,2\n").unwrap();
+        let out = run_sql_in_workspace(Some(&dir), "SELECT a, a_2 FROM kulut");
+        let out = out.unwrap_or_else(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.contains("1 | 2"), "{out}");
+        assert!(
+            out.contains("the workbook is \"kulut.xlsx\", not kulut"),
+            "{out}"
+        );
     }
 
     #[test]

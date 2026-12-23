@@ -20,6 +20,7 @@ pub mod plan;
 pub mod remote;
 pub mod runtime;
 pub mod sessions;
+pub mod spreadsheets;
 pub mod sql_sandbox;
 pub mod thread_folder;
 pub mod tools;

@@ -553,6 +553,7 @@ fn main() {
             commands::set_workspace_folder,
             commands::list_workspace_files_cmd,
             commands::read_workspace_file_raw,
+            commands::read_workspace_workbook,
             commands::create_session,
             commands::import_keel_session,
             commands::reveal_keel_session_log,
