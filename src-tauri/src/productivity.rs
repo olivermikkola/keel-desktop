@@ -42,10 +42,11 @@ pub async fn pick_documents(app: AppHandle) -> Result<DocumentImport, String> {
             .add_filter(
                 "Documents & Images",
                 &[
-                    "pdf", "docx", "txt", "md", "csv", "tsv", "json", "yaml", "yml", "toml", "xml",
-                    "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "c", "cpp", "h",
-                    "hpp", "java", "kt", "swift", "rb", "php", "sh", "html", "css", "scss", "sql",
-                    "log", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
+                    "pdf", "docx", "xlsx", "xlsm", "txt", "md", "csv", "tsv", "json", "yaml",
+                    "yml", "toml", "xml", "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go",
+                    "c", "cpp", "h", "hpp", "java", "kt", "swift", "rb", "php", "sh", "html",
+                    "css", "scss", "sql", "log", "png", "jpg", "jpeg", "webp", "bmp", "tif",
+                    "tiff",
                 ],
             )
             .blocking_pick_files()

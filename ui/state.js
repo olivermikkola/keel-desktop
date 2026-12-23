@@ -222,6 +222,7 @@ export function shortPath(fullPath) {
 
 export function detectViewerForPreset(preset, files = []) {
   const onlyFiles = files.filter((f) => !f.endsWith("/"));
+  const isExcel = (f) => /\.(xlsx|xlsm)$/i.test(f) && !f.includes("~$");
   if (preset === "websites") {
     return (
       onlyFiles.find((f) => f === "index.html") ||
@@ -237,7 +238,7 @@ export function detectViewerForPreset(preset, files = []) {
     );
   }
   if (preset === "sheets") {
-    return onlyFiles.find((f) => f.toLowerCase().endsWith(".csv")) || null;
+    return onlyFiles.find((f) => f.toLowerCase().endsWith(".csv")) || onlyFiles.find(isExcel) || null;
   }
   if (preset === "docs" || preset === "study") {
     return onlyFiles.find((f) => f.toLowerCase().endsWith(".md")) || null;
@@ -246,6 +247,7 @@ export function detectViewerForPreset(preset, files = []) {
     onlyFiles.find((f) => f === "index.html" || f === "slides.html") ||
     onlyFiles.find((f) => f.toLowerCase().endsWith(".md")) ||
     onlyFiles.find((f) => f.toLowerCase().endsWith(".csv")) ||
+    onlyFiles.find(isExcel) ||
     null
   );
 }

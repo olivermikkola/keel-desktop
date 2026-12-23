@@ -340,6 +340,22 @@ pub async fn read_workspace_file_raw(
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// The sheets of an Excel file, for the preview.
+#[tauri::command]
+pub async fn read_workspace_workbook(
+    workspace_path: String,
+    rel_path: String,
+) -> Result<Vec<keel_core::spreadsheets::PreviewSheet>, String> {
+    let target = keel_core::tools::confine_path(Path::new(&workspace_path), &rel_path)
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        keel_core::spreadsheets::read_workbook_file(&target).map(keel_core::spreadsheets::preview)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub async fn create_session(
     state: State<'_, AppState>,

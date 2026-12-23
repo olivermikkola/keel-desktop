@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
+use crate::spreadsheets::SHEET_HEADING;
 use crate::sql_sandbox::run_sql_in_workspace;
 
 const DEFAULT_READ_BYTES: usize = 16 * 1024;
@@ -13,6 +14,7 @@ const MAX_RANGE_READ_BYTES: usize = 24 * 1024;
 const DEFAULT_READ_LINES: usize = 250;
 const MAX_LIST_ENTRIES: usize = 200;
 const AGENT_LIST_ENTRIES: usize = 120;
+const MAX_SEARCH_WORKBOOK_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 50;
 const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
 const SHELL_TIMEOUT_SECS: u64 = 45;
@@ -317,6 +319,7 @@ pub fn read_workspace_file_or_draft(
     } else {
         DEFAULT_READ_BYTES
     };
+    let workbook = crate::spreadsheets::is_workbook(&path);
     let start = start_line.unwrap_or(1).max(1);
     let requested_end = end_line.unwrap_or_else(|| {
         if explicit_range {
@@ -329,6 +332,8 @@ pub fn read_workspace_file_or_draft(
     let (lines_out, total_lines, shown_end, hit_byte_cap, extracted_truncated) = if extension
         .eq_ignore_ascii_case("pdf")
         || extension.eq_ignore_ascii_case("docx")
+        || workbook
+        || crate::spreadsheets::is_other_spreadsheet(&path)
         || crate::documents::is_image_extension(extension)
     {
         let document = crate::documents::import_document(&path)
@@ -343,7 +348,12 @@ pub fn read_workspace_file_or_draft(
             if ln < start || ln > requested_end {
                 continue;
             }
-            let formatted = format!("{ln:>4}: {line}\n");
+            // A workbook's rows carry Excel's own numbers. A second number would be cited instead.
+            let formatted = if workbook {
+                format!("{line}\n")
+            } else {
+                format!("{ln:>4}: {line}\n")
+            };
             if out.len() + formatted.len() > byte_cap && !out.is_empty() {
                 capped = true;
                 break;
@@ -454,10 +464,19 @@ fn search_file(root: &Path, path: &Path, re: &Regex, out: &mut Vec<String>) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
-    if meta.len() > 512 * 1024 {
+    let workbook = crate::spreadsheets::is_workbook(path);
+    let content = if workbook {
+        if meta.len() > MAX_SEARCH_WORKBOOK_BYTES {
+            return;
+        }
+        crate::spreadsheets::read_workbook_file(path)
+            .map(|sheets| crate::spreadsheets::to_text(&sheets))
+    } else if meta.len() > 512 * 1024 {
         return;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
+    } else {
+        std::fs::read_to_string(path).map_err(Into::into)
+    };
+    let Ok(content) = content else {
         return;
     };
     let rel = path
@@ -465,10 +484,18 @@ fn search_file(root: &Path, path: &Path, re: &Regex, out: &mut Vec<String>) {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
+    let mut sheet = "";
     for (idx, line) in content.lines().enumerate() {
+        if workbook {
+            sheet = line.strip_prefix(SHEET_HEADING).unwrap_or(sheet);
+        }
         if re.is_match(line) {
             let clipped: String = line.chars().take(140).collect();
-            out.push(format!("{rel}:{}: {clipped}", idx + 1));
+            out.push(if workbook {
+                format!("{rel}/{sheet}: {clipped}")
+            } else {
+                format!("{rel}:{}: {clipped}", idx + 1)
+            });
             if out.len() >= MAX_SEARCH_MATCHES {
                 return;
             }
@@ -525,6 +552,22 @@ fn ensure_not_mcp_config(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Text saved under one of these names makes a file that Word or Excel cannot open.
+fn ensure_text_file(rel: &str) -> Result<()> {
+    let ext = Path::new(rel.trim())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let instead = match ext.as_str() {
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => ".csv, which Excel opens",
+        "docx" | "doc" | "odt" | "pdf" => ".md or .html",
+        "pptx" | "ppt" | "odp" => ".html",
+        _ => return Ok(()),
+    };
+    bail!("Keel cannot write .{ext} files yet. Nothing was changed. Save a new file as {instead}, and tell the user.");
+}
+
 pub fn build_staged_edit(
     root: &Path,
     kind: StagedEditKind,
@@ -547,6 +590,9 @@ pub fn build_staged_edit_on(
     replacement: Option<&str>,
     new_path: Option<&str>,
 ) -> Result<StagedEdit> {
+    if matches!(kind, StagedEditKind::Edit | StagedEditKind::Create) {
+        ensure_text_file(path)?;
+    }
     if let (Some(draft), StagedEditKind::Edit | StagedEditKind::Create) = (draft, kind) {
         ensure_not_mcp_config(path)?;
         let current = draft.new_content.as_deref().unwrap_or_default();
@@ -661,6 +707,14 @@ pub fn build_staged_edit_on(
                 bail!("Source file does not exist: {path}");
             }
             let dest = new_path.context("Missing new_path for rename")?;
+            let extension = |name: &str| {
+                Path::new(name.trim())
+                    .extension()
+                    .map(|e| e.to_ascii_lowercase())
+            };
+            if extension(path) != extension(dest) {
+                ensure_text_file(dest)?;
+            }
             let _ = confine_path(root, dest)?;
             let diff = format!("--- {path}\n+++ {dest}\nrename {path} -> {dest}");
             Ok(StagedEdit {
@@ -1213,7 +1267,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "run_sql",
-                "description": "Query workspace CSVs with SQLite. Quote filenames: SELECT SUM(revenue) FROM \"sales.csv\". The bare stem sales also works. Use this for exact calculations.",
+                "description": "Query workspace CSV and Excel files with SQLite. Quote filenames: SELECT SUM(revenue) FROM \"sales.csv\". The bare stem sales also works. \"book.xlsx\" is the first sheet, \"book.xlsx/Q2\" the sheet Q2. Use this for exact calculations.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1541,6 +1595,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created, "hello\nworld\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excel_files_are_read_and_searched_but_never_overwritten_with_text() {
+        let dir = std::env::temp_dir().join(format!("keel_xlsx_tools_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = crate::spreadsheets::tests::expenses();
+        std::fs::write(dir.join("Kulut.xlsx"), &book).unwrap();
+        std::fs::write(dir.join("a.csv"), "x\n1\n").unwrap();
+
+        let text = read_workspace_file(&dir, "Kulut.xlsx", None, None).unwrap();
+        assert!(
+            text.contains("\nrow 5: 2027-01-08 | K-Market | 38.9"),
+            "{text}"
+        );
+        let part = read_workspace_file(&dir, "Kulut.xlsx", Some(9), Some(9)).unwrap();
+        assert!(part.starts_with("row 6:"), "{part}");
+        let found = search_workspace_files(&dir, "Ohlson").unwrap();
+        assert!(found.starts_with("Kulut.xlsx/Kulut: row 7:"), "{found}");
+
+        let write = |kind, path: &str, new_path| {
+            build_staged_edit(&dir, kind, path, None, Some("a,b"), new_path)
+        };
+        for name in ["Kulut.xlsx", "uusi.xlsx", "raportti.docx"] {
+            for kind in [StagedEditKind::Create, StagedEditKind::Edit] {
+                let error = write(kind, name, None).unwrap_err().to_string();
+                assert!(error.contains("cannot write"), "{error}");
+            }
+        }
+        write(StagedEditKind::Rename, "a.csv", Some("a.xlsx")).unwrap_err();
+        write(StagedEditKind::Rename, "Kulut.xlsx", Some("Menot.xlsx")).unwrap();
+        write(StagedEditKind::Create, "b.csv", None).unwrap();
+        assert_eq!(std::fs::read(dir.join("Kulut.xlsx")).unwrap(), book);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

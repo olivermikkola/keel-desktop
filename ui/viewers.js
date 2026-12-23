@@ -115,6 +115,95 @@ function watchPageErrors(frame, onError) {
   window.addEventListener("message", receive);
 }
 
+/** A table with a row filter. Rows are `{ cells, number }`; `number` shows the row number of a workbook. */
+function renderFilterTable(container, { title = "", headers, rows, note = "" }) {
+  container.innerHTML = "";
+  const toolbar = document.createElement("div");
+  toolbar.className = "sheets-toolbar";
+  const countSpan = document.createElement("span");
+  const filterInput = document.createElement("input");
+  filterInput.className = "input";
+  filterInput.placeholder = "Filter rows…";
+  filterInput.setAttribute("aria-label", "Filter rows");
+  toolbar.append(countSpan, filterInput);
+  const scrollWrap = document.createElement("div");
+  scrollWrap.className = "viewer-scroll";
+  const draw = () => {
+    const needle = filterInput.value.trim().toLowerCase();
+    const visible = needle
+      ? rows.filter((row) => row.cells.some((cell) => String(cell ?? "").toLowerCase().includes(needle)))
+      : rows;
+    countSpan.textContent = `${needle ? `${visible.length} of ` : ""}${rows.length} row${rows.length === 1 ? "" : "s"} · ${headers.length} column${headers.length === 1 ? "" : "s"}${note}`;
+    scrollWrap.innerHTML = tableHtml({ title, headers, rows: visible });
+  };
+  filterInput.addEventListener("input", draw);
+  draw();
+  container.append(toolbar, scrollWrap);
+}
+
+export function tableHtml({ title = "", headers, rows }) {
+  const numbered = rows.some((row) => row.number);
+  const head = headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("");
+  const body = rows
+    .map((row) => `<tr>${numbered ? `<th scope="row">${row.number}</th>` : ""}${headers
+      .map((_, i) => {
+        const text = String(row.cells[i] ?? "");
+        // Dates and codes would break at their hyphens.
+        return `<td${text.length > 20 ? "" : ' class="short"'}>${escapeHtml(text)}</td>`;
+      })
+      .join("")}</tr>`)
+    .join("");
+  return `<table class="csv-table">${title ? `<caption>${escapeHtml(title)}</caption>` : ""}<thead><tr>${numbered ? "<th></th>" : ""}${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+export function isWorkbook(fileName = "") {
+  return /\.(xlsx|xlsm)$/i.test(fileName);
+}
+
+/** What the preview leaves out of a big sheet, so nobody takes the part for the whole. */
+export function sheetNote(sheet) {
+  const notes = [];
+  if (sheet.total_rows > sheet.rows.length) notes.push(`first ${sheet.rows.length} of ${sheet.total_rows} rows`);
+  if (sheet.more_columns) notes.push(`first ${sheet.columns.length} columns`);
+  return notes.length ? ` · showing the ${notes.join(" and ")}` : "";
+}
+
+/** Shows an Excel workbook: one tab per sheet, with Excel's own column letters and row numbers. */
+export function renderWorkbook(container, sheets) {
+  const table = document.createElement("div");
+  table.className = "workbook-sheet";
+  const tabs = document.createElement("div");
+  tabs.className = "viewer-tabs workbook-tabs";
+  const show = (index) => {
+    const sheet = sheets[index];
+    [...tabs.children].forEach((tab, i) => {
+      tab.classList.toggle("active", i === index);
+      tab.setAttribute("aria-pressed", String(i === index));
+    });
+    if (!sheet.rows.length) {
+      table.innerHTML = `<div class="viewer-empty">This sheet is empty.</div>`;
+      return;
+    }
+    renderFilterTable(table, { headers: sheet.columns, rows: sheet.rows, note: sheetNote(sheet) });
+  };
+  sheets.forEach((sheet, index) => {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "viewer-tab";
+    tab.textContent = sheet.hidden ? `${sheet.name} (hidden)` : sheet.name;
+    tab.addEventListener("click", () => show(index));
+    tabs.append(tab);
+  });
+  container.innerHTML = "";
+  if (!sheets.length) {
+    container.innerHTML = `<div class="viewer-empty">This workbook has no sheets with cells.</div>`;
+    return;
+  }
+  if (sheets.length > 1) container.append(tabs);
+  container.append(table);
+  show(Math.max(0, sheets.findIndex((sheet) => !sheet.hidden && sheet.rows.length)));
+}
+
 export function renderViewer(container, fileName, content, { onExportHtml, onFixPage, draft = false } = {}) {
   if (!fileName) {
     container.innerHTML = `<div class="viewer-empty">No previewable file found in this workspace yet. Ask Keel to create one, or pick a file from the dropdown above.</div>`;
@@ -190,39 +279,7 @@ export function renderViewer(container, fileName, content, { onExportHtml, onFix
       container.innerHTML = `<div class="viewer-empty">CSV file is empty.</div>`;
       return;
     }
-    const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("");
-    container.innerHTML = "";
-    const toolbar = document.createElement("div");
-    toolbar.className = "sheets-toolbar";
-    const countSpan = document.createElement("span");
-    const filterInput = document.createElement("input");
-    filterInput.className = "input";
-    filterInput.placeholder = "Filter rows…";
-    filterInput.setAttribute("aria-label", "Filter CSV rows");
-    toolbar.appendChild(countSpan);
-    toolbar.appendChild(filterInput);
-    const scrollWrap = document.createElement("div");
-    scrollWrap.className = "viewer-scroll";
-    const drawTable = (q = "") => {
-      const needle = q.trim().toLowerCase();
-      const visible = needle
-        ? body.filter((row) => row.some((cell) => String(cell ?? "").toLowerCase().includes(needle)))
-        : body;
-      countSpan.textContent = needle
-        ? `${visible.length} of ${body.length} rows · ${headers.length} column${headers.length === 1 ? "" : "s"}`
-        : `${body.length} rows · ${headers.length} column${headers.length === 1 ? "" : "s"}`;
-      const trs = visible
-        .map(
-          (row) =>
-            `<tr>${headers.map((_, i) => `<td>${escapeHtml(row[i] ?? "")}</td>`).join("")}</tr>`,
-        )
-        .join("");
-      scrollWrap.innerHTML = `<table class="csv-table">${title ? `<caption>${escapeHtml(title)}</caption>` : ""}<thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
-    };
-    filterInput.addEventListener("input", () => drawTable(filterInput.value));
-    drawTable();
-    container.appendChild(toolbar);
-    container.appendChild(scrollWrap);
+    renderFilterTable(container, { title, headers, rows: body.map((cells) => ({ cells })) });
     return;
   }
 

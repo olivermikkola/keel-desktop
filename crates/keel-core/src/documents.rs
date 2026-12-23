@@ -1,4 +1,5 @@
 //! Document content is imported explicitly and kept with a conversation or project.
+use crate::spreadsheets;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,8 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
     let text = match kind.as_str() {
         "pdf" => pdf_extract::extract_text_from_mem(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => extract_docx(bytes)?,
+        "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(bytes)?),
+        "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
             if bytes.len() <= MAX_IMAGE_PREVIEW_BYTES {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -217,7 +220,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
         ext if is_text_extension(ext) => {
             String::from_utf8(bytes.to_vec()).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?
         }
-        _ => bail!("Attach a PDF, DOCX, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
@@ -254,6 +257,8 @@ pub fn import_document(path: &Path) -> Result<Document> {
     let text = match kind.as_str() {
         "pdf" => pdf_extract::extract_text_from_mem(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => extract_docx(&bytes)?,
+        "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(&bytes)?),
+        "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
             if bytes.len() <= MAX_IMAGE_PREVIEW_BYTES {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -264,7 +269,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
             text
         }
         ext if is_text_extension(ext) => String::from_utf8(bytes).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?,
-        _ => bail!("Attach a PDF, DOCX, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");

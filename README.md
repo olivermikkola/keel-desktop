@@ -29,7 +29,7 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 
 ### Everyday assistant — Chat & Work
 
-- **Document chat:** Drag and drop files, paste images from the clipboard, or attach text-based PDFs, DOCX, text, Markdown, CSV, and code. Inspect the extracted source and ask follow-up questions. Large documents use labeled excerpts. Run OCR on scanned PDFs before importing them. In Chat, attached images are sent as pixels so a vision-capable model can describe what it sees.
+- **Document chat:** Drag and drop files, paste images from the clipboard, or attach text-based PDFs, DOCX, Excel (`.xlsx`), text, Markdown, CSV, and code. Inspect the extracted source and ask follow-up questions. Large documents use labeled excerpts. Run OCR on scanned PDFs before importing them. In Chat, attached images are sent as pixels so a vision-capable model can describe what it sees.
 - **Web search:** Chat and Work can look up current public facts with `web_search` after you approve the request. Search leaves your machine over the network; answers still come from your local (or connected) model.
 - **Offline image text:** Optional local Tesseract OCR supplies a text caption for images and workspace files when pixels are not enough. You can install Tesseract with `sudo apt install tesseract-ocr`, `sudo dnf install tesseract`, or `brew install tesseract`.
 - **Projects:** Reusable instructions, reference documents, an optional working folder, and conversations grouped around the same work.
@@ -43,7 +43,7 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 ### Built-in apps & live viewers
 
 - **Websites** — live sandboxed HTML/CSS/JS preview with Print/PDF and standalone **Export HTML**
-- **Sheets** — `run_sql` with CSV files auto-mounted as typed SQLite tables (`INTEGER`/`REAL`/`TEXT`) plus a read-only `files` table, row/column counts, and quick table filtering
+- **Sheets** — `run_sql` with CSV files and Excel (`.xlsx`) sheets auto-mounted as typed SQLite tables (`INTEGER`/`REAL`/`TEXT`) plus a read-only `files` table, row/column counts, quick table filtering, and a preview of every sheet in a workbook. Keel reads Excel files; it saves tables as CSV
 - **Docs** — Markdown writer + rendered viewer
 - **Study** — interactive `Q:`/`A:` flashcards and multiple-choice quizzes with live score tracking and reset
 - **Slides** — HTML presentation preview with slide navigation, Print/PDF export, and standalone **Export HTML**
