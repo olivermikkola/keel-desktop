@@ -2,6 +2,10 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 
 const MAX_RESULTS = 8;
 const DAY = 24 * 60 * 60;
+/** Monday first, as the engine counts: 1 to 7. */
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/** How often a job looks whether its folder changed. Looking does not use the AI. */
+const LOOK_MINUTES = 5;
 
 /** What a job may use when it reads accounts, and how to say it. */
 const READS = {
@@ -51,10 +55,15 @@ export function cleanTime(raw) {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }
 
-/** "Weekdays at 08:05", "Every hour", "Every 3 hours". */
+/** "Weekdays at 08:05", "Mon and Thu at 08:05", "Once at 08:05", "Every 3 hours". */
 export function describeWhen(job) {
-  if (job.daily_at) return `${job.weekdays_only ? "Weekdays" : "Every day"} at ${job.daily_at}`;
-  if (!job.repeat) return "Once";
+  if (!job.repeat) return job.daily_at ? `Once at ${job.daily_at}` : "Once";
+  if (job.daily_at) {
+    const names = (job.days || []).map((day) => DAYS[day - 1]);
+    const chosen = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+    return `${chosen || (job.weekdays_only ? "Weekdays" : "Every day")} at ${job.daily_at}`;
+  }
+  if (job.watch_path) return "When the folder changes";
   const minutes = job.interval_minutes;
   if (minutes % 60) return `Every ${minutes} minutes`;
   return minutes === 60 ? "Every hour" : `Every ${minutes / 60} hours`;
@@ -73,12 +82,17 @@ export function clockLabel(epochSecs, nowSecs = Math.floor(Date.now() / 1000)) {
 }
 
 export const isRunning = (job) => job.runs?.[0]?.status === "running";
+/** A job for one time that has had it. */
+const isFinished = (job) => !job.repeat && !job.enabled && !!job.last_run_at && !job.retry_at;
 
-/** Finished runs from every job, newest first. "Nothing changed" is not a result. */
+/**
+ * Finished runs from every job, newest first. "Nothing changed" is not a
+ * result, and neither is a failure that Keelbot will try again by itself.
+ */
 export function latestResults(jobs) {
   return jobs
     .flatMap((job) => (job.runs || [])
-      .filter((run) => ["done", "error", "interrupted"].includes(run.status))
+      .filter((run, index) => ["done", "error", "interrupted"].includes(run.status) && !(index === 0 && job.retry_at))
       .map((run) => ({ ...run, job, at: run.finished_at || run.started_at })))
     .sort((a, b) => b.at - a.at)
     .slice(0, MAX_RESULTS);
@@ -104,9 +118,24 @@ export function keelbotStatus(jobs) {
   if (waiting) return { tone: "attention", text: waiting === 1 ? "One job needs you" : `${waiting} jobs need you` };
   const running = jobs.filter(isRunning);
   if (running.length) return { tone: "busy", text: `Working on ${running[0].name}` };
-  const next = jobs.filter((job) => job.enabled).sort((a, b) => a.next_run_at - b.next_run_at)[0];
-  if (next) return { tone: "ready", text: `Next: ${next.name}, ${clockLabel(next.next_run_at)}` };
-  return { tone: "idle", text: jobs.length ? "All jobs are paused" : "No jobs yet" };
+  const nextAt = (job) => Math.min(job.enabled ? job.next_run_at : Infinity, job.retry_at || Infinity);
+  const planned = jobs.filter((job) => nextAt(job) < Infinity);
+  const next = planned.filter((job) => !job.watch_path || job.retry_at).sort((a, b) => nextAt(a) - nextAt(b))[0];
+  if (next) return { tone: "ready", text: `Next: ${next.name}, ${clockLabel(nextAt(next))}` };
+  if (planned.length) return { tone: "ready", text: planned.length === 1 ? `Watching a folder for ${planned[0].name}` : `Watching ${planned.length} folders` };
+  if (!jobs.length) return { tone: "idle", text: "No jobs yet" };
+  return { tone: "idle", text: jobs.some((job) => !isFinished(job)) ? "All jobs are paused" : "Nothing planned" };
+}
+
+/** What the user should know about how a run went, apart from its answer. */
+export function runNotes(run, nowSecs) {
+  const notes = [];
+  if (run.late && run.due_at) {
+    notes.push(`Planned for ${clockLabel(run.due_at, nowSecs)}. ${run.late === "asleep" ? "The computer was asleep then." : "Keel was not open then."}`);
+  }
+  if (run.attempts > 1) notes.push(run.status === "done" ? `Worked on try ${run.attempts}.` : `Tried ${run.attempts} times.`);
+  if (run.unanswered) notes.push(`Nobody answered in time, so Keelbot went on without this: ${run.unanswered}`);
+  return notes;
 }
 
 /** The form's answers as the engine wants them, or what is missing. */
@@ -115,8 +144,13 @@ export function jobInput(form) {
   const prompt = form.prompt.trim();
   if (!prompt) return { error: "Write what the job should do." };
   if (form.where === "folder" && !form.folder) return { error: "Choose the folder the job works in." };
-  const daily_at = form.when === "hours" ? null : cleanTime(form.time);
-  if (form.when !== "hours" && !daily_at) return { error: "Write the time like 08:05." };
+  const watches = form.when === "change";
+  if (watches && form.where !== "folder") return { error: "Choose when the job runs." };
+  const timed = form.when !== "hours" && !watches;
+  const daily_at = timed ? cleanTime(form.time) : null;
+  if (timed && !daily_at) return { error: "Write the time like 08:05." };
+  const days = form.when === "days" ? form.days || [] : [];
+  if (form.when === "days" && !days.length) return { error: "Choose at least one day." };
   const hours = Number(form.hours);
   if (form.when === "hours" && !(Number.isInteger(hours) && hours >= 1 && hours <= 168)) {
     return { error: "Choose from 1 to 168 hours." };
@@ -131,8 +165,11 @@ export function jobInput(form) {
       accounts: READS[form.where]?.accounts || [],
       daily_at,
       weekdays_only: form.when === "weekdays",
-      interval_minutes: form.when === "hours" ? hours * 60 : 1440,
-      repeat: true,
+      days,
+      interval_minutes: watches ? LOOK_MINUTES : form.when === "hours" ? hours * 60 : 1440,
+      repeat: form.when !== "once",
+      watch_path: watches ? form.folder : null,
+      watch_from_now: watches,
     },
   };
 }
@@ -144,13 +181,16 @@ export function formFromJob(job) {
     prompt: job.prompt,
     where: readsOf(job) || (job.workspace_path ? "folder" : job.allow_web ? "web" : "none"),
     folder: job.workspace_path || "",
-    when: job.daily_at ? (job.weekdays_only ? "weekdays" : "daily") : "hours",
+    when: !job.repeat ? "once"
+      : job.daily_at ? (job.days?.length ? "days" : job.weekdays_only ? "weekdays" : "daily")
+        : job.watch_path && job.workspace_path ? "change" : "hours",
     time: job.daily_at || "08:05",
+    days: job.days || [],
     hours: Math.max(1, Math.round(job.interval_minutes / 60)),
   };
 }
 
-const EMPTY_FORM = { name: "", prompt: "", where: "none", folder: "", when: "daily", time: "08:05", hours: 1 };
+const EMPTY_FORM = { name: "", prompt: "", where: "none", folder: "", when: "daily", time: "08:05", days: [], hours: 1 };
 
 function folderName(path) {
   return String(path || "").split(/[\\/]/).filter(Boolean).pop() || path;
@@ -164,12 +204,13 @@ const RUN_TEXT = {
 function resultHtml(run, open) {
   const failed = run.status !== "done";
   const body = failed
-    ? `<p>${escapeHtml(run.error || "Keel was closed while the job was running. It runs again at its next time.")}</p>`
+    ? `<p>${escapeHtml(run.error || `Keel was closed while the job was running. ${run.job.repeat ? "It runs again at its next time." : "Press Run now to start it again."}`)}</p>`
     : renderMarkdown(run.summary || "The job finished without writing anything.");
   return `
     <details class="keelbot-result ${failed ? "failed" : ""}" data-run="${escapeHtml(run.id)}" ${open ? "open" : ""}>
       <summary><strong>${escapeHtml(run.job.name)}</strong><span class="muted">${failed ? `${RUN_TEXT[run.status]} · ` : ""}${escapeHtml(clockLabel(run.at))}</span></summary>
       <div class="keelbot-result-body markdown-body">${body}</div>
+      ${runNotes(run).map((note) => `<p class="muted keelbot-run-note">${renderInline(note)}</p>`).join("")}
       ${run.thread_id ? `<button type="button" class="btn btn-sm" data-open-thread="${escapeHtml(run.thread_id)}">Open the chat</button>` : ""}
     </details>`;
 }
@@ -210,15 +251,24 @@ function jobHtml(job) {
   const id = escapeHtml(job.id);
   const running = isRunning(job);
   const place = READS[readsOf(job)]?.place || (job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files");
-  const next = running ? "Running now" : job.enabled ? `Next ${clockLabel(job.next_run_at)}` : "Paused";
+  const finished = isFinished(job);
+  const next = running ? "Running now"
+    : job.retry_at ? `Did not work. Trying again ${clockLabel(job.retry_at)}`
+      : finished ? "Finished"
+        : !job.enabled ? "Paused"
+          : job.watch_path ? "Watching" : `Next ${clockLabel(job.next_run_at)}`;
+  // A one-time job is already switched off while it runs or tries again.
+  const on = job.enabled || !!job.retry_at;
+  const pause = finished || (running && !job.repeat) ? ""
+    : `<button type="button" class="btn btn-sm btn-ghost" data-job-pause="${id}" data-enabled="${!on}">${!on ? "Resume" : job.repeat || job.enabled ? "Pause" : "Stop trying"}</button>`;
   return `
-    <li class="home-run ${job.enabled ? "" : "keelbot-paused"}">
+    <li class="home-run ${on || running ? "" : "keelbot-paused"}">
       <div class="grow"><strong>${escapeHtml(job.name)}</strong><p class="muted">${escapeHtml([describeWhen(job), place, next].join(" · "))}</p></div>
       <div class="row home-actions">
         ${running
           ? `<button type="button" class="btn btn-sm" data-job-stop="${id}">Stop</button>`
           : `<button type="button" class="btn btn-sm" data-job-run="${id}">Run now</button>`}
-        <button type="button" class="btn btn-sm btn-ghost" data-job-pause="${id}" data-enabled="${!job.enabled}">${job.enabled ? "Pause" : "Resume"}</button>
+        ${pause}
         <button type="button" class="btn btn-sm btn-ghost" data-job-edit="${id}">Change</button>
         <button type="button" class="btn btn-sm btn-ghost" data-job-delete="${id}">Delete</button>
       </div>
@@ -238,13 +288,16 @@ function formHtml(form, editing, connected) {
         <input class="input" name="name" maxlength="60" placeholder="Folder check" value="${escapeHtml(form.name)}" /></label>
       <div class="keelbot-form-row">
         <label>When
-          <select class="input" name="when">${option("daily", "Every day", form.when)}${option("weekdays", "Weekdays", form.when)}${option("hours", "Every few hours", form.when)}</select></label>
+          <select class="input" name="when">${option("daily", "Every day", form.when)}${option("weekdays", "Weekdays", form.when)}${option("days", "On chosen days", form.when)}${option("once", "Once", form.when)}${option("hours", "Every few hours", form.when)}${form.where === "folder" ? option("change", "When the folder changes", form.when) : ""}</select></label>
         ${form.when === "hours"
           ? `<label>Hours between runs<input class="input" name="hours" type="number" min="1" max="168" value="${escapeHtml(String(form.hours))}" /></label>`
-          : `<label>Time<input class="input" name="time" inputmode="numeric" placeholder="08:05" value="${escapeHtml(form.time)}" /></label>`}
+          : form.when === "change" ? "" : `<label>Time<input class="input" name="time" inputmode="numeric" placeholder="08:05" value="${escapeHtml(form.time)}" /></label>`}
         <label>Can use
           <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${Object.entries(READS).map(([key, item]) => option(key, item.option, form.where)).join("")}${option("none", "Nothing else", form.where)}</select></label>
       </div>
+      ${form.when === "days" ? `<fieldset class="keelbot-days"><legend>Days</legend>${DAYS.map((day, index) => `<label><input type="checkbox" name="days" value="${index + 1}" ${form.days.includes(index + 1) ? "checked" : ""} />${day}</label>`).join("")}</fieldset>` : ""}
+      ${form.when === "once" ? '<p class="muted">Runs the next time the clock shows this time, then stops.</p>' : ""}
+      ${form.when === "change" ? `<p class="muted">Keelbot looks every ${LOOK_MINUTES} minutes and starts only when a file was added, changed or removed. Looking does not use the AI. Files it wrote itself do not count.</p>` : ""}
       ${form.where === "folder" ? `
         <div class="row home-actions">
           <button type="button" class="btn btn-sm" id="keelbot-folder">${form.folder ? "Change folder" : "Choose folder"}</button>
@@ -281,7 +334,10 @@ export function createKeelbot({ invoke, confirmAction, container, badge, openThr
   function readForm() {
     const node = container.querySelector("#keelbot-form");
     if (!node || !form) return;
-    for (const [key, value] of new FormData(node)) form[key] = value;
+    const data = new FormData(node);
+    for (const [key, value] of data) if (key !== "days") form[key] = value;
+    if (node.querySelector("[name=days]")) form.days = data.getAll("days").map(Number);
+    if (form.when === "change" && form.where !== "folder") form.when = "daily";
   }
 
   function markSeen() {
@@ -354,6 +410,7 @@ export function createKeelbot({ invoke, confirmAction, container, badge, openThr
     if (!force && next === drawn && container.childElementCount) return;
     readForm();
     const active = container.contains(document.activeElement) ? document.activeElement.name : null;
+    const day = active === "days" ? `[value="${document.activeElement.value}"]` : "";
     const caret = active ? document.activeElement.selectionStart : null;
     drawn = next;
     container.innerHTML = `
@@ -366,7 +423,7 @@ export function createKeelbot({ invoke, confirmAction, container, badge, openThr
       ${form ? formHtml(form, !!editingId, connected) : ""}${ideas}${live}`;
     bind();
     if (active) {
-      const field = container.querySelector(`[name="${active}"]`);
+      const field = container.querySelector(`[name="${active}"]${day}`);
       field?.focus();
       try { if (caret !== null) field?.setSelectionRange(caret, caret); } catch { /* Not a text field. */ }
     }
