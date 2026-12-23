@@ -968,6 +968,7 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             }
             std::fs::remove_file(&resolved)?;
         }
+        _ if !is_hunk_diff(&edit.diff) => undo_from_contents(&resolved, edit)?,
         _ => {
             if edit.diff.trim().is_empty() {
                 bail!("This change has no diff to undo it from");
@@ -999,6 +1000,68 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
         }
     }
     edit.status = StagedEditStatus::Reverted;
+    Ok(())
+}
+
+/// The Keel CLI reports a real patch. Keel's own edits carry a diff made for
+/// reading, without line numbers, next to the full contents before and after.
+fn is_hunk_diff(diff: &str) -> bool {
+    diff.lines().any(|line| line.starts_with("@@"))
+}
+
+fn undo_from_contents(resolved: &Path, edit: &StagedEdit) -> Result<()> {
+    if edit.kind == StagedEditKind::Delete {
+        let Some(old) = &edit.old_content else {
+            bail!(
+                "{} was not a text file, so Keel has no copy of it",
+                edit.path
+            );
+        };
+        if resolved.exists() {
+            bail!("{} exists again, so it was not restored", edit.path);
+        }
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(resolved, old)?;
+        return Ok(());
+    }
+    let Some(new) = &edit.new_content else {
+        bail!("Keel has no copy of {} from before this edit", edit.path);
+    };
+    if std::fs::read_to_string(resolved).ok().as_ref() != Some(new) {
+        bail!(
+            "{} changed since this edit, so it can't be undone automatically",
+            edit.path
+        );
+    }
+    match &edit.old_content {
+        Some(old) => std::fs::write(resolved, old)?,
+        None => std::fs::remove_file(resolved)?,
+    }
+    Ok(())
+}
+
+/// Approving a draft writes the whole file, so it must still be the file the
+/// draft was made from. Otherwise work saved in between would be lost.
+fn ensure_draft_is_current(resolved: &Path, edit: &StagedEdit) -> Result<()> {
+    let deleting = edit.kind == StagedEditKind::Delete;
+    // A patch from the Keel CLI is matched line by line when it is applied.
+    if is_hunk_diff(&edit.diff) || (deleting && (edit.old_content.is_none() || !resolved.exists()))
+    {
+        return Ok(());
+    }
+    let saved = if resolved.exists() {
+        Some(std::fs::read_to_string(resolved).with_context(|| format!("Reading {}", edit.path))?)
+    } else {
+        None
+    };
+    if saved != edit.old_content && (deleting || saved != edit.new_content) {
+        bail!(
+            "{} changed on disk after this change was prepared, so nothing was overwritten. Reject it and ask Keel to make the change again.",
+            edit.path
+        );
+    }
     Ok(())
 }
 
@@ -1091,6 +1154,7 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             save_workbook(&resolved, &made.bytes)?;
         }
         StagedEditKind::Edit | StagedEditKind::Create => {
+            ensure_draft_is_current(&resolved, edit)?;
             if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -1112,6 +1176,7 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             edit.new_content = Some(content);
         }
         StagedEditKind::Delete => {
+            ensure_draft_is_current(&resolved, edit)?;
             if resolved.exists() {
                 std::fs::remove_file(&resolved)?;
             }
@@ -1608,6 +1673,77 @@ mod tests {
             "a\nZ\nc\n"
         );
         assert_eq!(stale.status, StagedEditStatus::Applied);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn approved_edits_undo_to_exactly_what_was_there() {
+        let dir = std::env::temp_dir().join(format!("keel_undo_own_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.csv");
+        // Windows line ends and no final newline: undo must keep both.
+        let before = "x;1\r\ny;2\r\nz;3";
+        std::fs::write(&file, before).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let build = |kind, path: &str, target: Option<&str>, text: Option<&str>| {
+            build_staged_edit(&dir, kind, path, target, text, None).unwrap()
+        };
+
+        let mut edit = build(StagedEditKind::Edit, "a.csv", Some("y;2"), Some("y;5"));
+        apply_staged_edit(&dir, &mut edit).unwrap();
+        assert_eq!(read(), "x;1\r\ny;5\r\nz;3");
+        undo_applied_edit(&dir, &mut edit).unwrap();
+        assert_eq!(read(), before);
+        assert_eq!(edit.status, StagedEditStatus::Reverted);
+
+        let mut whole = build(StagedEditKind::Create, "a.csv", None, Some("new"));
+        apply_staged_edit(&dir, &mut whole).unwrap();
+        undo_applied_edit(&dir, &mut whole).unwrap();
+        assert_eq!(read(), before, "an overwritten file comes back");
+
+        let mut delete = build(StagedEditKind::Delete, "a.csv", None, None);
+        apply_staged_edit(&dir, &mut delete).unwrap();
+        assert!(!file.exists());
+        undo_applied_edit(&dir, &mut delete).unwrap();
+        assert_eq!(read(), before);
+
+        let mut new = build(StagedEditKind::Create, "n.md", None, Some("hello"));
+        apply_staged_edit(&dir, &mut new).unwrap();
+        undo_applied_edit(&dir, &mut new).unwrap();
+        assert!(!dir.join("n.md").exists());
+
+        // Changed by hand after it was approved: undo refuses and touches nothing.
+        let mut stale = build(StagedEditKind::Edit, "a.csv", Some("y;2"), Some("y;5"));
+        apply_staged_edit(&dir, &mut stale).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        let error = undo_applied_edit(&dir, &mut stale).unwrap_err().to_string();
+        assert!(error.contains("changed since this edit"), "{error}");
+        assert_eq!(read(), "mine");
+        assert_eq!(stale.status, StagedEditStatus::Applied);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn approving_never_overwrites_changes_made_after_the_draft() {
+        let dir = std::env::temp_dir().join(format!("keel_stale_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let build = |kind, path: &str, target: Option<&str>, text: Option<&str>| {
+            build_staged_edit(&dir, kind, path, target, text, None).unwrap()
+        };
+        let mut edit = build(StagedEditKind::Edit, "a.txt", Some("two"), Some("2"));
+        let mut delete = build(StagedEditKind::Delete, "a.txt", None, None);
+        let mut create = build(StagedEditKind::Create, "b.txt", None, Some("draft"));
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "mine").unwrap();
+        for draft in [&mut edit, &mut delete, &mut create] {
+            let error = apply_staged_edit(&dir, draft).unwrap_err().to_string();
+            assert!(error.contains("after this change was prepared"), "{error}");
+            assert_eq!(draft.status, StagedEditStatus::Pending);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "mine");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
