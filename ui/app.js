@@ -474,7 +474,7 @@ function renderToolOrEditHtml(tool) {
       <summary class="tool-inline-summary">
         ${renderInlineFileSvg()}
         <span class="tool-inline-action">${escapeHtml(verb)}</span>
-        ${target ? `<span class="tool-inline-target">${escapeHtml(target)}</span>` : ""}
+        ${target ? `<span class="tool-inline-target" title="${escapeHtml(target)}">${escapeHtml(target)}</span>` : ""}
         <span class="tool-inline-check">${statusMark}</span>
       </summary>
       ${tool.result ? `<pre class="tool-inline-output">${escapeHtml(tool.result)}</pre>` : ""}
