@@ -551,6 +551,7 @@ fn main() {
             commands::prepare_sample_workspace,
             commands::prepare_creation_workspace,
             commands::set_workspace_folder,
+            commands::folder_for_new_chat,
             commands::list_workspace_files_cmd,
             commands::read_workspace_file_raw,
             commands::read_workspace_workbook,

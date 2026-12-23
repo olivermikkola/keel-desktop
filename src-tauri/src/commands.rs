@@ -117,6 +117,8 @@ pub struct BootstrapState {
     pub model_checks: std::collections::BTreeMap<String, ModelCheckReport>,
     pub offered_model_id: String,
     pub initial_workspace: Option<String>,
+    /// The open folder was deleted, moved, or is on a disk that is not connected.
+    pub workspace_missing: bool,
     pub download_queue: DownloadQueueSnapshot,
 }
 
@@ -132,7 +134,10 @@ pub async fn get_bootstrap_state(
     state: State<'_, AppState>,
     workspace_path: Option<String>,
 ) -> Result<BootstrapState, String> {
-    let cfg = state.config.lock().await.clone();
+    let mut cfg = state.config.lock().await.clone();
+    // Only the copy for the window: a disk that is not connected now can come back.
+    cfg.recent_workspaces
+        .retain(|path| Path::new(path).is_dir());
     let models = list_models(&state.data_dir, &cfg.custom_model_paths);
     let mut runtime = state.runtime.lock().await.status();
     // Ollama and LM Studio only report a window once the model is loaded, which
@@ -183,8 +188,26 @@ pub async fn get_bootstrap_state(
         model_checks,
         offered_model_id,
         initial_workspace: state.initial_workspace.clone(),
+        workspace_missing: ws.is_some_and(|path| !path.is_dir()),
         download_queue,
     })
+}
+
+/// The folder a new chat starts in: the open one, or the latest that still exists.
+fn existing_folder(open: String, recent: &[String]) -> Option<String> {
+    std::iter::once(&open)
+        .chain(recent)
+        .find(|path| Path::new(path).is_dir())
+        .cloned()
+}
+
+#[tauri::command]
+pub async fn folder_for_new_chat(
+    state: State<'_, AppState>,
+    workspace_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let recent = state.config.lock().await.recent_workspaces.clone();
+    Ok(workspace_path.and_then(|open| existing_folder(open, &recent)))
 }
 
 fn default_folder_picker_dir(current_path: Option<&str>) -> Option<PathBuf> {
@@ -4534,5 +4557,27 @@ mod context_window_settings {
         // Out-of-range values are still bounded, just at the UI's own limits.
         assert_eq!(canonical_context_window(1024), 2048);
         assert_eq!(canonical_context_window(1_000_000), 131072);
+    }
+}
+
+#[cfg(test)]
+mod new_chat_folder {
+    #[test]
+    fn a_new_chat_never_starts_in_a_deleted_folder() {
+        let base = std::env::temp_dir().join(format!("keel-folder-{}", uuid::Uuid::new_v4()));
+        let path = |name: &str| base.join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(base.join("open")).unwrap();
+        std::fs::create_dir_all(base.join("older")).unwrap();
+        let recent = [path("deleted"), path("older")];
+        assert_eq!(
+            super::existing_folder(path("open"), &recent),
+            Some(path("open"))
+        );
+        assert_eq!(
+            super::existing_folder(path("deleted"), &recent),
+            Some(path("older"))
+        );
+        assert_eq!(super::existing_folder(path("deleted"), &recent[..1]), None);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -44,6 +44,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   result={documents,errors};break;
  }
  case 'import_document_from_bytes': result={id:crypto.randomUUID(),name:args.name || 'pasted.txt',kind:'txt',text:'Imported bytes',truncated:false};break;
+ case 'folder_for_new_chat': result=args.workspacePath || null;break;
  case 'create_session': result={id:crypto.randomUUID(),title:'New '+args.preset+' chat',app_preset:args.preset,workspace_path:args.workspacePath,project_id:args.projectId || null,pinned:false,messages:[],staged_edits:[],updated_at:Date.now()/1000};sessions.unshift(result);break;
  case 'load_session_cmd':result=sessions.find(s=>s.id===args.id);break;
  case 'list_workspace_files_cmd':result=window.__test.includeSlidePhotos ? [...files,'lake.jpg','screenshot.png'] : files;break;
