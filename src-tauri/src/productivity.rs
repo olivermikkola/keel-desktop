@@ -135,6 +135,9 @@ pub async fn read_conversation_context(
     id: String,
 ) -> Result<Document, String> {
     let source = sessions::load_session(&state.data_dir, &id).map_err(|error| error.to_string())?;
+    if !source.accounts.is_empty() {
+        return Err("This chat read one of your accounts, so its text stays in it. Copy the part you need yourself.".into());
+    }
     conversation_document(source)
 }
 

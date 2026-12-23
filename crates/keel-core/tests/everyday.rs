@@ -31,6 +31,7 @@ fn empty_session() -> ChatSession {
         updated_at: 0,
         allowed_tools: Vec::new(),
         allowed_tools_workspace: None,
+        accounts: Vec::new(),
     }
 }
 fn user(content: &str) -> UiMessage {

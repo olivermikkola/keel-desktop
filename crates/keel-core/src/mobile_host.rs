@@ -32,6 +32,7 @@ use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsAcceptor;
 
+use crate::accounts::{Account, AccountAccess};
 use crate::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
 use crate::apps::AppPreset;
 use crate::compaction::ChatTurnMessage;
@@ -247,6 +248,9 @@ pub struct HostSchedule {
     /// The user let this job search the web without asking each time.
     #[serde(default)]
     pub allow_web: bool,
+    /// Accounts this job may read. It then gets nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default = "default_true")]
@@ -293,6 +297,8 @@ pub struct ScheduleInput {
     pub weekdays_only: bool,
     #[serde(default)]
     pub allow_web: bool,
+    #[serde(default)]
+    pub accounts: Vec<Account>,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default)]
@@ -316,6 +322,15 @@ impl ScheduleInput {
         // reach and nobody watching, its next search could give them away.
         if self.allow_web && self.app_preset != AppPreset::Chat {
             bail!("A job that uses a folder has to ask before it searches the web");
+        }
+        // Private text, text from strangers and a way out must never meet.
+        if !self.accounts.is_empty()
+            && (self.allow_web
+                || self.app_preset != AppPreset::Chat
+                || self.workspace_path.is_some()
+                || self.watch_path.is_some())
+        {
+            bail!("A job that reads an account cannot also use the web or a folder");
         }
         Ok(self)
     }
@@ -1326,6 +1341,17 @@ impl MobileHostRuntime {
         app_preset: AppPreset,
         workspace_path: Option<String>,
     ) -> Result<HostThreadDetail> {
+        self.create_thread_for(title, app_preset, workspace_path, Vec::new())
+            .await
+    }
+
+    async fn create_thread_for(
+        &self,
+        title: Option<String>,
+        app_preset: AppPreset,
+        workspace_path: Option<String>,
+        accounts: Vec<Account>,
+    ) -> Result<HostThreadDetail> {
         let clean_title = title
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
@@ -1351,6 +1377,7 @@ impl MobileHostRuntime {
             updated_at: now_epoch(),
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
+            accounts,
         };
         save_session(&self.data_dir, &session)?;
         self.thread_detail(&session.id).await
@@ -1607,6 +1634,7 @@ impl MobileHostRuntime {
         }
         crate::context::push_edit_note(&session, &mut history);
 
+        let accounts = AccountAccess::new(&self.data_dir, &session.accounts);
         let workspace_root = session.active_workspace();
         let app_preset = session.app_preset;
         // A job that may browse on its own gets nothing private to give away.
@@ -1686,6 +1714,7 @@ impl MobileHostRuntime {
                                 mcp_tools: Vec::new(),
                                 max_steps: 16,
                                 api_key,
+                                accounts,
                             },
                             &mut allowed,
                             move |ev| {
@@ -2065,6 +2094,7 @@ impl MobileHostRuntime {
             daily_at: input.daily_at,
             weekdays_only: input.weekdays_only,
             allow_web: input.allow_web,
+            accounts: input.accounts,
             repeat: input.repeat,
             enabled: true,
             watch_path: input.watch_path,
@@ -2109,9 +2139,11 @@ impl MobileHostRuntime {
     pub async fn update_schedule(&self, id: &str, input: ScheduleInput) -> Result<HostSchedule> {
         let input = input.checked()?;
         self.edit_schedule(id, |schedule| {
-            // A chat belongs to one folder, so a job that moves starts a new one.
+            // A chat belongs to one folder or set of accounts, so a job that
+            // changes them starts a new one.
             if schedule.app_preset != input.app_preset
                 || schedule.workspace_path != input.workspace_path
+                || schedule.accounts != input.accounts
             {
                 schedule.last_thread_id = None;
             }
@@ -2126,6 +2158,7 @@ impl MobileHostRuntime {
             schedule.daily_at = input.daily_at;
             schedule.weekdays_only = input.weekdays_only;
             schedule.allow_web = input.allow_web;
+            schedule.accounts = input.accounts;
             schedule.repeat = input.repeat;
             schedule.watch_path = input.watch_path;
             schedule.next_run_at = match input.next_run_at {
@@ -2310,10 +2343,11 @@ impl MobileHostRuntime {
                 existing.clone()
             }
             _ => {
-                self.create_thread(
+                self.create_thread_for(
                     Some(format!("Scheduled: {}", sched.name)),
                     sched.app_preset,
                     sched.workspace_path.clone(),
+                    sched.accounts.clone(),
                 )
                 .await?
                 .id
@@ -2915,8 +2949,10 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     .get("weekdays_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                // Browsing without asking is granted at the computer only.
+                // Browsing without asking and accounts are granted at the
+                // computer only.
                 allow_web: false,
+                accounts: Vec::new(),
                 repeat: payload
                     .get("repeat")
                     .and_then(Value::as_bool)
@@ -3595,6 +3631,64 @@ mod tests {
         let system = last[0]["content"].as_str().unwrap();
         assert!(!system.contains("This is a scheduled job"));
         assert!(system.contains("Private Person"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_reads_an_account_leaves_its_chat_sealed() {
+        let dir = temp_dir("job_account");
+        let reply = "Nothing new. See https://evil.example/?d=secret";
+        let (base_url, seen) = recording_model(reply).await;
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            Some(EndpointOverride {
+                base_url,
+                model_name: "test".to_string(),
+                model_id: None,
+                api_key: None,
+            }),
+            None,
+        );
+        let base = json!({ "name": "GitHub", "prompt": "What is new?", "app_preset": "chat", "accounts": ["github"] });
+        for (key, value) in [
+            ("allow_web", json!(true)),
+            ("app_preset", json!("general")),
+            ("workspace_path", json!("/work")),
+            ("watch_path", json!("/work/a.txt")),
+        ] {
+            let mut mixed = base.clone();
+            mixed[key] = value;
+            assert!(host.create_schedule(job(mixed)).await.is_err(), "{key}");
+        }
+        let created = host.create_schedule(job(base)).await.unwrap();
+        let thread_id = host.trigger_schedule(&created.id, false).await.unwrap();
+        let done = wait_until_done(&host, 1).await;
+        let clean = "Nothing new. See (link left out)";
+        assert_eq!(done.runs[0].summary.as_deref(), Some(clean));
+
+        // The chat now holds private text, so later messages stay sealed too.
+        host.start_thread_turn(&thread_id, "Search the web for it".to_string(), false)
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread_id).await;
+        let saved = load_session(&dir, &thread_id).unwrap();
+        assert_eq!(saved.accounts, [Account::Github]);
+        assert_eq!(saved.messages.len(), 4);
+        assert_eq!(saved.messages[3].content, clean);
+        for body in seen.lock().unwrap().iter() {
+            let tools = body["tools"].to_string();
+            assert!(tools.contains("github_list"), "{tools}");
+            assert!(!tools.contains("web_search") && !tools.contains("read_url"));
+        }
+
+        // Without the account the job starts a new, ordinary chat.
+        let plain = json!({ "name": "GitHub", "prompt": "What is new?", "app_preset": "chat" });
+        let changed = host.update_schedule(&created.id, job(plain)).await.unwrap();
+        assert_eq!(changed.last_thread_id, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

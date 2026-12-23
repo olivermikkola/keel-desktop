@@ -51,7 +51,7 @@ Fixes that came out of this round:
 | **Word** | Reads `.docx` but cannot write it. Old `.doc`/`.xls` and PowerPoint are not supported. |
 | **Photo Slides** | Promises social media posts but saves a web page. Instagram and the others need pictures. |
 | **Library** | Empty after a month of use, because it shows only files approved in Keel. |
-| **Connectors** | Only a folder, spreadsheets, and custom tools for developers. No email, calendar, or cloud drive. |
+| **Connectors** | A folder, spreadsheets, read-only GitHub for Keelbot jobs, and custom tools for developers. No email, calendar, or cloud drive. |
 | **Scanned papers** | Need a separate program (Tesseract), and search does not read them. |
 
 ## Not tested in this round

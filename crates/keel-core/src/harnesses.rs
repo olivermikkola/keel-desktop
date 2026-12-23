@@ -535,6 +535,7 @@ pub fn chat_session_from_keel_journal(
         updated_at,
         allowed_tools: Vec::new(),
         allowed_tools_workspace: None,
+        accounts: Vec::new(),
     })
 }
 
@@ -2462,6 +2463,7 @@ mod tests {
             updated_at: 0,
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
+            accounts: Vec::new(),
         }
     }
 
@@ -4137,6 +4139,7 @@ mod tests {
             updated_at: 1,
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
+            accounts: Vec::new(),
         };
         assert_eq!(
             require_code_session_journal(&code).expect("code+journal"),

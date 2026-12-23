@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod agent;
 pub mod appimage;
 pub mod apps;
@@ -9,6 +10,7 @@ pub mod download_queue;
 pub mod eval_cases;
 pub mod firewall;
 pub mod formulas;
+pub mod github;
 pub mod guard;
 pub mod hardware;
 pub mod harnesses;

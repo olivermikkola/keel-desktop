@@ -242,6 +242,7 @@ async fn main() -> Result<()> {
             mcp_tools: Vec::new(),
             max_steps,
             api_key: None,
+            accounts: Default::default(),
         },
         &mut allowed,
         |ev| match ev {

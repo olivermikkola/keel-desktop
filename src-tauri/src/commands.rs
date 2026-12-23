@@ -408,6 +408,7 @@ pub async fn create_session(
         updated_at: now_epoch(),
         allowed_tools: Vec::new(),
         allowed_tools_workspace: None,
+        accounts: Vec::new(),
     };
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
@@ -1893,7 +1894,10 @@ pub async fn send_message(
     if rt_status.active_context_size.is_none() {
         rt_status.active_context_size = remember_external_context_size(&state).await;
     }
-    let use_external_harness = cfg.harness_mode != "keel" && session.app_preset == AppPreset::Code;
+    // A chat that reads an account must stay on the engine that seals it.
+    let use_external_harness = cfg.harness_mode != "keel"
+        && session.app_preset == AppPreset::Code
+        && session.accounts.is_empty();
     let use_keel_cli = use_external_harness && cfg.harness_mode == "keel-cli";
     if session.app_preset != AppPreset::Chat && session.workspace_path.is_none() {
         return Err("Choose a workspace folder for Work or Code first".to_string());
@@ -2149,6 +2153,7 @@ pub async fn send_message(
             mcp_tools: mcp_tools.clone(),
             max_steps: 20,
             api_key: external_api_key,
+            accounts: keel_core::accounts::AccountAccess::new(&state.data_dir, &session.accounts),
         };
 
         let mut recorder =
@@ -4054,6 +4059,33 @@ pub async fn rotate_mobile_host_token(
         let port = state.config.lock().await.mobile_host_port;
         Ok(keel_core::mobile_host::stopped_status(port, None))
     }
+}
+
+#[tauri::command]
+pub async fn list_accounts(
+    state: State<'_, AppState>,
+) -> Result<Vec<keel_core::accounts::AccountStatus>, String> {
+    Ok(keel_core::accounts::statuses(&state.data_dir))
+}
+
+#[tauri::command]
+pub async fn connect_github(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Vec<keel_core::accounts::AccountStatus>, String> {
+    keel_core::accounts::connect_github(&state.data_dir, &key)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(keel_core::accounts::statuses(&state.data_dir))
+}
+
+#[tauri::command]
+pub async fn disconnect_account(
+    state: State<'_, AppState>,
+    account: keel_core::accounts::Account,
+) -> Result<Vec<keel_core::accounts::AccountStatus>, String> {
+    keel_core::accounts::disconnect(&state.data_dir, account).map_err(|e| e.to_string())?;
+    Ok(keel_core::accounts::statuses(&state.data_dir))
 }
 
 #[tauri::command]

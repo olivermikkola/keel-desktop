@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { JOB_IDEAS, cleanTime, clockLabel, describeWhen, formFromJob, jobInput, keelbotStatus, latestResults, waitingJobs } from "../keelbot.js";
+import { GITHUB_KEY_PAGE, githubCardHtml } from "../accounts.js";
 
 const local = (day, hour, minute = 0) => Math.floor(new Date(2026, 11, day, hour, minute).getTime() / 1000);
 const NOW = local(23, 12);
@@ -58,6 +59,20 @@ test("A job gets files or the web without asking, never both", () => {
   assert.ok(jobInput({ ...base, where: "folder", folder: "" }).error);
   assert.ok(jobInput({ ...base, where: "none", time: "later" }).error);
   assert.ok(jobInput({ ...base, where: "none", when: "hours", hours: "0" }).error);
+});
+
+test("A job that reads GitHub gets nothing else", () => {
+  const form = { name: "", prompt: "What needs me?", folder: "/work", where: "github", when: "daily", time: "8:05", hours: 1 };
+  const { input } = jobInput(form);
+  assert.deepEqual([input.accounts, input.app_preset, input.workspace_path, input.allow_web], [["github"], "chat", null, false]);
+  for (const where of ["folder", "web", "none"]) assert.deepEqual(jobInput({ ...form, where }).input.accounts, []);
+});
+
+test("GitHub's key page opens with only reading chosen", () => {
+  const asked = Object.fromEntries(new URL(GITHUB_KEY_PAGE).searchParams);
+  assert.deepEqual([asked.issues, asked.pull_requests, asked.actions], ["read", "read", "read"]);
+  assert.ok(!Object.values(asked).includes("write") && !("contents" in asked));
+  assert.ok(githubCardHtml("<b>me</b>").includes("&lt;b&gt;me"));
 });
 
 test("Changing a job starts from what it is now", () => {
