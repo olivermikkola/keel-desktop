@@ -841,6 +841,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* Without this a long query widens the whole chat instead of being cut with "…". */
+  max-width: 100%;
   margin: 2px 0;
 }
 
@@ -902,6 +904,7 @@ body {
   font-size: 11.5px;
   color: var(--muted);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   max-height: 200px;
   overflow: auto;
 }
