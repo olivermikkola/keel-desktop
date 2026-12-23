@@ -458,6 +458,27 @@ function waitingFile(edit) {
     && modeForPreset(appState.session?.app_preset) !== "code";
 }
 
+/** What the thread shows for an edit: the whole diff, or a line when the panel beside it shows the same. */
+function editLayout() {
+  if (!appState.viewerOpen || appState.activeView === "chat") return "full";
+  return appState.viewerTab === "diff" ? "line" : "line-with-buttons";
+}
+
+/** Open an edit in the panel: the finished page or document when there is one, otherwise the changes. */
+function showEditInPane(editId) {
+  const edit = appState.session?.staged_edits.find((item) => item.id === editId);
+  if (!edit) return;
+  const preset = appState.session.app_preset;
+  const hasPage = modeForPreset(preset) !== "code" && ["pending", "applied"].includes(edit.status)
+    && detectViewerForPreset(preset, [edit.path]);
+  appState.selectedEditId = edit.id;
+  if (hasPage) appState.viewerFile = edit.path;
+  appState.viewerTab = hasPage ? "preview" : "diff";
+  renderViewerPane();
+}
+
+let drawnEditLayout = "full";
+
 function renderToolOrEditHtml(tool) {
   const staged = tool.edit_id
     ? (appState.session?.staged_edits || []).find((e) => e.id === tool.edit_id)
@@ -488,15 +509,29 @@ function renderToolOrEditHtml(tool) {
              : `<span>${staged.status === "applied" ? "✓" : "×"}</span>`}
          </div>`;
 
-    return `
-      <details class="inline-edit-card" data-details-id="edit-${escapeHtml(staged.id)}" ${isPending ? "open" : ""}>
-        <summary class="inline-edit-head">
+    const head = `
           ${renderEditFileSvg()}
           <span class="inline-edit-title">${escapeHtml(staged.summary)}</span>
           <span class="inline-edit-counts">
             ${plus > 0 ? `<span class="diff-plus">+${plus}</span>` : ""}
             ${minus > 0 ? `<span class="diff-minus">-${minus}</span>` : ""}
-          </span>
+          </span>`;
+    const layout = editLayout();
+    if (layout !== "full") {
+      const state = { pending: "Waiting for you", applied: "Saved", reverted: "Undone" }[staged.status] || "Discarded";
+      return `
+      <div class="inline-edit-card compact">
+        <button type="button" class="inline-edit-head" data-edit-show="${escapeHtml(staged.id)}" title="Show in the side panel">${head}
+          <span class="inline-edit-state ${escapeHtml(staged.status)}">${state}</span>
+        </button>
+        ${isPending && layout === "line-with-buttons" ? footer : ""}
+      </div>`;
+    }
+
+    // The status is part of the id, so a draft that was open folds once it is saved.
+    return `
+      <details class="inline-edit-card" data-details-id="edit-${escapeHtml(staged.id)}-${escapeHtml(staged.status)}" ${isPending ? "open" : ""}>
+        <summary class="inline-edit-head">${head}
         </summary>
         ${hasDraft
           ? `<details class="inline-edit-diff-wrap"><summary>View changes</summary>${renderDiffHtml(staged.diff || "")}</details>`
@@ -1110,13 +1145,13 @@ function renderSidebar() {
   }
 
   const rt = b.runtime;
-  const activeModel = b.models.find((m) => m.id === (rt.active_model_id || b.config.selected_model_id));
   const setup = welcome.status();
   const status = assistantStatus({ runtime: rt, waking: appState.waking, setup });
+  // The model's name is in the top bar, so this line says where it runs.
   const runningLabel =
     rt.state === "external"
-      ? externalConnectedLabel(b, rt)
-      : rt.state === "running" ? activeModel?.name || "Local model" : status.key === "setup" ? "Setting up your AI" : "No model loaded";
+      ? connectedExternalLocation(rt)
+      : rt.state === "running" ? modelLocation(rt) : status.key === "setup" ? "Setting up your AI" : "No model loaded";
   const isLive = isRuntimeLive(rt);
   const fill = status.key === "setup" ? ` style="width:${Math.round(setup.fraction * 100)}%"` : "";
   const newThreadLabel = els.newAgentBtn?.querySelector("span");
@@ -1773,6 +1808,7 @@ function renderChat() {
   const shouldStick = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight < 100;
   const oldTop = els.chatScroll.scrollTop;
   const details = new Map([...els.chatScroll.querySelectorAll("details[data-details-id]")].map((d) => [d.dataset.detailsId, d.open]));
+  drawnEditLayout = editLayout();
   let html = "";
   for (const msg of s.messages) {
     html += renderMessageHtml(msg);
@@ -2324,6 +2360,7 @@ function renderViewerPane() {
   document.querySelectorAll("[data-viewer-tab]").forEach((tab) => {
     tab.classList.toggle("active", tab.getAttribute("data-viewer-tab") === appState.viewerTab);
   });
+  if (editLayout() !== drawnEditLayout && appState.session) renderChat();
   if (!appState.viewerOpen) return;
   renderViewerOptions();
   loadViewerContent();
@@ -2533,14 +2570,18 @@ async function renderCodeWorktreePane(container, activeEdit, outdated) {
   card.className = "worktree-card";
 
   if (!checkout) {
+    // Once files were changed directly, a checkout no longer protects that work.
+    const changed = (session?.staged_edits || []).some((edit) => edit.status === "applied");
     card.innerHTML = `
       <div class="worktree-head">
         <strong>Isolated checkout</strong>
-        <span class="muted">Protects your working tree</span>
+        <span class="muted">${changed ? "Not used for the changes so far" : "Protects your working tree"}</span>
       </div>
-      <p class="muted">Run Code edits and tests in a detached Git worktree from HEAD, review the full patch, and apply or undo cleanly.</p>
+      <p class="muted">${changed
+        ? "This chat already changed files in your folder. You can still start a checkout for the next steps. It begins from your last commit, so changes you have not committed are not in it."
+        : "Run Code edits and tests in a detached Git worktree from HEAD, review the full patch, and apply or undo cleanly."}</p>
       <div class="worktree-actions">
-        <button id="code-worktree-create" class="btn btn-primary btn-sm" ${appState.workspacePath ? "" : "disabled"}>Start isolated checkout</button>
+        <button id="code-worktree-create" class="btn ${changed ? "" : "btn-primary "}btn-sm" ${appState.workspacePath ? "" : "disabled"}>Start isolated checkout</button>
       </div>
     `;
     card.querySelector("#code-worktree-create").onclick = async (event) => {
@@ -5194,6 +5235,11 @@ function wireUi() {
         appState.viewerTab = "preview";
         renderViewerPane();
       }
+      return;
+    }
+    const showButton = e.target.closest("[data-edit-show]");
+    if (showButton) {
+      showEditInPane(showButton.dataset.editShow);
       return;
     }
     const undoBtn = e.target.closest("[data-edit-undo]");

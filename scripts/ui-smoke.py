@@ -356,7 +356,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'trigger_host_schedule': {
   const job=window.__jobs.find(j=>j.id===args.id);
   job.last_thread_id='job-thread';
-  job.runs=[{id:'run-1',thread_id:'job-thread',status:'running',started_at:Math.floor(Date.now()/1000)}];
+  job.runs=[{id:`run-${Date.now()}`,thread_id:'job-thread',status:'running',started_at:Math.floor(Date.now()/1000)}];
   job.pending_approvals=[{id:'ask-1',tool:'web_search',summary:'Search the web for: `Turku news`',arguments_json:'{}'}];
   result='job-thread';break;
  }
@@ -452,9 +452,16 @@ async def first_run(browser, port):
     await page.locator('#welcome-start').wait_for()
     overlay = await page.locator('#welcome-overlay').inner_text()
     assert 'Your own private AI.' in overlay, overlay
+    # Enter starts setup, but the ring only shows once somebody uses the keyboard.
+    ring = "getComputedStyle(document.querySelector('#welcome-start')).outlineStyle"
+    assert await page.evaluate("document.activeElement.id") == 'welcome-start'
+    assert await page.evaluate(ring) == 'none'
+    await page.screenshot(path=str(OUTPUT / 'first-run-welcome.png'))
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
+    assert await page.evaluate(ring) == 'solid'
     for jargon in ('llama.cpp','MCP','sandbox','Metal','CUDA','stdio'):
         assert jargon not in overlay, jargon
-    await page.screenshot(path=str(OUTPUT / 'first-run-welcome.png'))
     # The lighter download is one click away and is what gets installed when chosen.
     await page.locator('#welcome-size').click()
     await page.get_by_text('Use the smarter one instead', exact=False).wait_for()
@@ -634,6 +641,15 @@ async def keelbot_jobs(browser, port):
     await view.get_by_text('The invoice from Kone is due Friday').wait_for()
     assert not await page.locator('#keelbot-dot').is_visible()
     await page.screenshot(path=str(OUTPUT / 'keelbot-result.png'))
+    # The same job again: still one card, with the older run folded away under it.
+    await page.evaluate("window.__jobs[0].runs.push({id:'old-1',thread_id:'job-thread',status:'done',summary:'Older answer',started_at:1,finished_at:2},{id:'old-2',thread_id:'job-thread',status:'error',error:'No connection',started_at:1,finished_at:1})")
+    earlier = view.locator('.keelbot-earlier')
+    await earlier.get_by_text('2 earlier runs · 1 did not finish', exact=True).wait_for()
+    assert await view.locator('.keelbot-result:visible').count() == 1
+    await earlier.locator('summary').first.click()
+    await earlier.get_by_text('Morning check').first.wait_for()
+    assert await view.locator('.keelbot-result:visible').count() == 3
+    await page.screenshot(path=str(OUTPUT / 'keelbot-earlier.png'))
     await view.get_by_role('button', name='Change', exact=True).click()
     assert await view.locator('[name=time]').input_value() == '08:05'
     await view.get_by_role('button', name='Cancel').click()
@@ -782,7 +798,14 @@ async def acp_code_mode(browser, port):
     assert await page.locator('#telemetry-left').inner_text() != 'Waiting for approval'
     await page.locator('.subagent-pill').get_by_text('researcher: verify calc.py', exact=False).wait_for()
     assert '1 worker' in await page.locator('#telemetry-left').inner_text()
-    await page.locator('.inline-edit-card').get_by_text('Keel CLI edit · calc.py', exact=False).wait_for()
+    line = page.locator('.inline-edit-card.compact')
+    await line.get_by_text('Keel CLI edit · calc.py', exact=False).wait_for()
+    assert await line.locator('.diff-line').count() == 0, 'the diff is in the panel, not twice'
+    start = page.locator('#code-worktree-create')
+    await start.wait_for()
+    assert 'btn-primary' not in await start.get_attribute('class')
+    await page.locator('#viewer-content').get_by_text('already changed files in your folder', exact=False).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'code-edit-line.png'))
     await page.get_by_text('Fixed add(). Now running', exact=False).first.wait_for()
     await page.locator('[data-viewer-tab=diff]').wait_for()
     await page.get_by_text('return a + b', exact=False).first.wait_for(state='attached')
@@ -968,7 +991,16 @@ async def main(port):
         assert await page.evaluate("window.__test.calls.filter(c=>c.cmd==='send_message' && c.args.input.prompt==='Make a project brief' && c.args.input.workspace_path==='/test/project').length === 1")
         await page.screenshot(path=str(OUTPUT / 'work.png'))
         await page.locator('[data-edit-approve]').click()
+        await page.locator('.inline-edit-card.compact .inline-edit-state.applied').wait_for()
+        # The panel shows the file, so the thread keeps one line. Closing the panel brings the card back, folded.
+        assert await page.locator('#chat-scroll [data-edit-undo]').count() == 0
+        await page.locator('#close-viewer-btn').click()
+        card = page.locator('details.inline-edit-card')
+        await card.wait_for()
+        assert not await card.evaluate('el => el.open'), 'a saved draft must not unfold its text'
         await page.get_by_text('Approved · written to workspace',exact=True).wait_for(state='attached')
+        await page.locator('#toggle-viewer-btn').click()
+        await page.locator('[data-edit-show]').click()
         await page.get_by_role('heading',name='Brief',exact=True).wait_for()
         await page.locator('[data-view=code]').click()
         await page.get_by_role('heading',name='Code',exact=True).wait_for()
@@ -1183,7 +1215,7 @@ async def main(port):
         origin = page.locator('.library-card').filter(has_text='brief.md')
         await origin.locator('[data-library-conversation]').click()
         await page.wait_for_function("window.__test.calls.filter(c=>c.cmd==='load_session_cmd').at(-1)?.args.id===window.__test.libraryConversation")
-        await page.locator('.inline-edit-card summary').first.wait_for()
+        await page.locator('.inline-edit-card .inline-edit-head').first.wait_for()
         await page.locator('[data-view=connectors]').click()
         await page.locator('#conn-pick-ws').wait_for()
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='refresh_mcp_servers')")

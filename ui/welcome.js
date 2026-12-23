@@ -56,7 +56,13 @@ export function createWelcome(api) {
     else if (view === "existing") renderExisting();
     else renderIntro();
     const primary = body.querySelector("[data-primary]");
-    if (primary && !root.classList.contains("hidden")) primary.focus({ preventScroll: true });
+    if (primary && !root.classList.contains("hidden")) {
+      // Enter starts right away, but nobody pressed Tab yet, so no focus ring until a key is used.
+      primary.dataset.autofocused = "";
+      primary.addEventListener("keydown", () => { delete primary.dataset.autofocused; }, { once: true });
+      primary.addEventListener("blur", () => { delete primary.dataset.autofocused; }, { once: true });
+      primary.focus({ preventScroll: true });
+    }
   }
 
   function renderIntro() {

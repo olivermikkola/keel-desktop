@@ -31,6 +31,7 @@ export const CAPABILITIES = [
   },
   {
     id: "decide",
+    everyday: true,
     title: "Check Documents",
     openLabel: "Open Check Documents",
     detail: "Drop in bills, contracts, letters, or PDFs and ask the same questions across all of them — get a clear Yes/No, category, or rating table privately.",
@@ -175,9 +176,14 @@ export function createImageWorkspace({
           <p>${escapeHtml(app.summary)}</p>
           <p class="muted app-example">${escapeHtml(app.example)}</p>
           <button class="btn btn-sm" data-open-preset="${escapeHtml(app.id)}" aria-label="Start ${escapeHtml(app.title)}">Start</button>
+        </article>`).join("")}${CAPABILITIES.filter((cap) => cap.everyday).map((cap) => `
+        <article class="capability-card preset-app-card">
+          <h3>${escapeHtml(cap.title)}</h3>
+          <p>${escapeHtml(cap.detail)}</p>
+          <button class="btn btn-sm" id="tool-${cap.id}-open" data-open-studio="${cap.id}" aria-label="${escapeHtml(cap.openLabel)}">Start</button>
         </article>`).join("")}</div>
       <div class="apps-section-head"><h2>Pictures, video &amp; more</h2></div>
-      <div class="capability-grid">${CAPABILITIES.map((cap) => `
+      <div class="capability-grid">${CAPABILITIES.filter((cap) => !cap.everyday).map((cap) => `
         <article class="capability-card">
           <div class="row"><h3>${escapeHtml(cap.title)}</h3><span class="capability-badge">${capabilityBadgeLabel(cap)}</span></div>
           <p>${escapeHtml(cap.detail)}</p>
