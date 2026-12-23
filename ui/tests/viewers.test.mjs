@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isWorkbook, pageErrorPrompt, sheetNote, tableHtml } from "../viewers.js";
+import { injectPrintBridge, isSlideDeck, isWorkbook, pageErrorPrompt, sheetNote, tableHtml } from "../viewers.js";
 
 test("the fix request quotes the page's error on one short line", () => {
   const prompt = pageErrorPrompt("slides.html", `TypeError: x is null\n\n${"a".repeat(500)}`);
@@ -27,4 +27,18 @@ test("a cut preview says so", () => {
   assert.equal(sheetNote(sheet), " · showing the first 2 of 9 rows and first 1 columns");
   assert.equal(sheetNote({ rows: [1], total_rows: 1, columns: ["A"], more_columns: false }), "");
   assert.ok(isWorkbook("data/Kulut.XLSX") && !isWorkbook("a.csv"));
+});
+
+test("Only a presentation prints as one sideways page per slide", () => {
+  const deck = '<body><section class="slide active">1</section><section class="slide">2</section></body>';
+  assert.ok(isSlideDeck(deck));
+  assert.match(injectPrintBridge(deck), /landscape/);
+  for (const page of [
+    '<body><div class="slideshow">1</div><div class="slider">2</div></body>',
+    '<body><section class="slide">Only one</section></body>',
+    '<body><section class="slide photo active">1</section><section class="slide photo">2</section></body>',
+  ]) {
+    assert.ok(!isSlideDeck(page), page);
+    assert.doesNotMatch(injectPrintBridge(page), /landscape/);
+  }
 });

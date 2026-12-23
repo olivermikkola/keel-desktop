@@ -335,7 +335,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   window.__audioArtifacts.unshift({kind:'tts_output',path:out,created_at:Date.now()/1000,text_preview:args.text||''});
   result=out; break;
  }
- case 'open_external_link': result=null;break;
+ case 'open_external_link': case 'prepare_print': result=null;break;
  case 'list_accounts': result=[{account:'github',title:'GitHub',name:window.__github||null},{account:'gmail',title:'Gmail',name:window.__gmail||null}];break;
  case 'connect_gmail':
   if (!args.clientFile.includes('installed')) throw 'That is not the file from Google. Choose the one you downloaded.';
