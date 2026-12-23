@@ -1479,12 +1479,13 @@ impl MobileHostRuntime {
         };
 
         let waiting_edits = session.staged_edits.clone();
-        let history: Vec<ChatTurnMessage> = session
+        let mut history: Vec<ChatTurnMessage> = session
             .messages
             .iter()
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| ChatTurnMessage::text(&m.role, &m.content))
             .collect();
+        crate::context::push_edit_note(&session, &mut history);
 
         let workspace_root = session.active_workspace();
         let app_preset = session.app_preset;
