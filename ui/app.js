@@ -19,7 +19,7 @@ import {
   wavToBase64,
 } from "./voice.js";
 import { assistantStatus, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
-import { MODES, codeProfileOptions, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
+import { MODES, codeProfileOptions, foundNothing, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   ACCENT_MODES,
@@ -473,14 +473,14 @@ function renderToolOrEditHtml(tool) {
   }
 
   const { verb, target } = toolStepLabel(tool.name, tool.arguments || {});
-  const statusMark = tool.result === null ? "…" : tool.is_error ? "!" : "✓";
+  const statusMark = tool.result === null ? "…" : tool.is_error ? "!" : foundNothing(tool.name, tool.result) ? "nothing found" : "✓";
   return `
     <details class="tool-inline-row ${tool.is_error ? "error" : ""}">
       <summary class="tool-inline-summary">
         ${renderInlineFileSvg()}
         <span class="tool-inline-action">${escapeHtml(verb)}</span>
         ${target ? `<span class="tool-inline-target" title="${escapeHtml(target)}">${escapeHtml(target)}</span>` : ""}
-        <span class="tool-inline-check">${statusMark}</span>
+        <span class="tool-inline-check ${statusMark === "nothing found" ? "muted" : ""}">${statusMark}</span>
       </summary>
       ${tool.result ? `<pre class="tool-inline-output">${escapeHtml(tool.result)}</pre>` : ""}
     </details>
