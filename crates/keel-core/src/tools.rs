@@ -811,7 +811,12 @@ pub fn build_staged_edit_on(
     if matches!(kind, StagedEditKind::Edit | StagedEditKind::Create) {
         ensure_text_file(path)?;
     }
-    if crate::spreadsheets::is_workbook(Path::new(path.trim())) {
+    let is_workbook = crate::spreadsheets::is_workbook(Path::new(path.trim()));
+    let is_csv = path.trim().to_lowercase().ends_with(".csv");
+    if kind == StagedEditKind::Create && (is_workbook || is_csv) {
+        workbook_edit::ensure_cells_not_split(replacement.unwrap_or(""))?;
+    }
+    if is_workbook {
         match kind {
             StagedEditKind::Edit => bail!("Use edit_workbook to change cells in {path}."),
             StagedEditKind::Create => {
@@ -1557,7 +1562,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "create_file",
-                "description": "Create or overwrite a file in the workspace. For a new Excel file, use a .xlsx path and write the content as CSV: Keel makes the real workbook. Cells starting with = become formulas.",
+                "description": "Create or overwrite a file in the workspace. For a new Excel file, use a .xlsx path and write the content as CSV: Keel makes the real workbook. Put double quotes around a cell that contains a comma. Cells starting with = become formulas.",
                 "parameters": {
                     "type": "object",
                     "properties": {

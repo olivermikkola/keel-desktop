@@ -1152,8 +1152,8 @@ fn results_note(names: &[String], results: &BTreeMap<formulas::Cell, Option<f64>
 // ---------------------------------------------------------------------------------------------
 // New workbooks
 
-/// Makes a workbook from CSV text. A line `## Sheet: Name` starts another sheet.
-pub fn create_workbook(content: &str) -> Result<Edited> {
+/// The sheets in CSV text. A line `## Sheet: Name` starts another sheet.
+fn sheet_texts(content: &str) -> Vec<(String, String)> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut parts: Vec<(String, String)> = Vec::new();
     for line in content.split_inclusive('\n') {
@@ -1165,6 +1165,59 @@ pub fn create_workbook(content: &str) -> Result<Edited> {
             parts.push(("Sheet1".to_string(), line.to_string()));
         }
     }
+    parts
+}
+
+/// Refuses CSV text where a comma inside a sentence or a number split one cell into several.
+/// Such a file opens without an error, with the ends of the sentences in unnamed columns.
+pub fn ensure_cells_not_split(content: &str) -> Result<()> {
+    for (_, text) in sheet_texts(content) {
+        let (table, delimiter) = csv_table(&text);
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .delimiter(delimiter)
+            .from_reader(table.as_bytes());
+        let mut columns = None;
+        let mut split = Vec::new();
+        for record in reader.records() {
+            let record = record?;
+            let cells: Vec<&str> = record.iter().collect();
+            let columns = *columns.get_or_insert(cells.len());
+            let used = cells.iter().rposition(|c| !c.trim().is_empty());
+            if used.is_some_and(|last| last >= columns)
+                && cells.windows(2).any(|pair| continues(pair[0], pair[1]))
+            {
+                split.push(cells.join(&char::from(delimiter).to_string()));
+            }
+        }
+        if let (Some(first), Some(columns)) = (split.first(), columns) {
+            let mark = char::from(delimiter);
+            let row: String = first.chars().take(200).collect();
+            bail!(
+                "Nothing was created. {} row{} more cells than the {columns} columns of the first row, because a cell has {mark} inside its text. Put double quotes around every cell that contains {mark} and send the full content again. First such row: {row}",
+                split.len(),
+                if split.len() == 1 { " has" } else { "s have" },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether `right` reads as the rest of `left`: "events" + " approvals", or "1" + "850.00".
+fn continues(left: &str, right: &str) -> bool {
+    let digits = right.bytes().take_while(u8::is_ascii_digit).count();
+    let thousands = left.trim_start_matches(['-', '$', '€', '£']);
+    (right.starts_with(' ') && !right.trim().is_empty())
+        || (digits == 3
+            && right.as_bytes().get(3) == Some(&b'.')
+            && (1..=3).contains(&thousands.len())
+            && thousands.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Makes a workbook from CSV text. A line `## Sheet: Name` starts another sheet.
+pub fn create_workbook(content: &str) -> Result<Edited> {
+    let parts = sheet_texts(content);
     let mut book = rust_xlsxwriter::Workbook::new();
     let mut later = Vec::new();
     let mut filled = false;
@@ -1304,6 +1357,43 @@ mod tests {
                 (file.name().to_string(), data)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_new_table_with_split_sentences_is_refused() {
+        let error = ensure_cells_not_split(
+            "Version,Area,What it does\nv0.5.0,Chat,Web search.\nv0.6.0,Code,Streaming events, approvals, and sessions.\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("1 row has more cells than the 3 columns"),
+            "{error}"
+        );
+        assert!(
+            error.contains("v0.6.0,Code,Streaming events, approvals"),
+            "{error}"
+        );
+
+        for split in [
+            "Item,Price\nDesk,1,850.00\n",
+            "Nimi;Kuvaus\nPöytä;Tammi; öljytty\n",
+            "## Sheet: A\na,b\n1,2\n## Sheet: B\na,b\nx,one, two\n",
+        ] {
+            assert!(ensure_cells_not_split(split).is_err(), "{split}");
+        }
+        for fine in [
+            "Version,What it does\nv0.6.0,\"Events, approvals, and sessions.\"\n",
+            "a, b, c\n1, 2, 3\n",
+            "Budget 2026\nItem,Jan,Feb\nRent,900,900\n",
+            "Item,Total\nRent,900,,\n",
+            "Company,Oy\nItem,Jan,Feb\nRent,900,900\n",
+            "Nimi;Hinta\nPöytä;1 850,00\n",
+            "Just one column\nwith text\n",
+            "",
+        ] {
+            ensure_cells_not_split(fine).unwrap();
+        }
     }
 
     #[test]
