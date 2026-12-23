@@ -75,7 +75,24 @@ pub fn save_external_api_key(data_dir: &Path, base_url: &str, key: Option<&str>)
     let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) else {
         return clear_external_api_key(data_dir);
     };
-    let path = external_api_key_path(data_dir);
+    let record = ExternalCredential {
+        base_url: endpoint_identity(base_url).into(),
+        key: key.into(),
+    };
+    let bytes = serde_json::to_vec(&record)?;
+    save_secret(&external_api_key_path(data_dir), &bytes)
+        .context("Could not save API key outside config")
+}
+
+pub fn clear_external_api_key(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(external_api_key_path(data_dir)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.context("Could not clear saved API key"),
+    }
+}
+
+/// Writes a secret that only this user can read, in a folder only they can open.
+pub(crate) fn save_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("Could not create secrets folder")?;
         #[cfg(unix)]
@@ -84,19 +101,7 @@ pub fn save_external_api_key(data_dir: &Path, base_url: &str, key: Option<&str>)
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    let record = ExternalCredential {
-        base_url: endpoint_identity(base_url).into(),
-        key: key.into(),
-    };
-    let bytes = serde_json::to_vec(&record)?;
-    write_private_file(&path, &bytes).context("Could not save API key outside config")
-}
-
-pub fn clear_external_api_key(data_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(external_api_key_path(data_dir)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result.context("Could not clear saved API key"),
-    }
+    write_private_file(path, bytes)
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -152,6 +152,7 @@ pub fn visible_model_reply(raw: &str) -> String {
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::accounts::{without_risky_links, AccountAccess};
 use crate::apps::AppPreset;
 use crate::compaction::{compact_messages, ChatTurnMessage};
 use crate::guard::{
@@ -265,6 +266,9 @@ pub struct TurnParams {
     pub max_steps: usize,
     /// Optional Bearer token for an explicitly connected remote text provider.
     pub api_key: Option<String>,
+    /// Accounts this turn may read. Any account seals the turn: see
+    /// [`crate::accounts`].
+    pub accounts: AccountAccess,
 }
 
 pub struct TurnOutcome {
@@ -278,7 +282,45 @@ pub struct TurnOutcome {
 }
 
 /// Runs a multi-step local tool-calling agent turn over an OpenAI-compatible SSE endpoint.
+///
+/// A turn that may read an account gets that account's read tools and nothing
+/// else, and its answer is checked for links before anyone sees it.
 pub async fn run_agent_turn<E, A, AFut>(
+    mut params: TurnParams,
+    always_allowed_tools: &mut HashSet<String>,
+    mut emit: E,
+    ask_approval: A,
+) -> Result<TurnOutcome>
+where
+    E: FnMut(AgentEvent),
+    A: FnMut(String, String, String, Value) -> AFut,
+    AFut: std::future::Future<Output = ApprovalDecision>,
+{
+    if params.accounts.is_empty() {
+        return run_turn(params, always_allowed_tools, emit, ask_approval).await;
+    }
+    params.app_preset = AppPreset::Chat;
+    params.workspace_root = None;
+    params.waiting_edits.clear();
+    params.mcp_config = McpConfigFile::default();
+    params.mcp_tools.clear();
+    let mut outcome = run_turn(
+        params,
+        &mut HashSet::new(),
+        |event| {
+            for event in crate::accounts::sealed_events(event) {
+                emit(event);
+            }
+        },
+        |_, _, _, _| std::future::ready(ApprovalDecision::Deny),
+    )
+    .await?;
+    outcome.content = without_risky_links(&outcome.content);
+    outcome.thinking = outcome.thinking.as_deref().map(without_risky_links);
+    Ok(outcome)
+}
+
+async fn run_turn<E, A, AFut>(
     params: TurnParams,
     always_allowed_tools: &mut HashSet<String>,
     mut emit: E,
@@ -302,6 +344,7 @@ where
         validated_ws.as_deref(),
         params.auto_apply_edits,
         params.enable_thinking,
+        &params.accounts,
     );
     messages.push(ChatTurnMessage::text("system", system_prompt));
     let latest_request = params
@@ -350,7 +393,9 @@ where
             _ => has_workspace,
         })
         .collect();
-    let tool_schemas = if filtered.is_empty() && mcp_schemas.is_empty() {
+    let tool_schemas = if !params.accounts.is_empty() {
+        params.accounts.tool_schemas()
+    } else if filtered.is_empty() && mcp_schemas.is_empty() {
         Vec::new()
     } else {
         openai_tool_schemas(&filtered, &mcp_schemas)
@@ -497,6 +542,9 @@ where
                     "Tool `{}` is not available in this mode",
                     tc.name
                 ))
+            } else if !params.accounts.is_empty() {
+                let read = params.accounts.run_tool(&tc.name, &tc.arguments).await;
+                read.map(|text| (text, None))
             } else if tc.name == "todo_write" {
                 // A plan edit, not a side effect: nothing on disk changes and
                 // nothing needs approval. The host keeps the newest list.
@@ -1388,10 +1436,13 @@ fn build_system_prompt(
     workspace: Option<&std::path::Path>,
     auto_apply: bool,
     enable_thinking: bool,
+    accounts: &AccountAccess,
 ) -> String {
     let mut parts = vec![preset.instructions().to_string()];
 
-    if preset == AppPreset::Chat {
+    if !accounts.is_empty() {
+        parts.push(accounts.prompt_note());
+    } else if preset == AppPreset::Chat {
         parts.push(
             "Chat tools: `web_search` and `read_url` only (user must approve). No workspace file or shell tools."
                 .to_string(),
@@ -1468,6 +1519,7 @@ mod tests {
             mcp_tools: vec![],
             max_steps: 1,
             api_key: None,
+            accounts: Default::default(),
         };
         let mut allowed = HashSet::new();
         let err = run_agent_turn(
@@ -1568,6 +1620,7 @@ mod tests {
                     mcp_tools: vec![],
                     max_steps: 1,
                     api_key: None,
+                    accounts: Default::default(),
                 },
                 &mut HashSet::new(),
                 |_| {},
@@ -1611,6 +1664,7 @@ mod tests {
                 mcp_tools: vec![],
                 max_steps: 1,
                 api_key: None,
+                accounts: Default::default(),
             },
             &mut HashSet::new(),
             |_| {},

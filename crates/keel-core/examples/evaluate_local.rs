@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
                         mcp_tools: vec![],
                         max_steps: 6,
                         api_key: None,
+                        accounts: Default::default(),
                     },
                     &mut HashSet::new(),
                     |event| {

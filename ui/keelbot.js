@@ -3,7 +3,7 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 const MAX_RESULTS = 8;
 const DAY = 24 * 60 * 60;
 
-/** Ready-made jobs that work without any account or connector. */
+/** Ready-made jobs. All but the GitHub one work without an account. */
 export const JOB_IDEAS = [
   {
     title: "Morning news",
@@ -19,6 +19,11 @@ export const JOB_IDEAS = [
     title: "End-of-day summary",
     summary: "Turns your notes into a short report",
     job: { name: "Work summary", prompt: "Read the notes in this folder and write a short summary: what was done, what is open, and what comes next.", where: "folder", when: "weekdays", time: "16:00" },
+  },
+  {
+    title: "GitHub check",
+    summary: "What needs you in your pull requests and issues",
+    job: { name: "GitHub check", prompt: "List my open pull requests, my open issues and the failed runs from the last 7 days. Tell me what needs me first, and why. Keep it short.", where: "github", when: "weekdays", time: "08:05" },
   },
 ];
 
@@ -100,6 +105,7 @@ export function jobInput(form) {
       app_preset: form.where === "folder" ? "general" : "chat",
       workspace_path: form.where === "folder" ? form.folder : null,
       allow_web: form.where === "web",
+      accounts: form.where === "github" ? ["github"] : [],
       daily_at,
       weekdays_only: form.when === "weekdays",
       interval_minutes: form.when === "hours" ? hours * 60 : 1440,
@@ -113,7 +119,7 @@ export function formFromJob(job) {
   return {
     name: job.name,
     prompt: job.prompt,
-    where: job.workspace_path ? "folder" : job.allow_web ? "web" : "none",
+    where: job.accounts?.length ? "github" : job.workspace_path ? "folder" : job.allow_web ? "web" : "none",
     folder: job.workspace_path || "",
     when: job.daily_at ? (job.weekdays_only ? "weekdays" : "daily") : "hours",
     time: job.daily_at || "08:05",
@@ -169,7 +175,7 @@ const renderInline = (text) => escapeHtml(String(text || "")).replace(/`([^`]+)`
 function jobHtml(job) {
   const id = escapeHtml(job.id);
   const running = isRunning(job);
-  const place = job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files";
+  const place = job.accounts?.length ? "Reads GitHub" : job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files";
   const next = running ? "Running now" : job.enabled ? `Next ${clockLabel(job.next_run_at)}` : "Paused";
   return `
     <li class="home-run ${job.enabled ? "" : "keelbot-paused"}">
@@ -185,7 +191,7 @@ function jobHtml(job) {
     </li>`;
 }
 
-function formHtml(form, editing) {
+function formHtml(form, editing, github) {
   const option = (value, label, current) => `<option value="${value}" ${value === current ? "selected" : ""}>${label}</option>`;
   return `
     <form class="keelbot-form" id="keelbot-form">
@@ -201,7 +207,7 @@ function formHtml(form, editing) {
           ? `<label>Hours between runs<input class="input" name="hours" type="number" min="1" max="168" value="${escapeHtml(String(form.hours))}" /></label>`
           : `<label>Time<input class="input" name="time" inputmode="numeric" placeholder="08:05" value="${escapeHtml(form.time)}" /></label>`}
         <label>Can use
-          <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${option("none", "Nothing else", form.where)}</select></label>
+          <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${option("github", "GitHub, reading only", form.where)}${option("none", "Nothing else", form.where)}</select></label>
       </div>
       ${form.where === "folder" ? `
         <div class="row home-actions">
@@ -210,6 +216,9 @@ function formHtml(form, editing) {
         </div>
         <p class="muted">Keelbot reads the files here. New or changed files wait as drafts until you approve them.</p>` : ""}
       ${form.where === "web" ? '<p class="muted">Keelbot searches and reads public pages for this job without asking. It cannot see your files or your saved personal details.</p>' : ""}
+      ${form.where === "github" ? `
+        <p class="muted">Keelbot can read your issues, pull requests and check results. It cannot change them. Because strangers can write there too, this job and its chat get no web, files or other tools, and other links are left out of the answer.</p>
+        ${github ? "" : '<div class="row home-actions"><span class="grow">GitHub is not connected yet.</span><button type="button" class="btn btn-sm" id="keelbot-connect">Connect GitHub</button></div>'}` : ""}
       <p class="keelbot-form-error" role="alert"></p>
       <div class="row home-actions">
         <button type="submit" class="btn btn-primary">${editing ? "Save changes" : "Add job"}</button>
@@ -222,12 +231,13 @@ function formHtml(form, editing) {
  * The Keelbot page, plus a quiet check that runs on every page so a finished
  * or waiting job can put a dot in the sidebar and send a notification.
  */
-export function createKeelbot({ invoke, container, badge, openThread, notify, toast, inBackground, keepRunning, isShown, onFinished }) {
+export function createKeelbot({ invoke, container, badge, openThread, notify, toast, inBackground, keepRunning, isShown, onFinished, openConnectors }) {
   let jobs = [];
   let form = null;
   let editingId = null;
   let drawn = "";
   let known = null;
+  let github = null;
   const opened = new Map();
   const seenKey = "keel_keelbot_seen";
   const seenAt = () => { try { return Number(localStorage.getItem(seenKey)) || 0; } catch { return 0; } };
@@ -274,6 +284,14 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
     await refresh().catch(() => {});
   }
 
+  async function checkGithub() {
+    const accounts = await invoke("list_accounts").catch(() => []);
+    const name = accounts.find((item) => item.account === "github")?.name || null;
+    if (name === github) return;
+    github = name;
+    if (form) { readForm(); draw(true); }
+  }
+
   function openForm(next, id = null) {
     form = { ...EMPTY_FORM, ...next };
     editingId = id;
@@ -309,7 +327,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
         <button type="button" class="btn btn-primary" id="keelbot-new">New job</button>
       </div>
       <p class="muted keelbot-intro">Give Keelbot a job and a time. It does the work with the AI on this computer and leaves the result here.</p>
-      ${form ? formHtml(form, !!editingId) : ""}${ideas}${live}`;
+      ${form ? formHtml(form, !!editingId, github) : ""}${ideas}${live}`;
     bind();
     if (active) {
       const field = container.querySelector(`[name="${active}"]`);
@@ -343,6 +361,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
     if (!node) return;
     node.querySelectorAll("select").forEach((select) => { select.onchange = () => { readForm(); draw(true); }; });
     on("#keelbot-form-cancel", () => { form = null; editingId = null; draw(true); });
+    on("#keelbot-connect", () => { readForm(); openConnectors(); });
     on("#keelbot-folder", async () => {
       const folder = await invoke("pick_workspace_folder", { currentPath: form.folder || null }).catch((error) => { toast(String(error)); return null; });
       if (folder && form) { readForm(); form.folder = folder; draw(true); }
@@ -353,6 +372,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
       const { input, error } = jobInput(form);
       const problem = node.querySelector(".keelbot-form-error");
       if (error) { problem.textContent = error; return; }
+      if (input.accounts.length && !github) { problem.textContent = "Connect GitHub first."; return; }
       const button = node.querySelector("[type=submit]");
       button.disabled = true;
       try {
@@ -369,7 +389,7 @@ export function createKeelbot({ invoke, container, badge, openThread, notify, to
   }
 
   return {
-    render() { markSeen(); draw(); return refresh(); },
+    render() { markSeen(); draw(); checkGithub(); return refresh(); },
     start() {
       const check = () => refresh().catch(() => {});
       check();

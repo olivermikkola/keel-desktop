@@ -203,6 +203,10 @@ pub struct ChatSession {
     pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools_workspace: Option<String>,
+    /// Accounts this chat may read. Such a chat stays sealed for good: see
+    /// [`crate::accounts`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<crate::accounts::Account>,
 }
 
 impl ChatSession {
@@ -793,6 +797,7 @@ mod tests {
             updated_at: 42,
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
+            accounts: Vec::new(),
         };
         save_session(&dir, &sess).unwrap();
         let list = list_sessions(&dir);
@@ -829,6 +834,7 @@ mod tests {
             updated_at: 1,
             allowed_tools: Vec::new(),
             allowed_tools_workspace: None,
+            accounts: Vec::new(),
         };
         save_session(&dir, &session).unwrap();
         let first = list_sessions(&dir);
@@ -889,6 +895,7 @@ mod tests {
                     updated_at: 1,
                     allowed_tools: Vec::new(),
                     allowed_tools_workspace: None,
+                    accounts: Vec::new(),
                 }
             };
         save_session(

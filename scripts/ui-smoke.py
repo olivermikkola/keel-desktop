@@ -333,6 +333,12 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   window.__audioArtifacts.unshift({kind:'tts_output',path:out,created_at:Date.now()/1000,text_preview:args.text||''});
   result=out; break;
  }
+ case 'open_external_link': result=null;break;
+ case 'list_accounts': result=[{account:'github',title:'GitHub',name:window.__github||null}];break;
+ case 'connect_github':
+  if (!args.key.startsWith('github_pat_')) throw 'Use a fine-grained key. It starts with github_pat_ and can be limited to reading.';
+  window.__github='test-user';result=[{account:'github',title:'GitHub',name:'test-user'}];break;
+ case 'disconnect_account': window.__github=null;result=[{account:'github',title:'GitHub',name:null}];break;
  case 'list_host_schedules': result=(window.__jobs ||= []);break;
  case 'save_host_schedule': {
   const now=Math.floor(Date.now()/1000);
@@ -630,6 +636,40 @@ async def keelbot_jobs(browser, port):
     page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
     await view.get_by_role('button', name='Delete').click()
     await view.get_by_text('No jobs yet', exact=True).wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
+async def github_account(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('[data-view=keelbot]').click()
+    view = page.locator('#view-keelbot')
+    await view.get_by_text('GitHub check', exact=True).click()
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Connect GitHub first.', exact=True).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'keelbot-github-form.png'))
+    await view.get_by_role('button', name='Connect GitHub').click()
+    card = page.locator('#github-card')
+    await card.get_by_role('button', name='Open GitHub’s key page').click()
+    link = await page.evaluate("window.__test.calls.find(c=>c.cmd==='open_external_link').args.url")
+    assert 'issues=read' in link and 'write' not in link, link
+    await card.locator('#github-key').fill('ghp_old')
+    await card.get_by_role('button', name='Connect', exact=True).click()
+    await card.get_by_text('Use a fine-grained key.', exact=False).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'github-connect.png'))
+    await card.locator('#github-key').fill('github_pat_test')
+    await card.get_by_role('button', name='Connect', exact=True).click()
+    await card.get_by_text('test-user · reading only', exact=True).wait_for()
+    # The half-filled job is still there, and can be added now.
+    await page.locator('[data-view=keelbot]').click()
+    await view.get_by_role('button', name='Connect GitHub').wait_for(state='detached')
+    await view.get_by_role('button', name='Add job').click()
+    await view.get_by_text('Weekdays at 08:05 · Reads GitHub', exact=False).wait_for()
+    saved = await page.evaluate("window.__test.calls.find(c=>c.cmd==='save_host_schedule').args.input")
+    assert saved['accounts'] == ['github'] and not saved['allow_web'] and saved['app_preset'] == 'chat', saved
+    page.on('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
+    await page.locator('[data-view=connectors]').click()
+    await card.get_by_role('button', name='Disconnect').click()
+    await card.locator('#github-key').wait_for()
     assert not page.errors, page.errors
     await page.close()
 
@@ -1158,6 +1198,7 @@ async def main(port):
         await side_panel(browser, port)
         await home_activity(browser, port)
         await keelbot_jobs(browser, port)
+        await github_account(browser, port)
         await acp_code_mode(browser, port)
         await open_apps_at_minimum_size(browser, port)
         sample = await new_page(browser, port)
