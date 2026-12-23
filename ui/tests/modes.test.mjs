@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modeForPreset, promptBlockReason, isRuntimeLive, toolStepLabel, topbarControls } from "../modes.js";
+import { modeForPreset, promptBlockReason, isRuntimeLive, foundNothing, toolStepLabel, topbarControls } from "../modes.js";
 import { CAPABILITIES } from "../images.js";
 
 test("restores legacy and specialized work sessions to their correct modes", () => {
@@ -65,4 +65,21 @@ test("tool steps read as plain words, for Keel's own tools and Keel Code's", () 
   assert.equal(label("test_run", {}).trim(), "Run the tests");
   assert.equal(label("some_mcp_tool", {}), "some mcp tool ");
   assert.equal(label("mcp__clock__bus_time", { stop: "Kamppi" }), "Use clock bus_time");
+});
+
+test("reading part of a file says which lines", () => {
+  const target = (args) => toolStepLabel("read_file", { path: "a.rs", ...args }).target;
+  assert.equal(target({}), "a.rs");
+  assert.equal(target({ offset: 1960, limit: 460 }), "a.rs · lines 1960–2419");
+  assert.equal(target({ limit: 60 }), "a.rs · lines 1–60");
+  assert.equal(target({ start_line: 251, end_line: 500 }), "a.rs · lines 251–500");
+  assert.equal(target({ start_line: 251 }), "a.rs · from line 251");
+});
+
+test("a search with no hits is not shown as a success", () => {
+  assert.ok(foundNothing("grep", "no matches"));
+  assert.ok(foundNothing("search_files", "No matches found for `spawn`."));
+  assert.ok(!foundNothing("grep", "a.rs:1: no matches here"));
+  assert.ok(!foundNothing("read_file", "no matches"));
+  assert.ok(!foundNothing("grep", null));
 });

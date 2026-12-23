@@ -91,6 +91,22 @@ export function isConnectorTool(name) {
   return /^mcp__.+?__.+/.test(String(name || ""));
 }
 
+/**
+ * " · lines 120–179" when only part of a file was read. Keel's own tool takes
+ * start_line/end_line, Keel Code's takes offset/limit.
+ */
+function readRange(args) {
+  const from = Number(args.start_line ?? args.offset) || 1;
+  const to = Number(args.end_line) || (Number(args.limit) ? from + Number(args.limit) - 1 : 0);
+  if (to) return ` · lines ${from}–${to}`;
+  return from > 1 ? ` · from line ${from}` : "";
+}
+
+/** A search that worked but found nothing must not look like a success. */
+export function foundNothing(name, result) {
+  return ["grep", "search_files", "glob"].includes(name) && /^no matches\b/i.test(String(result || "").trim());
+}
+
 /** Plain words for a tool step: "Search updated_at in ui", "Look in this folder". */
 export function toolStepLabel(name, args = {}) {
   if (TOOL_PHRASES[name]) return { verb: TOOL_PHRASES[name], target: "" };
@@ -106,5 +122,6 @@ export function toolStepLabel(name, args = {}) {
     return { verb, target: what ? `${what}${where}` : place };
   }
   if (verb === "Look in" && (!place || place === ".")) return { verb, target: "this folder" };
+  if (name === "read_file" && place) return { verb, target: `${place}${readRange(args)}` };
   return { verb, target: place || args.pattern || args.query || args.command || "" };
 }
