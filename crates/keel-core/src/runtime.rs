@@ -794,6 +794,13 @@ pub async fn probe_external_context_size(
         if let Some(ctx) = fetch(url).await.and_then(|b| parse_llama_n_ctx(&b)) {
             return Some(ctx);
         }
+        // Not loaded yet: the server still lists what it will load it with.
+        if let Some(ctx) = get("/v1/models")
+            .await
+            .and_then(|b| parse_llama_router_ctx(&b, name))
+        {
+            return Some(ctx);
+        }
     }
     if let Some(ctx) = get("/api/ps")
         .await
@@ -873,6 +880,36 @@ pub fn parse_lmstudio_loaded_ctx(json: &str, model: Option<&str>) -> Option<u32>
     positive_ctx(loaded.first()?.get("config")?.get("context_length"))
 }
 
+/// A llama-server hosting several models lists each one's start arguments, also
+/// while it is not loaded. Without this the first answer after a pause would be
+/// planned for 8K.
+pub fn parse_llama_router_ctx(json: &str, model: &str) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let entry = val
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model))?;
+    let args: Vec<&str> = entry
+        .get("status")?
+        .get("args")?
+        .as_array()?
+        .iter()
+        .filter_map(|arg| arg.as_str())
+        .collect();
+    let value = |names: [&str; 2]| {
+        args.windows(2)
+            .rev()
+            .find(|pair| names.contains(&pair[0]))
+            .and_then(|pair| pair[1].parse::<u32>().ok())
+    };
+    // The window is shared between the conversations it answers at once.
+    let shared = value(["--parallel", "-np"]).unwrap_or(1).max(1);
+    value(["--ctx-size", "-c"])
+        .map(|ctx| ctx / shared)
+        .filter(|ctx| *ctx > 0)
+}
+
 /// Pulls a positive `n_ctx` out of a `/props` (or `/v1/props`) JSON body.
 pub fn parse_llama_n_ctx(json: &str) -> Option<u32> {
     let val: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -886,6 +923,22 @@ pub fn parse_llama_n_ctx(json: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_is_not_loaded_yet_still_tells_its_window() {
+        let models = r#"{"data":[
+            {"id":"small","status":{"value":"unloaded","args":["llama-server","--ctx-size","8192"]}},
+            {"id":"big","status":{"value":"unloaded","args":["llama-server","--jinja","--ctx-size","32768","--parallel","1"]}},
+            {"id":"shared","status":{"value":"loaded","args":["-c","32768","-np","4"]}},
+            {"id":"auto","status":{"value":"unloaded","args":["--ctx-size","0"]}},
+            {"id":"plain"}]}"#;
+        assert_eq!(parse_llama_router_ctx(models, "big"), Some(32768));
+        assert_eq!(parse_llama_router_ctx(models, "small"), Some(8192));
+        assert_eq!(parse_llama_router_ctx(models, "shared"), Some(8192));
+        for unknown in ["auto", "plain", "missing"] {
+            assert_eq!(parse_llama_router_ctx(models, unknown), None);
+        }
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

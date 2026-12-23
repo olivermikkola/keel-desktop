@@ -91,6 +91,68 @@ pub fn estimate_tokens(messages: &[ChatTurnMessage]) -> usize {
         .sum()
 }
 
+const FORGOTTEN_STEPS: &str = "\n\n[Steps you already did for this request. Their results were removed to save room; repeat one only if you need its details:";
+const MAX_FORGOTTEN_LIST: usize = 1200;
+
+/// Removes the oldest steps after the latest request until `target_tokens` is
+/// reached, and lists them in the request. Otherwise the model starts over.
+fn forget_oldest_steps(out: &mut Vec<ChatTurnMessage>, target_tokens: usize) -> bool {
+    let Some(request) = out.iter().rposition(|m| m.role == "user") else {
+        return false;
+    };
+    let mut forgotten = Vec::new();
+    while estimate_tokens(out) > target_tokens {
+        let mut steps = (request + 1..out.len()).filter(|&i| out[i].role == "assistant");
+        let (Some(oldest), Some(next)) = (steps.next(), steps.next()) else {
+            break;
+        };
+        for message in out.drain(oldest..next) {
+            for call in message
+                .tool_calls
+                .iter()
+                .flat_map(|c| c.as_array())
+                .flatten()
+            {
+                let name = call["function"]["name"].as_str().unwrap_or("tool");
+                let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
+                let arguments: String = arguments.chars().take(80).collect();
+                forgotten.push(format!("{name} {arguments}"));
+            }
+        }
+    }
+    if forgotten.is_empty() {
+        return false;
+    }
+    let content = &mut out[request].content;
+    let listed = match content.rfind(FORGOTTEN_STEPS) {
+        Some(at) => {
+            let list = content.split_off(at);
+            list[FORGOTTEN_STEPS.len()..]
+                .trim_end_matches(']')
+                .to_string()
+        }
+        None => String::new(),
+    };
+    let mut list = listed;
+    for step in forgotten {
+        list.push_str("\n- ");
+        list.push_str(&step);
+    }
+    // Keep the newest entries when the list itself grows long.
+    if list.len() > MAX_FORGOTTEN_LIST {
+        let mut start = list.len() - MAX_FORGOTTEN_LIST;
+        while !list.is_char_boundary(start) {
+            start += 1;
+        }
+        start += list[start..].find('\n').unwrap_or(0);
+        list = list.split_off(start);
+    }
+    content.push_str(FORGOTTEN_STEPS);
+    content.push_str(&list);
+    content.push(']');
+    true
+}
+
 /// Compacts older middle turns into a deterministic summary when approaching `budget_tokens`,
 /// always preserving the system prompt (index 0) and the most recent `keep_tail` messages.
 pub fn compact_messages(
@@ -185,25 +247,42 @@ pub fn compact_messages(
             }
         }
 
-        // Pass 3: only if even the latest tool outputs alone blow past the budget,
+        // Pass 3: a long job makes many steps after one request. Forget the oldest
+        // complete steps, but never the request or the newest step.
+        if estimate_tokens(&out) > budget_tokens {
+            changed |= forget_oldest_steps(&mut out, budget_tokens * 3 / 4);
+        }
+        let newest_tool_start = out
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .map(|idx| idx + 1)
+            .unwrap_or(out.len());
+
+        // Pass 4: only if even the latest tool outputs alone blow past the budget,
         // trim them proportionally to fit without dropping the user request.
         if estimate_tokens(&out) > budget_tokens {
-            let non_tool_cost = estimate_tokens(
-                &out.iter()
-                    .filter(|m| m.role != "tool")
-                    .cloned()
+            let is_recent_tool = |i: usize| i >= newest_tool_start && out[i].role == "tool";
+            let other_cost = estimate_tokens(
+                &(0..out.len())
+                    .filter(|&i| !is_recent_tool(i))
+                    .map(|i| out[i].clone())
                     .collect::<Vec<_>>(),
             );
             let recent_tools: Vec<usize> = (newest_tool_start..out.len())
                 .filter(|&i| out[i].role == "tool")
                 .collect();
             let tool_count = recent_tools.len().max(1);
-            let each = (budget_tokens.saturating_sub(non_tool_cost + tool_count * 32) * 4
+            let each = (budget_tokens.saturating_sub(other_cost + tool_count * 40) * 4
                 / tool_count)
                 .clamp(256, 12_000);
             for idx in recent_tools {
-                if out[idx].content.chars().count() > each {
-                    let head: String = out[idx].content.chars().take(each).collect();
+                // The budget counts bytes, and ä is two of them.
+                if out[idx].content.len() > each {
+                    let mut end = each;
+                    while !out[idx].content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let head = &out[idx].content[..end];
                     out[idx].content = format!(
                         "{head}\n[Tool output shortened to fit context. Read a smaller line range or query fewer rows for details.]"
                     );
@@ -356,5 +435,72 @@ mod tests {
         });
         let (compacted2, _) = compact_messages(msgs, 600, 6);
         assert_eq!(compacted2[3].content, stub_before);
+    }
+
+    fn read_step(n: usize, chars: usize) -> [ChatTurnMessage; 2] {
+        let id = format!("c{n}");
+        let mut call = ChatTurnMessage::text("assistant", "");
+        call.tool_calls = Some(json!([{"id": id, "type": "function", "function":
+            {"name": "read_file", "arguments": format!("{{\"path\":\"v{n}.md\"}}")}}]));
+        let mut result = ChatTurnMessage::text("tool", format!("file {n} ").repeat(chars / 7));
+        result.tool_call_id = Some(id);
+        [call, result]
+    }
+
+    #[test]
+    fn a_job_with_many_files_always_fits_and_remembers_what_it_read() {
+        // Sixteen files with a small model: this used to end the answer.
+        let budget = 1500;
+        let mut messages = vec![
+            ChatTurnMessage::text("system", "You are Keel."),
+            ChatTurnMessage::text("user", "Summarise every file."),
+        ];
+        for n in 1..=40 {
+            messages.extend(read_step(n, 2600));
+            messages = compact_messages(messages, budget, 6).0;
+            assert!(estimate_tokens(&messages) <= budget, "step {n}");
+            let request = &messages[1];
+            assert!(request.content.contains("Summarise every file."));
+            assert!(messages
+                .last()
+                .unwrap()
+                .content
+                .starts_with(&format!("file {n} ")));
+            // Every result still follows the call it answers.
+            for pair in messages[2..].chunks(2) {
+                assert_eq!(
+                    pair[0].tool_calls.as_ref().unwrap()[0]["id"].as_str(),
+                    pair[1].tool_call_id.as_deref()
+                );
+            }
+        }
+        let request = &messages[1].content;
+        assert_eq!(request.matches("Steps you already did").count(), 1);
+        assert!(request.contains("v30.md"), "{request}");
+        assert!(request.len() < 1500, "{}", request.len());
+    }
+
+    #[test]
+    fn many_files_read_in_one_step_fit_after_earlier_steps() {
+        let mut messages = vec![
+            ChatTurnMessage::text("system", "You are Keel."),
+            ChatTurnMessage::text("user", "Summarise every file."),
+        ];
+        messages.extend(read_step(1, 1200));
+        messages.extend(read_step(2, 1200));
+        let mut call = ChatTurnMessage::text("assistant", "");
+        call.tool_calls = Some(json!((0..6)
+            .map(|n| json!({"id": format!("b{n}"), "function": {"name": "read_file", "arguments": "{}"}}))
+            .collect::<Vec<_>>()));
+        messages.push(call);
+        for n in 0..6 {
+            let mut result = ChatTurnMessage::text("tool", "ä".repeat(4000));
+            result.tool_call_id = Some(format!("b{n}"));
+            messages.push(result);
+        }
+        let (fitted, _) = compact_messages(messages, 1500, 6);
+        let size = estimate_tokens(&fitted);
+        assert!(size <= 1500, "{size}");
+        assert_eq!(fitted.iter().filter(|m| m.role == "tool").count(), 6);
     }
 }
