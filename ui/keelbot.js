@@ -1,0 +1,381 @@
+import { escapeHtml, renderMarkdown } from "./markdown.js";
+
+const MAX_RESULTS = 8;
+const DAY = 24 * 60 * 60;
+
+/** Ready-made jobs that work without any account or connector. */
+export const JOB_IDEAS = [
+  {
+    title: "Morning news",
+    summary: "The main stories from a news page you choose",
+    job: { name: "Morning news", prompt: "Read https://yle.fi/news and tell me the three most important stories. One sentence each.", where: "web", when: "daily", time: "08:05" },
+  },
+  {
+    title: "What is new in a folder",
+    summary: "Reads new files and tells you what needs an answer",
+    job: { name: "Folder check", prompt: "Look at the newest files in this folder. Tell me what each one is, and list anything with a deadline or that needs an answer.", where: "folder", when: "weekdays", time: "08:05" },
+  },
+  {
+    title: "End-of-day summary",
+    summary: "Turns your notes into a short report",
+    job: { name: "Work summary", prompt: "Read the notes in this folder and write a short summary: what was done, what is open, and what comes next.", where: "folder", when: "weekdays", time: "16:00" },
+  },
+];
+
+/** "8:05", "08.05" or "8" become "08:05"; anything else is null. */
+export function cleanTime(raw) {
+  const match = String(raw || "").trim().match(/^(\d{1,2})(?:[:.](\d{2}))?$/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2] || 0);
+  if (hours > 23 || minutes > 59) return null;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+}
+
+/** "Weekdays at 08:05", "Every hour", "Every 3 hours". */
+export function describeWhen(job) {
+  if (job.daily_at) return `${job.weekdays_only ? "Weekdays" : "Every day"} at ${job.daily_at}`;
+  if (!job.repeat) return "Once";
+  const minutes = job.interval_minutes;
+  if (minutes % 60) return `Every ${minutes} minutes`;
+  return minutes === 60 ? "Every hour" : `Every ${minutes / 60} hours`;
+}
+
+/** "today 08:05", "tomorrow 08:05", "Fri 25 Dec 08:05", on this computer's clock. */
+export function clockLabel(epochSecs, nowSecs = Math.floor(Date.now() / 1000)) {
+  const at = new Date(epochSecs * 1000);
+  const midnight = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 1000;
+  const days = Math.round((midnight(at) - midnight(new Date(nowSecs * 1000))) / DAY);
+  const time = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  const names = { [-1]: "yesterday", 0: "today", 1: "tomorrow" };
+  const day = names[days]
+    ?? `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.getDay()]} ${at.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][at.getMonth()]}`;
+  return `${day} ${time}`;
+}
+
+export const isRunning = (job) => job.runs?.[0]?.status === "running";
+
+/** Finished runs from every job, newest first. "Nothing changed" is not a result. */
+export function latestResults(jobs) {
+  return jobs
+    .flatMap((job) => (job.runs || [])
+      .filter((run) => ["done", "error", "interrupted"].includes(run.status))
+      .map((run) => ({ ...run, job, at: run.finished_at || run.started_at })))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, MAX_RESULTS);
+}
+
+/** Jobs that cannot go on, or have drafts to look at. */
+export function waitingJobs(jobs) {
+  return jobs.filter((job) => job.pending_approvals?.length || (job.pending_edits && !isRunning(job)));
+}
+
+/** One line under Keelbot's name: the most pressing thing first. */
+export function keelbotStatus(jobs) {
+  const waiting = waitingJobs(jobs).length;
+  if (waiting) return { tone: "attention", text: waiting === 1 ? "One job needs you" : `${waiting} jobs need you` };
+  const running = jobs.filter(isRunning);
+  if (running.length) return { tone: "busy", text: `Working on ${running[0].name}` };
+  const next = jobs.filter((job) => job.enabled).sort((a, b) => a.next_run_at - b.next_run_at)[0];
+  if (next) return { tone: "ready", text: `Next: ${next.name}, ${clockLabel(next.next_run_at)}` };
+  return { tone: "idle", text: jobs.length ? "All jobs are paused" : "No jobs yet" };
+}
+
+/** The form's answers as the engine wants them, or what is missing. */
+export function jobInput(form) {
+  const name = form.name.trim();
+  const prompt = form.prompt.trim();
+  if (!prompt) return { error: "Write what the job should do." };
+  if (form.where === "folder" && !form.folder) return { error: "Choose the folder the job works in." };
+  const daily_at = form.when === "hours" ? null : cleanTime(form.time);
+  if (form.when !== "hours" && !daily_at) return { error: "Write the time like 08:05." };
+  const hours = Number(form.hours);
+  if (form.when === "hours" && !(Number.isInteger(hours) && hours >= 1 && hours <= 168)) {
+    return { error: "Choose from 1 to 168 hours." };
+  }
+  return {
+    input: {
+      name: name || prompt.split(/\s+/).slice(0, 5).join(" ").slice(0, 60),
+      prompt,
+      app_preset: form.where === "folder" ? "general" : "chat",
+      workspace_path: form.where === "folder" ? form.folder : null,
+      allow_web: form.where === "web",
+      daily_at,
+      weekdays_only: form.when === "weekdays",
+      interval_minutes: form.when === "hours" ? hours * 60 : 1440,
+      repeat: true,
+    },
+  };
+}
+
+/** The other way round, for changing a job. */
+export function formFromJob(job) {
+  return {
+    name: job.name,
+    prompt: job.prompt,
+    where: job.workspace_path ? "folder" : job.allow_web ? "web" : "none",
+    folder: job.workspace_path || "",
+    when: job.daily_at ? (job.weekdays_only ? "weekdays" : "daily") : "hours",
+    time: job.daily_at || "08:05",
+    hours: Math.max(1, Math.round(job.interval_minutes / 60)),
+  };
+}
+
+const EMPTY_FORM = { name: "", prompt: "", where: "none", folder: "", when: "daily", time: "08:05", hours: 1 };
+
+function folderName(path) {
+  return String(path || "").split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+const RUN_TEXT = {
+  error: "Did not finish",
+  interrupted: "Cut off when Keel closed",
+};
+
+function resultHtml(run, open) {
+  const failed = run.status !== "done";
+  const body = failed
+    ? `<p>${escapeHtml(run.error || "Keel was closed while the job was running. It runs again at its next time.")}</p>`
+    : renderMarkdown(run.summary || "The job finished without writing anything.");
+  return `
+    <details class="keelbot-result ${failed ? "failed" : ""}" data-run="${escapeHtml(run.id)}" ${open ? "open" : ""}>
+      <summary><strong>${escapeHtml(run.job.name)}</strong><span class="muted">${failed ? `${RUN_TEXT[run.status]} · ` : ""}${escapeHtml(clockLabel(run.at))}</span></summary>
+      <div class="keelbot-result-body markdown-body">${body}</div>
+      ${run.thread_id ? `<button type="button" class="btn btn-sm" data-open-thread="${escapeHtml(run.thread_id)}">Open the chat</button>` : ""}
+    </details>`;
+}
+
+function waitingHtml(job) {
+  const thread = escapeHtml(job.last_thread_id || "");
+  const approvals = (job.pending_approvals || []).map((item) => `
+    <div class="keelbot-waiting">
+      <div class="grow"><strong>${escapeHtml(job.name)}</strong><p>${renderInline(item.summary)}</p></div>
+      <div class="row home-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-approve="${escapeHtml(item.id)}" data-thread="${thread}" data-decision="allow_once">Allow once</button>
+        <button type="button" class="btn btn-sm" data-approve="${escapeHtml(item.id)}" data-thread="${thread}" data-decision="deny">Don’t allow</button>
+      </div>
+    </div>`).join("");
+  const count = job.pending_edits;
+  const drafts = count && !isRunning(job) ? `
+    <div class="keelbot-waiting">
+      <div class="grow"><strong>${escapeHtml(job.name)}</strong><p>${count === 1 ? "Made one draft. Nothing is saved until you approve it." : `Made ${count} drafts. Nothing is saved until you approve them.`}</p></div>
+      <button type="button" class="btn btn-sm btn-primary" data-open-thread="${thread}">Review</button>
+    </div>` : "";
+  return approvals + drafts;
+}
+
+const renderInline = (text) => escapeHtml(String(text || "")).replace(/`([^`]+)`/g, "<code>$1</code>");
+
+function jobHtml(job) {
+  const id = escapeHtml(job.id);
+  const running = isRunning(job);
+  const place = job.workspace_path ? folderName(job.workspace_path) : job.allow_web ? "Uses the web" : "No files";
+  const next = running ? "Running now" : job.enabled ? `Next ${clockLabel(job.next_run_at)}` : "Paused";
+  return `
+    <li class="home-run ${job.enabled ? "" : "keelbot-paused"}">
+      <div class="grow"><strong>${escapeHtml(job.name)}</strong><p class="muted">${escapeHtml([describeWhen(job), place, next].join(" · "))}</p></div>
+      <div class="row home-actions">
+        ${running
+          ? `<button type="button" class="btn btn-sm" data-job-stop="${id}">Stop</button>`
+          : `<button type="button" class="btn btn-sm" data-job-run="${id}">Run now</button>`}
+        <button type="button" class="btn btn-sm btn-ghost" data-job-pause="${id}" data-enabled="${!job.enabled}">${job.enabled ? "Pause" : "Resume"}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-job-edit="${id}">Change</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-job-delete="${id}">Delete</button>
+      </div>
+    </li>`;
+}
+
+function formHtml(form, editing) {
+  const option = (value, label, current) => `<option value="${value}" ${value === current ? "selected" : ""}>${label}</option>`;
+  return `
+    <form class="keelbot-form" id="keelbot-form">
+      <h2>${editing ? "Change job" : "New job"}</h2>
+      <label>What should Keelbot do?
+        <textarea class="input" name="prompt" rows="3" placeholder="Read the new files in this folder and tell me what needs an answer.">${escapeHtml(form.prompt)}</textarea></label>
+      <label>Name
+        <input class="input" name="name" maxlength="60" placeholder="Folder check" value="${escapeHtml(form.name)}" /></label>
+      <div class="keelbot-form-row">
+        <label>When
+          <select class="input" name="when">${option("daily", "Every day", form.when)}${option("weekdays", "Weekdays", form.when)}${option("hours", "Every few hours", form.when)}</select></label>
+        ${form.when === "hours"
+          ? `<label>Hours between runs<input class="input" name="hours" type="number" min="1" max="168" value="${escapeHtml(String(form.hours))}" /></label>`
+          : `<label>Time<input class="input" name="time" inputmode="numeric" placeholder="08:05" value="${escapeHtml(form.time)}" /></label>`}
+        <label>Can use
+          <select class="input" name="where">${option("folder", "One folder", form.where)}${option("web", "The web, without asking", form.where)}${option("none", "Nothing else", form.where)}</select></label>
+      </div>
+      ${form.where === "folder" ? `
+        <div class="row home-actions">
+          <button type="button" class="btn btn-sm" id="keelbot-folder">${form.folder ? "Change folder" : "Choose folder"}</button>
+          <span class="muted">${form.folder ? escapeHtml(form.folder) : "No folder chosen"}</span>
+        </div>
+        <p class="muted">Keelbot reads the files here. New or changed files wait as drafts until you approve them.</p>` : ""}
+      ${form.where === "web" ? '<p class="muted">Keelbot searches and reads public pages for this job without asking. It cannot see your files or your saved personal details.</p>' : ""}
+      <p class="keelbot-form-error" role="alert"></p>
+      <div class="row home-actions">
+        <button type="submit" class="btn btn-primary">${editing ? "Save changes" : "Add job"}</button>
+        <button type="button" class="btn btn-ghost" id="keelbot-form-cancel">Cancel</button>
+      </div>
+    </form>`;
+}
+
+/**
+ * The Keelbot page, plus a quiet check that runs on every page so a finished
+ * or waiting job can put a dot in the sidebar and send a notification.
+ */
+export function createKeelbot({ invoke, container, badge, openThread, notify, toast, inBackground, keepRunning, isShown, onFinished }) {
+  let jobs = [];
+  let form = null;
+  let editingId = null;
+  let drawn = "";
+  let known = null;
+  const opened = new Map();
+  const seenKey = "keel_keelbot_seen";
+  const seenAt = () => { try { return Number(localStorage.getItem(seenKey)) || 0; } catch { return 0; } };
+
+  function readForm() {
+    const node = container.querySelector("#keelbot-form");
+    if (!node || !form) return;
+    for (const [key, value] of new FormData(node)) form[key] = value;
+  }
+
+  function markSeen() {
+    const newest = latestResults(jobs)[0]?.at || 0;
+    try { if (newest > seenAt()) localStorage.setItem(seenKey, String(newest)); } catch { /* Private storage off. */ }
+  }
+
+  function updateBadge() {
+    const unread = (latestResults(jobs)[0]?.at || 0) > seenAt();
+    badge.classList.toggle("hidden", !(waitingJobs(jobs).length || unread));
+  }
+
+  function announce() {
+    const now = new Map();
+    for (const run of latestResults(jobs)) now.set(run.id, { title: run.job.name, body: run.status === "done" ? run.summary || "Finished." : `Did not finish. ${run.error || ""}` });
+    for (const job of jobs) for (const item of job.pending_approvals || []) now.set(item.id, { title: `${job.name} needs you`, body: item.summary });
+    if (known && !document.hasFocus()) {
+      for (const [id, message] of now) {
+        if (!known.has(id)) notify(message.title, message.body.replace(/[*_`#]/g, "").replace(/\s+/g, " ").trim().slice(0, 180));
+      }
+    }
+    known = new Set(now.keys());
+  }
+
+  async function refresh() {
+    const before = new Set(jobs.filter(isRunning).map((job) => job.runs[0].id));
+    jobs = await invoke("list_host_schedules");
+    for (const job of jobs) for (const run of job.runs || []) if (before.has(run.id) && run.status !== "running") onFinished(run.thread_id);
+    announce();
+    if (isShown()) { if (document.hasFocus()) markSeen(); draw(); }
+    updateBadge();
+  }
+
+  async function act(work) {
+    try { await work(); } catch (error) { toast(String(error)); }
+    await refresh().catch(() => {});
+  }
+
+  function openForm(next, id = null) {
+    form = { ...EMPTY_FORM, ...next };
+    editingId = id;
+    draw(true);
+    container.querySelector("#keelbot-form")?.scrollIntoView({ block: "nearest" });
+    container.querySelector("[name=prompt]")?.focus();
+  }
+
+  function draw(force = false) {
+    const results = latestResults(jobs);
+    const waiting = waitingJobs(jobs);
+    // Times such as "tomorrow" change by themselves, so compare what is shown.
+    const status = keelbotStatus(jobs);
+    const live = `
+      ${!inBackground() && jobs.length ? `<div class="keelbot-waiting keelbot-note"><p class="grow">Jobs run only while Keel is open. A missed job runs when you open it again.</p><button type="button" class="btn btn-sm" id="keelbot-background">Keep Keel running</button></div>` : ""}
+      ${waiting.length ? `<section class="home-section"><h2>Needs you</h2>${waiting.map(waitingHtml).join("")}</section>` : ""}
+      ${results.length ? `<section class="home-section"><h2>Latest</h2>${results.map((run, index) => resultHtml(run, opened.get(run.id) ?? index === 0)).join("")}</section>` : ""}
+      ${jobs.length ? `<section class="home-section"><h2>Jobs</h2><ul>${jobs.map(jobHtml).join("")}</ul></section>` : ""}`;
+    const ideas = !jobs.length && !form ? `
+      <section class="home-section"><h2>Start with one of these</h2><div class="keelbot-ideas">
+        ${JOB_IDEAS.map((idea, index) => `<button type="button" class="keelbot-idea" data-idea="${index}"><strong>${escapeHtml(idea.title)}</strong><span class="muted">${escapeHtml(idea.summary)}</span></button>`).join("")}
+      </div></section>` : "";
+    const next = JSON.stringify([status, live, ideas]);
+    if (!force && next === drawn && container.childElementCount) return;
+    readForm();
+    const active = container.contains(document.activeElement) ? document.activeElement.name : null;
+    const caret = active ? document.activeElement.selectionStart : null;
+    drawn = next;
+    container.innerHTML = `
+      <div class="keelbot-head">
+        <img src="./assets/keelbot.svg" alt="" width="72" height="78" />
+        <div class="grow"><h1>Keelbot</h1><p class="keelbot-status ${status.tone}" role="status">${escapeHtml(status.text)}</p></div>
+        <button type="button" class="btn btn-primary" id="keelbot-new">New job</button>
+      </div>
+      <p class="muted keelbot-intro">Give Keelbot a job and a time. It does the work with the AI on this computer and leaves the result here.</p>
+      ${form ? formHtml(form, !!editingId) : ""}${ideas}${live}`;
+    bind();
+    if (active) {
+      const field = container.querySelector(`[name="${active}"]`);
+      field?.focus();
+      try { if (caret !== null) field?.setSelectionRange(caret, caret); } catch { /* Not a text field. */ }
+    }
+  }
+
+  function bind() {
+    const on = (selector, handler) => container.querySelectorAll(selector).forEach((node) => { node.onclick = () => handler(node); });
+    const find = (id) => jobs.find((job) => job.id === id);
+    on("#keelbot-new", () => openForm({}));
+    on("[data-idea]", (node) => openForm(JOB_IDEAS[Number(node.dataset.idea)].job));
+    on("[data-open-thread]", (node) => act(() => openThread(node.dataset.openThread)));
+    on("#keelbot-background", () => act(keepRunning));
+    on("[data-job-run]", (node) => act(() => invoke("trigger_host_schedule", { id: node.dataset.jobRun })));
+    on("[data-job-stop]", (node) => act(() => invoke("stop_host_schedule", { id: node.dataset.jobStop })));
+    on("[data-job-pause]", (node) => act(() => invoke("set_host_schedule_enabled", { id: node.dataset.jobPause, enabled: node.dataset.enabled === "true" })));
+    on("[data-job-edit]", (node) => openForm(formFromJob(find(node.dataset.jobEdit)), node.dataset.jobEdit));
+    on("[data-job-delete]", (node) => {
+      if (!window.confirm(`Delete the job “${find(node.dataset.jobDelete)?.name}”? Its chat stays.`)) return;
+      act(() => invoke("delete_host_schedule", { id: node.dataset.jobDelete }));
+    });
+    on("[data-approve]", (node) => {
+      node.disabled = true;
+      act(() => invoke("respond_host_approval", { threadId: node.dataset.thread, approvalId: node.dataset.approve, decision: node.dataset.decision }));
+    });
+    container.querySelectorAll(".keelbot-result").forEach((node) => { node.ontoggle = () => opened.set(node.dataset.run, node.open); });
+
+    const node = container.querySelector("#keelbot-form");
+    if (!node) return;
+    node.querySelectorAll("select").forEach((select) => { select.onchange = () => { readForm(); draw(true); }; });
+    on("#keelbot-form-cancel", () => { form = null; editingId = null; draw(true); });
+    on("#keelbot-folder", async () => {
+      const folder = await invoke("pick_workspace_folder", { currentPath: form.folder || null }).catch((error) => { toast(String(error)); return null; });
+      if (folder && form) { readForm(); form.folder = folder; draw(true); }
+    });
+    node.onsubmit = async (event) => {
+      event.preventDefault();
+      readForm();
+      const { input, error } = jobInput(form);
+      const problem = node.querySelector(".keelbot-form-error");
+      if (error) { problem.textContent = error; return; }
+      const button = node.querySelector("[type=submit]");
+      button.disabled = true;
+      try {
+        await invoke("save_host_schedule", { id: editingId, input });
+        form = null;
+        editingId = null;
+        await refresh();
+        draw(true);
+      } catch (failure) {
+        problem.textContent = String(failure);
+        button.disabled = false;
+      }
+    };
+  }
+
+  return {
+    render() { markSeen(); draw(); return refresh(); },
+    start() {
+      const check = () => refresh().catch(() => {});
+      check();
+      let ticks = 0;
+      // Often while the page is open, about every 20 seconds otherwise.
+      setInterval(() => { ticks += 1; if (isShown() || ticks % 7 === 0) check(); }, 3000);
+    },
+  };
+}

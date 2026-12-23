@@ -2535,3 +2535,34 @@ button:focus:not(:focus-visible) {
   .modal-settings .modal-body { flex-direction: column; }
   .settings-nav { flex: none; flex-direction: row; overflow-x: auto; }
 }
+
+/* Keelbot */
+.keelbot-head { display: flex; align-items: center; gap: 18px; max-width: 860px; }
+.keelbot-head h1 { font-size: 32px; letter-spacing: -.04em; margin: 0; }
+.keelbot-status { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+.keelbot-status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--muted); }
+.keelbot-status.ready::before, .keelbot-status.busy::before { background: var(--accent); }
+.keelbot-status.attention::before { background: var(--rust); }
+.keelbot-intro { max-width: 620px; margin: 14px 0 0; }
+.keelbot-waiting { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; max-width: 860px; padding: 14px; margin: 12px 0; border: 1px solid var(--rust); border-radius: 12px; background: var(--surface); }
+.keelbot-note { border-color: var(--border); }
+.keelbot-waiting p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.keelbot-waiting .grow, .keelbot-head .grow { flex: 1; min-width: 200px; }
+.keelbot-paused { opacity: .7; }
+.keelbot-result { max-width: 860px; margin: 8px 0; padding: 0 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.keelbot-result summary { display: flex; justify-content: space-between; gap: 12px; padding: 14px 0; cursor: pointer; }
+.keelbot-result[open] { padding-bottom: 14px; }
+.keelbot-result.failed { border-color: var(--rust); }
+.keelbot-result-body { margin-bottom: 14px; overflow-wrap: anywhere; line-height: 1.6; }
+.keelbot-result-body > :first-child { margin-top: 0; }
+.keelbot-ideas { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.keelbot-idea { display: grid; align-content: start; gap: 4px; padding: 16px; text-align: left; color: var(--text); font: inherit; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); cursor: pointer; }
+.keelbot-idea:hover, .keelbot-idea:focus-visible { border-color: var(--accent); }
+.keelbot-form { display: grid; gap: 14px; max-width: 860px; margin: 24px 0; padding: 18px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); }
+.keelbot-form h2 { margin: 0; font-size: 15px; }
+.keelbot-form label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.keelbot-form p { margin: 0; }
+.keelbot-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.keelbot-form-error { color: var(--rust); font-size: 13px; }
+.keelbot-form-error:empty { display: none; }
+.nav-dot { width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: var(--rust); }

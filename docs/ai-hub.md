@@ -33,7 +33,7 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 2. **Model packs & scheduling:** VRAM-aware detection, verified capability packs, and unload/scheduling on top of keep-alive exist; the curated Lightweight / Balanced / Powerful labels still need measured hardware rows before they are presented as advice.
 3. **Reliability evidence:** the held-out suite runs end to end and publishes measured Linux CPU and Vulkan GPU rows. Apple Metal is still unmeasured and the 27B rows are TBD; native mid-turn recovery is a documented case with no fixture yet.
 4. **Hub expansion:** audio STT/TTS packs, an image adapter, and a local video studio ship as optional tools. Explicit remote text providers with a stored key exist; there is still no silent cloud fallback.
-5. **Phone and schedules:** the local HTTPS host pairs Keel Mobile by QR code, wakes the model for a phone message, and runs due schedules while Keel Desktop is open (or through `keel-desktop-cli host` on a headless machine).
+5. **Phone and schedules:** the local HTTPS host pairs Keel Mobile by QR code, wakes the model for a phone message, and starts new work from the phone. Keelbot jobs run at clock times while Keel Desktop is open, with or without a paired phone (or through `keel-desktop-cli host` on a headless machine).
 
 ## Next milestones
 

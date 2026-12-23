@@ -286,8 +286,6 @@ fn main() {
     let mobile_host_for_setup = Arc::clone(&mobile_host_arc);
     let config_arc = Arc::new(Mutex::new(cfg.clone()));
     let config_for_setup = Arc::clone(&config_arc);
-    let runtime_for_setup = Arc::clone(&runtime_arc);
-    let data_dir_for_setup = data_dir.clone();
     let auto_start_mobile_host = !ui_smoke && cfg.mobile_host_enabled;
     let auto_start_mobile_port = cfg.mobile_host_port;
 
@@ -315,7 +313,17 @@ fn main() {
             if let Err(error) = keel_core::sessions::recover_interrupted(&data_dir) {
                 eprintln!("Could not recover interrupted conversations: {error}");
             }
+            let keelbot = keel_core::mobile_host::MobileHostRuntime::new(
+                data_dir.clone(),
+                Arc::clone(&config_arc),
+                Arc::clone(&runtime_arc),
+                keel_core::mobile_host::detect_host_name(),
+                String::new(),
+                None,
+                Some(crate::commands::model_starter(app.clone())),
+            );
             app.manage(AppState {
+                keelbot,
                 images: keel_core::images::ImageService::new(&data_dir)
                     .expect("failed to load image job history"),
                 videos: keel_core::video::VideoService::new(&data_dir)
@@ -398,25 +406,24 @@ fn main() {
                     }
                 });
             }
+            let keelbot = Arc::clone(&app.state::<AppState>().keelbot);
+            if !ui_smoke {
+                // Jobs run while Keel is open, with or without a paired phone.
+                let jobs = Arc::clone(&keelbot);
+                tauri::async_runtime::spawn(async move {
+                    let _scheduler = keel_core::mobile_host::start_scheduler(jobs);
+                    std::future::pending::<()>().await;
+                });
+            }
             if auto_start_mobile_host {
                 let port = if auto_start_mobile_port == 0 {
                     keel_core::mobile_host::DEFAULT_MOBILE_HOST_PORT
                 } else {
                     auto_start_mobile_port
                 };
-                let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let bind: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
-                    match keel_core::mobile_host::start_mobile_host(
-                        bind,
-                        data_dir_for_setup,
-                        config_for_setup,
-                        runtime_for_setup,
-                        None,
-                        None,
-                        Some(crate::commands::model_starter(app_handle)),
-                    )
-                    .await
+                    match keel_core::mobile_host::serve_mobile_host(bind, keelbot, None).await
                     {
                         Ok(handle) => {
                             *mobile_host_for_setup.lock().await = Some(handle);
@@ -635,7 +642,10 @@ fn main() {
             commands::rotate_mobile_host_token,
             commands::allow_mobile_host_firewall,
             commands::list_host_schedules,
-            commands::create_host_schedule,
+            commands::save_host_schedule,
+            commands::set_host_schedule_enabled,
+            commands::stop_host_schedule,
+            commands::respond_host_approval,
             commands::delete_host_schedule,
             commands::trigger_host_schedule,
         ])

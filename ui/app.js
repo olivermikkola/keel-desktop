@@ -1,6 +1,7 @@
 import { renderHome } from "./home.js";
 import { createAutosave, mountSettingsSections } from "./settings.js";
 import { createEveryday } from "./everyday.js";
+import { createKeelbot } from "./keelbot.js";
 import { createArenaCompare } from "./arena.js";
 import { createImageWorkspace } from "./images.js";
 import {
@@ -136,6 +137,7 @@ const els = {
   viewArena: document.getElementById("view-arena"),
   viewLibrary: document.getElementById("view-library"),
   viewHome: document.getElementById("view-home"),
+  viewKeelbot: document.getElementById("view-keelbot"),
   viewConnectors: document.getElementById("view-connectors"),
   chatScroll: document.getElementById("chat-scroll"),
   noticeSlot: document.getElementById("notice-slot"),
@@ -185,6 +187,34 @@ const arena = createArenaCompare({
 });
 
 const drafts = new Map();
+const keelbot = createKeelbot({
+  invoke,
+  container: document.getElementById("view-keelbot"),
+  badge: document.getElementById("keelbot-dot"),
+  isShown: () => appState.activeView === "keelbot",
+  toast: showToast,
+  notify: (title, body) => invoke("notify_turn_finished", { title, body }).catch(() => {}),
+  inBackground: () => Boolean(appState.bootstrap?.config?.run_in_background),
+  keepRunning: async () => {
+    const cfg = await invoke("set_run_in_background", { enabled: true });
+    if (appState.bootstrap) appState.bootstrap.config = cfg;
+    showToast("Keel stays in the tray and starts at login.");
+  },
+  // The job wrote its answer into a chat that may be on screen.
+  onFinished: async (id) => {
+    if (appState.streaming || !id || appState.session?.id !== id) return;
+    const fresh = await invoke("load_session_cmd", { id }).catch(() => null);
+    if (!fresh || appState.streaming || appState.session?.id !== id) return;
+    appState.session = fresh;
+    if (MODES[appState.activeView]) renderAll();
+  },
+  openThread: async (id) => {
+    if (appState.streaming) throw "Wait for the current reply to finish, or stop it first.";
+    await refreshBootstrap();
+    await loadSession(id);
+  },
+});
+
 const everyday = createEveryday({
   invoke, state: () => appState, refresh: refreshBootstrap, render: renderAll,
   modal: openModal, closeModal, toast: showToast, renderSidebar,
@@ -488,8 +518,8 @@ function renderToolOrEditHtml(tool) {
 }
 
 async function setActiveView(view) {
-  const backToActiveRun = appState.activeView === "home" && modeForPreset(appState.session?.app_preset) === view;
-  if (appState.choosingWorkspace || (appState.streaming && view !== "home" && !backToActiveRun)) return;
+  const backToActiveRun = ["home", "keelbot"].includes(appState.activeView) && modeForPreset(appState.session?.app_preset) === view;
+  if (appState.choosingWorkspace || (appState.streaming && !["home", "keelbot"].includes(view) && !backToActiveRun)) return;
   if (MODES[view]) {
     const currentPreset = appState.session?.app_preset;
     const returningFromWorkSubApp = view === "work" && appState.activeView === "work" && currentPreset && currentPreset !== "general";
@@ -716,6 +746,7 @@ async function init() {
   await images.reload();
   renderAll();
   window.__KEEL_READY__ = { preset: appState.session.app_preset };
+  keelbot.start();
   const beginRequestedSetup = async (keepsFolder) => {
     let setupRequest = null;
     try { setupRequest = await invoke("take_setup_request"); } catch { /* Older shells have no request. */ }
@@ -979,6 +1010,8 @@ function renderAll() {
     renderModelsWorkspace();
   } else if (appState.activeView === "home") {
     renderHomeView();
+  } else if (appState.activeView === "keelbot") {
+    keelbot.render().catch((error) => showToast(String(error)));
   } else if (appState.activeView === "library") {
     everyday.renderLibrary(els.viewLibrary).catch((error) => showToast(String(error)));
   } else if (appState.activeView === "tools") {
@@ -1006,6 +1039,7 @@ function renderViewVisibility() {
   els.viewArena.classList.toggle("hidden", appState.activeView !== "arena");
   els.viewLibrary.classList.toggle("hidden", appState.activeView !== "library");
   els.viewHome.classList.toggle("hidden", appState.activeView !== "home");
+  els.viewKeelbot.classList.toggle("hidden", appState.activeView !== "keelbot");
   els.viewConnectors.classList.toggle("hidden", appState.activeView !== "connectors");
 }
 
