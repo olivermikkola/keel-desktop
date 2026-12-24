@@ -6,7 +6,7 @@
 
 use crate::images::{apply_style_prompts, ImageRequest};
 use crate::tool_setup::{exe, Tool, ToolCatalog};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 const PAINTER: &str = "flux-2-klein-4b-Q4_0.gguf";
@@ -42,8 +42,8 @@ fn check_program(home: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .context("The Pictures download was incomplete. Try again.")?;
+        let whole = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
+        anyhow::Context::context(whole, "The Pictures download was incomplete. Try again.")?;
     }
     let mut command = crate::appimage::std_command(&program);
     #[cfg(windows)]
