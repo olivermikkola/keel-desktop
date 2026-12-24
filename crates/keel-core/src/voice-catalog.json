@@ -3,8 +3,20 @@
     "linux-x86_64": {
       "name": "keel-speech-linux-x86_64.tar.gz",
       "url": "https://github.com/olivermikkola/keel-desktop/releases/download/speech-1/keel-speech-linux-x86_64.tar.gz",
-      "sha256": "686b0e97d65cbaa8c7aa4b2502cd477e0149f3f9758eb384645dd3c7d2e040b1",
-      "bytes": 25867671
+      "sha256": "dfccd2cdce2b5b0574371a1c36ef6946b3db73827c942ac96925db13f22bdfa6",
+      "bytes": 25007638
+    },
+    "macos-aarch64": {
+      "name": "keel-speech-macos-aarch64.tar.gz",
+      "url": "https://github.com/olivermikkola/keel-desktop/releases/download/speech-1/keel-speech-macos-aarch64.tar.gz",
+      "sha256": "748c8a7174849666e9a819ede98caac7af86bf8dc806cc16bf71595d185932a3",
+      "bytes": 21244501
+    },
+    "windows-x86_64": {
+      "name": "keel-speech-windows-x86_64.tar.gz",
+      "url": "https://github.com/olivermikkola/keel-desktop/releases/download/speech-1/keel-speech-windows-x86_64.tar.gz",
+      "sha256": "831142d91e8afc70decd4661e0be6cec4b806d7f8a8d854b3dd89282ad420c9f",
+      "bytes": 28543458
     }
   },
   "models": [
