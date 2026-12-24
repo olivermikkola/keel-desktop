@@ -76,7 +76,7 @@ export function createWelcome(api) {
     body.innerHTML = `
       <div class="welcome-eyebrow">KEEL</div>
       <h1 class="welcome-headline">Your own private AI.</h1>
-      <p class="welcome-sub">Ask it anything, write with it, build things. It runs on this computer, so there is no account, no subscription, and nothing you type leaves your machine.</p>
+      <p class="welcome-sub">Ask it anything, write with it, build things. It runs on this computer, so there is no account and no subscription. What you type stays here, and Keel asks you before it searches the web.</p>
       <div class="welcome-desktop-actions">
         <button id="welcome-start" data-primary class="welcome-btn-white" ${canAutoSetup() ? "" : "disabled"}>${hasPartial() ? "Resume setup" : "Set up my AI"}</button>
         <button id="welcome-skip" class="btn btn-ghost btn-sm" type="button">Not now</button>

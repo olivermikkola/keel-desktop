@@ -307,7 +307,7 @@ async fn web_search_at(
     }
     Ok(bounded(
         &format!(
-            "Web search results for {query:?} (from {name}):\n\n{}",
+            "Web search results for {query:?} (from {name}). In your answer, link the page that says it, like [page name](address).\n\n{}",
             format_hits(&hits)
         ),
         MAX_RESULT_CHARS,

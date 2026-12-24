@@ -304,7 +304,7 @@ function formHtml(form, editing, connected) {
           <span class="muted">${form.folder ? escapeHtml(form.folder) : "No folder chosen"}</span>
         </div>
         <p class="muted">Keelbot reads the files here. New or changed files wait as drafts until you approve them.</p>` : ""}
-      ${form.where === "web" ? '<p class="muted">Keelbot searches and reads public pages for this job without asking. It cannot see your files or your saved personal details.</p>' : ""}
+      ${form.where === "web" ? '<p class="muted">Keelbot searches and reads public pages for this job without asking. The Connectors page shows which company gets the searches. Keelbot cannot see your files or your saved personal details.</p>' : ""}
       ${reads ? `
         <p class="muted">Keelbot can read ${reads.what}. It cannot change or send anything. Because strangers can write there too, this job and its chat get no web, files or other tools, and links are left out of the answer.</p>
         ${missing ? `<div class="row home-actions"><span class="grow">${TITLES[missing]} is not connected yet.</span><button type="button" class="btn btn-sm" id="keelbot-connect">Connect ${TITLES[missing]}</button></div>` : ""}` : ""}
