@@ -4244,15 +4244,16 @@ mod tests {
                 json!({ "path": "report.md", "content": "Half a day of work" }),
             );
             let then = if stop {
-                // Waits for an answer, so there is time to stop it.
-                calls("run_shell", json!({ "command": "echo hi" }))
+                // Waits for an answer, so there is time to stop it. A Mac has no
+                // shell commands to ask about.
+                calls("read_url", json!({ "url": "https://example.com/" }))
             } else {
                 None
             };
             let (host, _) = job_host(&dir, vec![draft, then]).await;
             let made = host
                 .create_schedule(job(json!({
-                    "name": "a", "prompt": "Write the report", "app_preset": "code",
+                    "name": "a", "prompt": "Write the report", "app_preset": "general",
                     "workspace_path": folder, "daily_at": "08:05"
                 })))
                 .await
