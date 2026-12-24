@@ -282,7 +282,7 @@ fn pcm16_wav(wav: &[u8]) -> Result<Vec<u8>> {
         bail!("The voice program wrote no sound that Keel can play.");
     }
     let rate = u32::from_le_bytes(wav[24..28].try_into()?);
-    let samples = wav[44..].chunks_exact(4);
+    let (samples, _) = wav[44..].as_chunks::<4>();
     let bytes = samples.len() as u32 * 2;
     let mut out = Vec::with_capacity(44 + bytes as usize);
     out.extend_from_slice(b"RIFF");
@@ -293,7 +293,7 @@ fn pcm16_wav(wav: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(b"\x02\0\x10\0data");
     out.extend_from_slice(&bytes.to_le_bytes());
     for sample in samples {
-        let value = f32::from_le_bytes(sample.try_into()?).clamp(-1.0, 1.0);
+        let value = f32::from_le_bytes(*sample).clamp(-1.0, 1.0);
         out.extend_from_slice(&((value * 32767.0) as i16).to_le_bytes());
     }
     Ok(out)
@@ -361,8 +361,10 @@ mod tests {
         let info = crate::voice::wav_info(&wav).unwrap();
         assert_eq!((info.sample_rate, info.channels), (22_050, 1));
         let samples: Vec<i16> = wav[44..]
-            .chunks_exact(2)
-            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s))
             .collect();
         assert_eq!(samples, [16383, -32767, 0]);
         assert!(pcm16_wav(b"not sound").is_err());
