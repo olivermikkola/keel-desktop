@@ -1753,12 +1753,10 @@ impl MobileHostRuntime {
         let has_folder = workspace_root.is_some();
         let app_preset = session.app_preset;
         // A job that may browse on its own gets nothing private to give away.
-        let custom_instructions = if web_allowed_by_job || cfg.personal_context.trim().is_empty() {
-            cfg.custom_instructions.clone()
-        } else if cfg.custom_instructions.trim().is_empty() {
-            cfg.personal_context.clone()
+        let custom_instructions = if web_allowed_by_job {
+            String::new()
         } else {
-            format!("{}\n\n{}", cfg.custom_instructions, cfg.personal_context)
+            cfg.personal_context.clone()
         };
         let custom_instructions = if schedule_run_id.is_some() {
             let note = unattended_note(&chrono::Local::now());
