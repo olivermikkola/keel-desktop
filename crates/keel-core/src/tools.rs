@@ -732,20 +732,49 @@ pub fn workbook_bytes(root: &Path, edit: &StagedEdit) -> Result<workbook_edit::E
     workbook_edit::apply_changes(&saved, &edit.cells)
 }
 
-/// Replaces a workbook in one step, so a full disk or a crash cannot leave half a file.
 fn save_workbook(path: &Path, bytes: &[u8]) -> Result<()> {
     workbook_edit::ensure_not_open(path)?;
-    let temporary = path.with_file_name(format!(".keel-{}.tmp", uuid::Uuid::new_v4()));
+    save_file(path, bytes)
+}
+
+/// Replaces a file in one step, so a full disk or a crash cannot leave half a file.
+fn save_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Write through a link instead of replacing the link itself.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let old = std::fs::metadata(&target).ok();
+    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        bail!(
+            "{} is read-only, so it was not changed",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    let temporary = target.with_file_name(format!(".keel-{}.tmp", uuid::Uuid::new_v4()));
     let saved = std::fs::write(&temporary, bytes)
-        .and_then(|()| match std::fs::metadata(path) {
-            Ok(old) => std::fs::set_permissions(&temporary, old.permissions()),
-            Err(_) => Ok(()),
+        .and_then(|()| match old {
+            Some(old) => std::fs::set_permissions(&temporary, old.permissions()),
+            None => Ok(()),
         })
-        .and_then(|()| std::fs::rename(&temporary, path));
+        .and_then(|()| std::fs::rename(&temporary, &target));
     if saved.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     saved.with_context(|| format!("Could not save {}", path.display()))
+}
+
+/// Renaming onto another file would destroy it, and undo could not bring it back.
+fn ensure_name_is_free(from: &Path, to: &Path, shown: &str) -> Result<()> {
+    if std::fs::symlink_metadata(to).is_err() {
+        return Ok(());
+    }
+    // On Windows and Mac, `A.txt` already "exists" when `a.txt` gets that name.
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let only_case_changes = from != to
+        && lower(from) == lower(to)
+        && matches!((from.canonicalize(), to.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if !only_case_changes {
+        bail!("{shown} exists already, so nothing was renamed. Choose another name.");
+    }
+    Ok(())
 }
 
 /// Stages changes to cells of a workbook, on top of the `draft` that already waits for it.
@@ -967,7 +996,7 @@ pub fn build_staged_edit_on(
                     bail!("Renaming does not turn {path} into an Excel file. Read it and use create_file to make {dest}.");
                 }
             }
-            let _ = confine_path(root, dest)?;
+            ensure_name_is_free(&resolved, &confine_path(root, dest)?, dest)?;
             let diff = format!("--- {path}\n+++ {dest}\nrename {path} -> {dest}");
             Ok(StagedEdit {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -1090,9 +1119,8 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
     match edit.kind {
         StagedEditKind::Rename => {
             let moved = confine_path(root, edit.new_path.as_deref().context("Missing new_path")?)?;
-            if resolved.exists() {
-                bail!("{} exists again, so the rename can't be undone", edit.path);
-            }
+            ensure_name_is_free(&moved, &resolved, &edit.path)
+                .with_context(|| format!("The rename of {} can't be undone", edit.path))?;
             std::fs::rename(&moved, &resolved)?;
         }
         _ if !edit.cells.is_empty() => {
@@ -1139,7 +1167,7 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
                 if let Some(parent) = resolved.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&resolved, restored)?;
+                save_file(&resolved, restored.as_bytes())?;
             }
         }
     }
@@ -1167,7 +1195,7 @@ fn undo_from_contents(resolved: &Path, edit: &StagedEdit) -> Result<()> {
         if let Some(parent) = resolved.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(resolved, old)?;
+        save_file(resolved, old.as_bytes())?;
         return Ok(());
     }
     let Some(new) = &edit.new_content else {
@@ -1180,7 +1208,7 @@ fn undo_from_contents(resolved: &Path, edit: &StagedEdit) -> Result<()> {
         );
     }
     match &edit.old_content {
-        Some(old) => std::fs::write(resolved, old)?,
+        Some(old) => save_file(resolved, old.as_bytes())?,
         None => std::fs::remove_file(resolved)?,
     }
     Ok(())
@@ -1316,7 +1344,7 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
             } else {
                 bail!("This edit has no new file contents to apply");
             };
-            std::fs::write(&resolved, &content)?;
+            save_file(&resolved, content.as_bytes())?;
             edit.new_content = Some(content);
         }
         StagedEditKind::Delete => {
@@ -1328,6 +1356,8 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
         StagedEditKind::Rename => {
             let dest_rel = edit.new_path.as_deref().context("Missing new_path")?;
             let dest = confine_path(root, dest_rel)?;
+            // Checked again, because the file may have appeared after the draft.
+            ensure_name_is_free(&resolved, &dest, dest_rel)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -1873,6 +1903,76 @@ mod tests {
         assert!(error.contains("changed since this edit"), "{error}");
         assert_eq!(read(), "mine");
         assert_eq!(stale.status, StagedEditStatus::Applied);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renaming_never_replaces_another_file() {
+        let dir = std::env::temp_dir().join(format!("keel_rename_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["scan1.pdf", "scan2.pdf"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let rename = |from: &str, to| {
+            build_staged_edit(&dir, StagedEditKind::Rename, from, None, None, Some(to))
+        };
+
+        // Two files get the same new name while both drafts wait.
+        let mut first = rename("scan1.pdf", "invoice.pdf").unwrap();
+        let mut second = rename("scan2.pdf", "invoice.pdf").unwrap();
+        apply_staged_edit(&dir, &mut first).unwrap();
+        let error = apply_staged_edit(&dir, &mut second)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invoice.pdf exists already"), "{error}");
+        assert_eq!(second.status, StagedEditStatus::Pending);
+        assert_eq!(read("invoice.pdf"), "scan1.pdf");
+        assert_eq!(read("scan2.pdf"), "scan2.pdf");
+        rename("scan2.pdf", "invoice.pdf").unwrap_err();
+
+        // Undo does not replace a file that took the old name either.
+        std::fs::write(dir.join("scan1.pdf"), "newer").unwrap();
+        undo_applied_edit(&dir, &mut first).unwrap_err();
+        assert_eq!(read("scan1.pdf"), "newer");
+        std::fs::remove_file(dir.join("scan1.pdf")).unwrap();
+        undo_applied_edit(&dir, &mut first).unwrap();
+        assert_eq!(read("scan1.pdf"), "scan1.pdf");
+
+        // Changing only capital letters works on every system.
+        let mut case = rename("scan1.pdf", "Scan1.pdf").unwrap();
+        apply_staged_edit(&dir, &mut case).unwrap();
+        assert_eq!(read("Scan1.pdf"), "scan1.pdf");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_text_keeps_links_and_permissions_and_leaves_no_half_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("keel_save_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.sh");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink("run.sh", dir.join("link.sh")).unwrap();
+        let edit = |path: &str, from, to| {
+            let mut edit =
+                build_staged_edit(&dir, StagedEditKind::Edit, path, Some(from), Some(to), None)
+                    .unwrap();
+            apply_staged_edit(&dir, &mut edit)
+        };
+        edit("link.sh", "old", "new").unwrap();
+        assert!(dir.join("link.sh").is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o750);
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let error = edit("run.sh", "new", "x").unwrap_err().to_string();
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no leftovers");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

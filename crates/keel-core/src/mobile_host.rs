@@ -1121,10 +1121,32 @@ fn schedules_path(data_dir: &Path) -> PathBuf {
 }
 
 fn load_schedules_from_disk(data_dir: &Path) -> Vec<HostSchedule> {
-    std::fs::read_to_string(schedules_path(data_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<HostSchedule>>(&s).ok())
+    let path = schedules_path(data_dir);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            eprintln!("Could not read the Keelbot jobs: {error}");
+            return Vec::new();
+        }
+    };
+    if let Ok(jobs) = serde_json::from_slice(&raw) {
+        return jobs;
+    }
+    // The next save replaces the file, so keep what could not be read, and
+    // keep every job that is still whole.
+    let copy = data_dir.join("mobile_host_schedules.unreadable.json");
+    let kept = std::fs::copy(&path, &copy);
+    eprintln!(
+        "Some Keelbot jobs could not be read. Copy at {}: {}",
+        copy.display(),
+        if kept.is_ok() { "saved" } else { "failed" }
+    );
+    serde_json::from_slice::<Vec<Value>>(&raw)
         .unwrap_or_default()
+        .into_iter()
+        .filter_map(|job| serde_json::from_value(job).ok())
+        .collect()
 }
 
 fn save_schedules_to_disk(data_dir: &Path, items: &[HostSchedule]) -> Result<()> {
@@ -3531,6 +3553,48 @@ mod tests {
         let new_tok = rotate_host_token(&dir).unwrap();
         assert_ne!(new_tok, id1.token);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_jobs_file_is_kept_and_costs_only_the_damaged_job() {
+        let dir = std::env::temp_dir().join(format!("keel_jobs_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("mobile_host_schedules.unreadable.json");
+        assert!(load_schedules_from_disk(&dir).is_empty());
+        assert!(!copy.exists(), "a missing file is not a damaged one");
+
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            None,
+            None,
+        );
+        for name in ["Morning", "Evening"] {
+            let job = json!({ "name": name, "prompt": "Say hello", "daily_at": "8:05" });
+            host.create_schedule(serde_json::from_value(job).unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(load_schedules_from_disk(&dir).len(), 2);
+        assert!(!copy.exists());
+
+        let path = schedules_path(&dir);
+        let mut jobs: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        jobs[0]["next_run_at"] = json!("soon");
+        let damaged = jobs.to_string();
+        std::fs::write(&path, &damaged).unwrap();
+        let left = load_schedules_from_disk(&dir);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name, "Evening");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), damaged);
+
+        std::fs::write(&path, &damaged[..40]).unwrap();
+        assert!(load_schedules_from_disk(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), damaged[..40]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
