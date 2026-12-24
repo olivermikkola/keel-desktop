@@ -214,8 +214,10 @@ static MARKDOWN_LINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid pattern")
 });
 static BARE_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:\b[a-z][a-z0-9+.-]*://|\bwww\.|\b(?:mailto|tel|sms|data|javascript):)[^\s<>"'`|]+"#)
-        .expect("valid pattern")
+    Regex::new(
+        r#"(?i)(?:[a-z][a-z0-9+.-]*://|www\.|mailto:|javascript:|\b(?:tel|sms|data):)[^\s<>"'`|]*"#,
+    )
+    .expect("valid pattern")
 });
 
 const LEFT_OUT: &str = "(link left out)";
@@ -229,6 +231,9 @@ pub fn without_risky_links(text: &str) -> String {
             format!("{} {LEFT_OUT}", &found[1])
         }
     });
+    // Whatever still looks like a link was written in a way this check does not
+    // know, but an app that shows the text might.
+    let labels_only = labels_only.replace("](", "] (");
     BARE_LINK
         .replace_all(&labels_only, |found: &regex::Captures| {
             let link =
@@ -311,6 +316,11 @@ mod tests {
                 "me (link left out) or (link left out)",
             ),
             ("Due Friday: 12 of 14 done.", "Due Friday: 12 of 14 done."),
+            (
+                "[a](https://<@evil.example/(x)?s=secret)",
+                "[a] ((link left out)<@evil.example/(x)?s=secret)",
+            ),
+            ("1https://evil.example/secret", "1(link left out)"),
         ] {
             assert_eq!(without_risky_links(text), expected);
         }
