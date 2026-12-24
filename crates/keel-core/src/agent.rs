@@ -581,6 +581,7 @@ where
     let mut tool_logs = Vec::new();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
+    let mut writing = WritingTime::default();
     let mut last_step_context_tokens = 0u64;
     let mut total_thinking = String::new();
     let mut final_content = String::new();
@@ -656,6 +657,7 @@ where
 
         total_prompt_tokens += resp.prompt_tokens;
         total_completion_tokens += resp.completion_tokens;
+        writing.add(resp.writing);
         if resp.prompt_tokens > 0 || resp.completion_tokens > 0 {
             last_step_context_tokens = resp.prompt_tokens + resp.completion_tokens;
         }
@@ -824,7 +826,7 @@ where
                     "Stopped after repeated tool failures. Check the tool output above."
                         .to_string();
                 let secs = worked_secs();
-                let tps = total_completion_tokens as f64 / secs;
+                let tps = writing.tokens_per_sec();
                 let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
                 emit(AgentEvent::TurnFinished {
                     content: final_content.clone(),
@@ -903,6 +905,7 @@ where
             if let Ok(resp) = closing {
                 total_prompt_tokens += resp.prompt_tokens;
                 total_completion_tokens += resp.completion_tokens;
+                writing.add(resp.writing);
                 if resp.prompt_tokens > 0 || resp.completion_tokens > 0 {
                     last_step_context_tokens = resp.prompt_tokens + resp.completion_tokens;
                 }
@@ -931,7 +934,7 @@ where
         );
     }
     let secs = worked_secs();
-    let tps = total_completion_tokens as f64 / secs;
+    let tps = writing.tokens_per_sec();
     let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
 
     emit(AgentEvent::TurnFinished {
@@ -1312,12 +1315,60 @@ where
     }
 }
 
+/// How long the model itself wrote, as its server reports it. Reading the prompt,
+/// tools, and waiting for an answer from the user are not part of it.
+#[derive(Default, Clone, Copy)]
+struct WritingTime {
+    tokens: u64,
+    millis: f64,
+}
+
+impl WritingTime {
+    /// llama.cpp sends `timings`, FastFlowLM a speed in `usage`; many servers send neither.
+    fn reported(event: &Value) -> Option<Self> {
+        let number = |path: &str| event.pointer(path).and_then(Value::as_f64);
+        let (tokens, millis) = match (
+            number("/timings/predicted_n"),
+            number("/timings/predicted_ms"),
+        ) {
+            (Some(tokens), Some(millis)) => (tokens, millis),
+            _ => {
+                let tokens = number("/usage/completion_tokens")?;
+                (
+                    tokens,
+                    tokens * 1000.0 / number("/usage/decoding_speed_tps")?,
+                )
+            }
+        };
+        // The first token comes with reading the prompt, so one token alone has no speed.
+        (tokens >= 2.0 && millis.is_finite() && millis > 0.0).then_some(Self {
+            tokens: tokens as u64,
+            millis,
+        })
+    }
+
+    fn add(&mut self, more: Self) {
+        self.tokens += more.tokens;
+        self.millis += more.millis;
+    }
+
+    /// 0 when no server reported a time.
+    fn tokens_per_sec(&self) -> f64 {
+        if self.millis > 0.0 {
+            self.tokens as f64 * 1000.0 / self.millis
+        } else {
+            0.0
+        }
+    }
+}
+
 struct StreamedCompletion {
     content: String,
     reasoning_content: String,
     tool_calls: Vec<crate::guard::ParsedToolCall>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    writing: WritingTime,
     /// The reply hit the length limit instead of ending by itself.
     cut_off: bool,
 }
@@ -1471,6 +1522,7 @@ where
     let mut partial_calls: HashMap<usize, PartialToolCall> = HashMap::new();
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
+    let mut writing = WritingTime::default();
 
     let mut decoder = crate::streaming::SseLines::default();
     let mut router = crate::streaming::TextRouter::default();
@@ -1511,6 +1563,9 @@ where
                 if let Some(c) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                     completion_tokens = c;
                 }
+            }
+            if let Some(reported) = WritingTime::reported(&val) {
+                writing = reported;
             }
 
             let Some(choice) = val
@@ -1617,6 +1672,7 @@ where
         tool_calls,
         prompt_tokens,
         completion_tokens,
+        writing,
         cut_off,
     })
 }
@@ -2047,6 +2103,56 @@ mod tests {
         assert_eq!(outcome.content, "Done.");
         let sizes = server.await.unwrap();
         assert!(sizes[0] > 10_000, "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn the_speed_of_an_answer_is_what_the_server_measured() {
+        const WORDS: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Helsinki\"}}]}\n\n";
+        for (last, expected) in [
+            (
+                r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8},"timings":{"predicted_n":8,"predicted_ms":400.0}}"#,
+                20.0,
+            ),
+            (
+                r#"{"choices":[],"usage":{"completion_tokens":27,"decoding_speed_tps":9.0}}"#,
+                9.0,
+            ),
+            (r#"{"choices":[],"usage":{"completion_tokens":8}}"#, 0.0),
+            (
+                r#"{"choices":[],"usage":{"completion_tokens":1},"timings":{"predicted_n":1,"predicted_ms":0.001}}"#,
+                0.0,
+            ),
+        ] {
+            let reply = format!("{WORDS}data: {last}\n\ndata: [DONE]\n\n");
+            let (port, server) = answer_once(reply.leak()).await;
+            let outcome = run_agent_turn(
+                TurnParams {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model_name: "lfm3-1.7b".into(),
+                    context_size: 8192,
+                    app_preset: AppPreset::Chat,
+                    custom_instructions: String::new(),
+                    workspace_root: None,
+                    auto_apply_edits: false,
+                    enable_thinking: false,
+                    history: vec![ChatTurnMessage::text("user", "Where?")],
+                    waiting_edits: vec![],
+                    mcp_config: McpConfigFile::default(),
+                    mcp_tools: vec![],
+                    max_steps: 1,
+                    api_key: None,
+                    accounts: Default::default(),
+                },
+                &mut HashSet::new(),
+                |_| {},
+                |_, _, _, _| async { ApprovalDecision::Deny },
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            let speed = outcome.tokens_per_sec;
+            assert!((speed - expected).abs() < 0.001, "{speed} for {last}");
+        }
     }
 
     /// A request that names a CSV used to lose the file tools unless it also

@@ -278,11 +278,16 @@ async fn main() -> Result<()> {
     .await?;
 
     println!("\n---");
+    let speed = if outcome.tokens_per_sec > 0.0 {
+        format!(" ({:.1} tok/s)", outcome.tokens_per_sec)
+    } else {
+        String::new()
+    };
     println!(
-        "tokens: {} prompt / {} completion ({:.1} tok/s), staged_edits: {}",
+        "tokens: {} prompt / {} completion{}, staged_edits: {}",
         outcome.prompt_tokens,
         outcome.completion_tokens,
-        outcome.tokens_per_sec,
+        speed,
         outcome.staged_edits.len()
     );
     Ok(())
