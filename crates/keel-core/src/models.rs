@@ -123,9 +123,11 @@ pub fn default_catalog() -> Vec<CatalogModel> {
             name: "Bonsai 2.5 · 27B".to_string(),
             repository: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF".to_string(),
             file_name: "Ternary-Bonsai-2.5-27B-Q2_0.gguf".to_string(),
-            revision: "main".to_string(),
-            bytes: 7_670_000_000,
-            sha256: None,
+            revision: "28a7093cc25bc151cc2b284c5570f12ce343fdcf".to_string(),
+            bytes: 7_673_194_848,
+            sha256: Some(
+                "84496171ca79d4d33fb45612a2afd8303ec494baf916281023b7dc9cb3b3b9fa".to_string(),
+            ),
             quantization: "Q2_0".to_string(),
             context_size: 32_768,
             tier: "desktop".to_string(),
@@ -1233,6 +1235,17 @@ mod tests {
         )
         .is_err());
         assert!(parse_huggingface_gguf_url("https://example.com/model.gguf").is_err());
+    }
+
+    #[test]
+    fn every_listed_model_is_one_exact_file() {
+        for model in default_catalog() {
+            assert!(
+                model.sha256.is_some_and(|sum| sum.len() == 64) && model.revision.len() == 40,
+                "{} can change after it was checked",
+                model.id
+            );
+        }
     }
 
     #[test]
