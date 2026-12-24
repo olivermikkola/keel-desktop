@@ -28,6 +28,7 @@ pub mod spreadsheets;
 pub mod sql_sandbox;
 pub mod thread_folder;
 pub mod tools;
+mod watched_folder;
 pub mod web_search;
 
 pub fn version() -> &'static str {

@@ -49,6 +49,7 @@ use crate::sessions::{
 };
 use crate::thread_folder;
 use crate::tools::{apply_staged_edit, StagedEdit, StagedEditStatus};
+use crate::watched_folder::{compute_watch_hash, OwnWork, WatchedFiles, WatchedState};
 
 pub const DEFAULT_MOBILE_HOST_PORT: u16 = 11488;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -63,7 +64,6 @@ const MAX_BUFFERED_EVENTS: usize = 2000;
 /// Recent accepted phone sends remembered so a retried POST cannot start a
 /// second turn or add the user message twice.
 const MAX_ACCEPTED_REQUESTS: usize = 32;
-const MAX_WATCH_ENTRIES: usize = 20_000;
 /// How long a job waits for an answer before it goes on without one.
 const ANSWER_WAIT_SECS: u64 = 12 * 60 * 60;
 const MAX_SCHEDULE_RUNS: usize = 20;
@@ -411,7 +411,6 @@ pub struct ScheduleOverview {
 /// The parts of a job that its turn needs.
 struct JobRun {
     run_id: String,
-    watch_hash: Option<String>,
     allow_web: bool,
     /// Started by the clock. A failed "Run now" is shown at once instead.
     may_retry: bool,
@@ -422,8 +421,9 @@ struct RunEnd {
     status: ScheduleRunStatus,
     error: Option<String>,
     summary: Option<String>,
-    watch_hash: Option<String>,
     unanswered: Option<String>,
+    /// It had used a tool, so it may have changed something.
+    used_tool: bool,
     /// Trying again cannot do anything twice.
     may_retry: bool,
 }
@@ -434,8 +434,8 @@ impl RunEnd {
             status,
             error: None,
             summary: None,
-            watch_hash: None,
             unanswered: None,
+            used_tool: false,
             may_retry: false,
         }
     }
@@ -748,6 +748,8 @@ pub struct MobileHostRuntime {
     schedules: Mutex<Vec<HostSchedule>>,
     schedule_dispatch: Mutex<()>,
     late_clock: std::sync::Mutex<LateClock>,
+    /// What the watched folder held when a run started, by run.
+    watched: std::sync::Mutex<HashMap<String, WatchedFiles>>,
     answer_wait_secs: std::sync::atomic::AtomicU64,
     /// `~/Keel`: where phone Work/Code chats go when the Desktop has no recent folder.
     fallback_folder: std::sync::Mutex<Option<PathBuf>>,
@@ -1204,104 +1206,6 @@ fn save_schedules_to_disk(data_dir: &Path, items: &[HostSchedule]) -> Result<()>
     Ok(())
 }
 
-/// Zero-token change detector: hashes relative file paths, sizes, and mtimes under `path`.
-/// If the hash matches the previous run, a scheduled 24/7 job skips waking the local LLM.
-pub fn compute_watch_hash(path: &Path) -> Result<String> {
-    watch_hash_without(path, &HashMap::new())
-}
-
-/// As [`compute_watch_hash`], leaving out files that are still exactly as the
-/// job itself saved them (`own`: SHA-256 by path). Otherwise its own report
-/// would start it again.
-fn watch_hash_without(path: &Path, own: &HashMap<String, String>) -> Result<String> {
-    let meta = std::fs::metadata(path).context("watch path does not exist")?;
-    let mut entries: Vec<(String, u64, u64)> = Vec::new();
-    if meta.is_file() {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        entries.push((".".to_string(), meta.len(), mtime));
-    } else {
-        fn walk(
-            root: &Path,
-            dir: &Path,
-            depth: usize,
-            own: &HashMap<String, String>,
-            out: &mut Vec<(String, u64, u64)>,
-        ) -> Result<()> {
-            if depth > 4 {
-                return Ok(());
-            }
-            let Ok(read) = std::fs::read_dir(dir) else {
-                return Ok(());
-            };
-            for item in read.flatten() {
-                // Watching only a part would miss new files without a word.
-                if out.len() >= MAX_WATCH_ENTRIES {
-                    bail!(
-                        "the folder has more than {MAX_WATCH_ENTRIES} files; choose a smaller one"
-                    );
-                }
-                let p = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                if matches!(
-                    name.as_str(),
-                    ".git" | "target" | "node_modules" | ".build" | ".DS_Store"
-                ) {
-                    continue;
-                }
-                // Office programs leave these while a file is open, and
-                // browsers while one is still coming.
-                if name.starts_with("~$")
-                    || name.starts_with(".~lock.")
-                    || name.ends_with(".crdownload")
-                    || name.ends_with(".part")
-                {
-                    continue;
-                }
-                let Ok(m) = item.metadata() else { continue };
-                if m.is_dir() {
-                    walk(root, &p, depth + 1, own, out)?;
-                } else if m.is_file() {
-                    let rel = p
-                        .strip_prefix(root)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .into_owned();
-                    let is_own = own.get(&rel.replace('\\', "/")).is_some_and(|saved| {
-                        std::fs::read(&p).is_ok_and(|now| crate::tools::file_sha256(&now) == *saved)
-                    });
-                    if is_own {
-                        continue;
-                    }
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    out.push((rel, m.len(), mtime));
-                }
-            }
-            Ok(())
-        }
-        walk(path, path, 0, own, &mut entries)?;
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hasher = Sha256::new();
-    for (rel, len, mtime) in entries {
-        hasher.update(rel.as_bytes());
-        hasher.update(b":");
-        hasher.update(len.to_le_bytes());
-        hasher.update(mtime.to_le_bytes());
-        hasher.update(b"\n");
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 impl MobileHostRuntime {
     pub fn new(
         data_dir: PathBuf,
@@ -1337,6 +1241,7 @@ impl MobileHostRuntime {
             schedules: Mutex::new(schedules),
             schedule_dispatch: Mutex::new(()),
             late_clock: std::sync::Mutex::new(LateClock::new(now)),
+            watched: Default::default(),
             answer_wait_secs: ANSWER_WAIT_SECS.into(),
             fallback_folder: std::sync::Mutex::new(
                 dirs::home_dir().map(|home| thread_folder::fallback_folder(&home)),
@@ -1706,14 +1611,9 @@ impl MobileHostRuntime {
         job: Option<JobRun>,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
-        let (schedule_run_id, watch_hash, web_allowed_by_job, may_retry) = match job {
-            Some(job) => (
-                Some(job.run_id),
-                job.watch_hash,
-                job.allow_web,
-                job.may_retry,
-            ),
-            None => (None, None, false, false),
+        let (schedule_run_id, web_allowed_by_job, may_retry) = match job {
+            Some(job) => (Some(job.run_id), job.allow_web, job.may_retry),
+            None => (None, false, false),
         };
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
@@ -2201,7 +2101,7 @@ impl MobileHostRuntime {
                     status,
                     error,
                     summary,
-                    watch_hash,
+                    used_tool: st.used_tool,
                     unanswered: st.unanswered.take(),
                     // Without a folder a job only reads, so it can start over.
                     may_retry: may_retry && retry_helps && !(has_folder && st.used_tool),
@@ -2567,12 +2467,14 @@ impl MobileHostRuntime {
         let removed = updated.len() != guard.len();
         if removed {
             save_schedules_to_disk(&self.data_dir, &updated)?;
+            WatchedState::remove(&self.data_dir, id);
             *guard = updated;
         }
         Ok(removed)
     }
 
     async fn finish_schedule_run(&self, id: &str, end: RunEnd) -> Result<()> {
+        let watched = self.lock_watched().remove(id);
         let mut guard = self.schedules.lock().await;
         let mut updated = guard.clone();
         let Some((schedule, index)) = updated.iter_mut().find_map(|schedule| {
@@ -2594,8 +2496,20 @@ impl MobileHostRuntime {
         let attempts = run.attempts;
         if index == 0 {
             schedule.last_status = end.status.label().to_string();
-            if end.status == ScheduleRunStatus::Done && end.watch_hash.is_some() {
-                schedule.last_watch_hash = end.watch_hash;
+            // Starting over for the same files could do something twice, and a
+            // stopped job must not come back by itself. A job that never got
+            // going has not dealt with the files yet.
+            let dealt_with = end.used_tool
+                || matches!(
+                    end.status,
+                    ScheduleRunStatus::Done | ScheduleRunStatus::Stopped
+                );
+            if let Some(files) = watched.filter(|_| dealt_with) {
+                let state = WatchedState::new(files);
+                if let Err(error) = state.save(&self.data_dir, &schedule.id) {
+                    eprintln!("Could not save the state of a watched folder: {error}");
+                }
+                schedule.last_watch_hash = Some(state.hash);
             }
             // Paused while it ran: leave it. A job that runs once is always
             // switched off by now.
@@ -2615,21 +2529,27 @@ impl MobileHostRuntime {
         saved
     }
 
-    /// Files the job's chat saved in its folder: SHA-256 by path.
-    fn own_files(&self, schedule: &HostSchedule) -> HashMap<String, String> {
-        schedule
+    /// Whether someone other than the job changed its folder since it last
+    /// dealt with it.
+    fn folder_changed(&self, schedule: &HostSchedule, root: &Path, now: &WatchedFiles) -> bool {
+        let Some(last) = schedule.last_watch_hash.as_ref() else {
+            return true;
+        };
+        let own = schedule
             .last_thread_id
             .as_deref()
             .and_then(|id| load_session(&self.data_dir, id).ok())
-            .map(|session| {
-                session
-                    .staged_edits
-                    .into_iter()
-                    .filter(|edit| edit.status == StagedEditStatus::Applied)
-                    .filter_map(|edit| Some((edit.path.replace('\\', "/"), edit.saved_sha256?)))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map(|session| OwnWork::from_edits(session.staged_edits))
+            .unwrap_or_default();
+        match WatchedState::load(&self.data_dir, &schedule.id).filter(|state| state.hash == *last) {
+            Some(state) => own.others_changed(root, &state.files, now),
+            // Saved by an older version, or nothing has run yet.
+            None => own.others_changed_since_hash(root, last, now),
+        }
+    }
+
+    fn lock_watched(&self) -> std::sync::MutexGuard<'_, HashMap<String, WatchedFiles>> {
+        self.watched.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Starts a job. `on_schedule` starts it only when it is due, and not when
@@ -2657,20 +2577,20 @@ impl MobileHostRuntime {
         }
         let planned = sched.enabled && sched.next_run_at <= now;
         let retry = on_schedule && !planned;
-        let watched = sched
-            .watch_path
-            .as_deref()
-            .filter(|_| on_schedule)
-            .map(|path| watch_hash_without(Path::new(path), &self.own_files(&sched)));
-        let (status, watch_hash, problem) = match watched {
-            Some(Err(error)) => {
+        let watch_path = sched.watch_path.as_deref().map(Path::new);
+        let watched = watch_path.map(|path| (path, crate::watched_folder::look(path)));
+        let (status, files, problem) = match watched {
+            // "Run now" does not depend on a change, but it counts as dealing
+            // with what is there.
+            Some((_, files)) if !on_schedule => (ScheduleRunStatus::Running, files.ok(), None),
+            Some((_, Err(error))) => {
                 let problem = format!("Keelbot could not look in the folder it watches: {error}.");
                 (ScheduleRunStatus::Error, None, Some(problem))
             }
-            Some(Ok(hash)) if Some(&hash) == sched.last_watch_hash.as_ref() => {
-                (ScheduleRunStatus::SkippedUnchanged, Some(hash), None)
+            Some((path, Ok(files))) if !self.folder_changed(&sched, path, &files) => {
+                (ScheduleRunStatus::SkippedUnchanged, None, None)
             }
-            Some(Ok(hash)) => (ScheduleRunStatus::Running, Some(hash), None),
+            Some((_, Ok(files))) => (ScheduleRunStatus::Running, Some(files), None),
             None => (ScheduleRunStatus::Running, None, None),
         };
         let starts = status == ScheduleRunStatus::Running;
@@ -2740,9 +2660,11 @@ impl MobileHostRuntime {
         if !starts {
             return Ok(status.label().to_string());
         }
+        if let Some(files) = files {
+            self.lock_watched().insert(run_id.clone(), files);
+        }
         let run = JobRun {
             run_id: run_id.clone(),
-            watch_hash,
             allow_web: sched.allow_web,
             may_retry: on_schedule,
         };
@@ -4660,6 +4582,56 @@ mod tests {
                 .unwrap();
             assert_eq!(answer.await.unwrap(), expected, "{tool}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_watching_job_does_not_repeat_what_it_already_dealt_with() {
+        let dir = temp_dir("job_watch_own");
+        let folder = dir.join("inbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("table.csv"), "name,sum\n").unwrap();
+        let add_row = calls(
+            "propose_edit",
+            json!({ "path": "table.csv", "target": "name,sum\n", "replacement": "name,sum\nKone,5\n" }),
+        );
+        // First run: changes a file that was there. Second run: uses a tool and fails.
+        let look = calls("list_files", json!({}));
+        let script = vec![add_row, says("Added a row."), look, None];
+        let (host, asked) = job_host(&dir, script).await;
+        host.config.lock().await.auto_apply_edits = true;
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        host.create_schedule(job(json!({
+            "name": "Inbox", "prompt": "Add new rows", "app_preset": "general",
+            "workspace_path": folder, "watch_path": folder,
+            "interval_minutes": 5, "next_run_at": 1
+        })))
+        .await
+        .unwrap();
+        host.run_due_schedules_once().await;
+        let first = wait_until_done(&host, 1).await;
+        assert_eq!(first.runs[0].status, ScheduleRunStatus::Done);
+        let table = || std::fs::read_to_string(folder.join("table.csv")).unwrap();
+        assert_eq!(table(), "name,sum\nKone,5\n");
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        let quiet = wait_until_done(&host, 2).await;
+        assert_eq!(quiet.runs[0].status, ScheduleRunStatus::SkippedUnchanged);
+        assert_eq!(asked(), 2, "its own row did not start it again");
+
+        std::fs::write(folder.join("new.txt"), "new").unwrap();
+        make_due(&host, false).await;
+        host.run_due_schedules_once().await;
+        let failed = wait_until_done(&host, 3).await;
+        assert_eq!(failed.runs[0].status, ScheduleRunStatus::Error);
+        assert_eq!(failed.retry_at, None);
+        for _ in 0..2 {
+            make_due(&host, false).await;
+            host.run_due_schedules_once().await;
+        }
+        let after = wait_until_done(&host, 4).await;
+        assert_eq!(after.runs[0].status, ScheduleRunStatus::SkippedUnchanged);
+        assert_eq!(asked(), 4, "it had used a tool, so it does not start over");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
