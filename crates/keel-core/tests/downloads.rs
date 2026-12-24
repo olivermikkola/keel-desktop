@@ -159,3 +159,38 @@ fn runtime_archive_rejects_path_traversal() {
     assert!(!root.join("escape").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn a_lost_connection_continues_by_itself() {
+    let root = std::env::temp_dir().join(format!("keel_lost_{}", uuid::Uuid::new_v4()));
+    let destination = root.join("model.gguf");
+    let full = b"GGUF first half, second half".to_vec();
+    let digest = hex::encode(Sha256::digest(&full));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/model", listener.local_addr().unwrap());
+    let body = full.clone();
+    let server = tokio::spawn(async move {
+        let mut request = [0; 8192];
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert_ne!(first.read(&mut request).await.unwrap(), 0);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        first.write_all(head.as_bytes()).await.unwrap();
+        first.write_all(&body[..16]).await.unwrap();
+        first.shutdown().await.unwrap();
+
+        let (mut second, _) = listener.accept().await.unwrap();
+        let n = second.read(&mut request).await.unwrap();
+        let asked = String::from_utf8_lossy(&request[..n]).to_lowercase();
+        assert!(asked.contains("range: bytes=16-"), "{asked}");
+        let (size, rest) = (body.len(), &body[16..]);
+        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 16-{}/{size}\r\nConnection: close\r\n\r\n", rest.len(), size - 1);
+        second.write_all(head.as_bytes()).await.unwrap();
+        second.write_all(rest).await.unwrap();
+    });
+    download_gguf(&url, &destination, Some(&digest), "test", |_| {})
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), full);
+    std::fs::remove_dir_all(root).unwrap();
+}

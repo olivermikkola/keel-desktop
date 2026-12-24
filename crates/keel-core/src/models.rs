@@ -656,7 +656,11 @@ async fn until_paused<T>(
     }
 }
 
+/// Lost connections in a row, without a single new byte, before a download gives up.
+const MAX_LOST_CONNECTIONS: u32 = 5;
+
 /// Pause network waits while finishing any in-flight disk write before returning.
+/// A lost connection continues by itself when the file can be checked at the end.
 pub async fn download_with_pause<F>(
     url: &str,
     dest_path: &Path,
@@ -664,6 +668,54 @@ pub async fn download_with_pause<F>(
     model_id: &str,
     mut pause: Option<&mut watch::Receiver<bool>>,
     mut on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(DownloadProgress),
+{
+    let part_path = partial_download_path(dest_path);
+    let mut lost = 0;
+    loop {
+        let had = std::fs::metadata(&part_path).map_or(0, |m| m.len());
+        let error = match download_once(
+            url,
+            dest_path,
+            expected_sha256,
+            model_id,
+            &mut pause,
+            &mut on_progress,
+        )
+        .await
+        {
+            Err(error) if expected_sha256.is_some() && is_lost_connection(&error) => error,
+            other => return other,
+        };
+        let has = std::fs::metadata(&part_path).map_or(0, |m| m.len());
+        if has == 0 {
+            // It never started, so there is probably no internet at all.
+            return Err(error);
+        }
+        lost = if has > had { 1 } else { lost + 1 };
+        if lost >= MAX_LOST_CONNECTIONS {
+            return Err(error);
+        }
+        let wait = std::time::Duration::from_secs(1 << lost);
+        until_paused(&mut pause, tokio::time::sleep(wait)).await?;
+    }
+}
+
+fn is_lost_connection(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|error| !error.is_status() && !error.is_builder())
+}
+
+async fn download_once<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: Option<&str>,
+    model_id: &str,
+    pause: &mut Option<&mut watch::Receiver<bool>>,
+    on_progress: &mut F,
 ) -> Result<u64>
 where
     F: FnMut(DownloadProgress),
@@ -676,8 +728,8 @@ where
     let client = reqwest::Client::builder()
         .user_agent(format!("keel-desktop/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
+        // No limit on the whole download: a large model takes hours on a slow line.
         .read_timeout(std::time::Duration::from_secs(120))
-        .timeout(std::time::Duration::from_secs(3600))
         .build()?;
     // Only immutable, checksummed downloads may resume a partial file.
     let partial = if expected_sha256.is_some() {
@@ -689,9 +741,9 @@ where
     if partial > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={partial}-"));
     }
-    let mut resp = until_paused(&mut pause, request.send()).await??;
+    let mut resp = until_paused(pause, request.send()).await??;
     if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        resp = until_paused(&mut pause, client.get(url).send()).await??;
+        resp = until_paused(pause, client.get(url).send()).await??;
     }
     let resp = resp.error_for_status()?;
     let resume = partial > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -712,7 +764,7 @@ where
         let mut previous = fs::File::open(&part_path).await?;
         let mut buffer = vec![0u8; 1024 * 1024];
         loop {
-            let n = until_paused(&mut pause, previous.read(&mut buffer)).await??;
+            let n = until_paused(pause, previous.read(&mut buffer)).await??;
             if n == 0 {
                 break;
             }
@@ -737,7 +789,7 @@ where
     });
 
     loop {
-        let chunk = match until_paused(&mut pause, stream.next()).await {
+        let chunk = match until_paused(pause, stream.next()).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(paused) => {
@@ -745,7 +797,13 @@ where
                 return Err(paused);
             }
         };
-        let bytes = chunk?;
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                file.flush().await?;
+                return Err(error.into());
+            }
+        };
         file.write_all(&bytes).await?;
         hasher.update(&bytes);
         downloaded += bytes.len() as u64;
