@@ -166,7 +166,7 @@ use crate::tools::{
     read_workspace_file_or_draft, run_shell_command, search_workspace_files_in,
     validate_workspace_root, waiting_draft, StagedEdit, StagedEditKind,
 };
-use crate::web_search::{read_url, validate_public_url, web_search};
+use crate::web_search::{read_url, search_service, validate_public_url, web_search};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointUnreachable {
@@ -979,9 +979,14 @@ where
                 .get("query")
                 .and_then(|v| v.as_str())
                 .context("Missing `query`")?;
+            let data_dir = crate::sessions::default_data_dir();
+            let service = search_service(&data_dir)?;
             if !always_allowed.contains("web_search") {
                 let req_id = uuid::Uuid::new_v4().to_string();
-                let summary = format!("Search the web for: `{query}`");
+                let summary = format!(
+                    "Search the web for: `{query}`. The search goes to {}.",
+                    service.destination()
+                );
                 emit(AgentEvent::ApprovalRequired {
                     id: req_id.clone(),
                     tool: "web_search".to_string(),
@@ -998,7 +1003,7 @@ where
                     }
                 }
             }
-            Ok((web_search(query).await?, None))
+            Ok((web_search(&data_dir, service, query).await?, None))
         }
         "read_url" => {
             let raw_url = args
