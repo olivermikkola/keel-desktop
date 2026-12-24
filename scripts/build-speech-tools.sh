@@ -77,7 +77,7 @@ TXT
 tar czf "$work/keel-speech-$platform.tar.gz" -C "$work" keel-speech
 if [ "$platform" = linux-x86_64 ]; then
   cp "${BASH_SOURCE[0]}" "$work/build-speech-tools.sh"
-  tar czf "$work/keel-speech-source.tar.gz" --exclude=.git --exclude=piper/libpiper/lib -C "$work" build-speech-tools.sh \
+  tar czf "$work/keel-speech-source.tar.gz" --exclude=.git --exclude=piper/libpiper/lib --exclude=piper/libpiper/download -C "$work" build-speech-tools.sh \
     piper -C "$work/piper-build/espeak_ng/src" espeak_ng_external -C "$work/piper-build/open_jtalk/src" openjtalk_external
 fi
 ls -l "$work"/keel-speech-*.tar.gz
