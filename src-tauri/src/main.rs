@@ -237,6 +237,9 @@ fn main() {
     }
 
     let ui_smoke = cli_args.iter().any(|a| a == "--ui-smoke-test");
+    if !ui_smoke {
+        keel_core::sessions::keep_folders_private();
+    }
     let setup_request = (!ui_smoke).then(|| setup_request_arg(&cli_args)).flatten();
     let initial_workspace = if ui_smoke {
         None
