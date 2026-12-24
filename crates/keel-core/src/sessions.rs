@@ -22,6 +22,8 @@ pub struct DesktopConfig {
     pub external_base_url: Option<String>,
     pub external_model_name: Option<String>,
     pub llama_server_path: Option<String>,
+    /// Only read from older settings files: `load_config` moves it into `personal_context`.
+    #[serde(default)]
     pub custom_instructions: String,
     pub auto_apply_edits: bool,
     pub harness_mode: String,
@@ -356,7 +358,19 @@ pub fn load_config(config_dir: &Path) -> DesktopConfig {
         Err(_) => DesktopConfig::default(),
     };
     migrate_selected_model(&mut cfg);
+    join_memories(&mut cfg);
     cfg
+}
+
+/// Settings once had its own text beside the sidebar's Memory. Now there is only Memory.
+fn join_memories(cfg: &mut DesktopConfig) {
+    let from_settings = std::mem::take(&mut cfg.custom_instructions);
+    let from_settings = from_settings.trim();
+    let memory = cfg.personal_context.trim();
+    if from_settings.is_empty() || memory.contains(from_settings) {
+        return;
+    }
+    cfg.personal_context = format!("{from_settings}\n{memory}").trim().to_string();
 }
 
 /// Read a settings file one setting at a time, so a missing or damaged setting
@@ -805,12 +819,12 @@ mod tests {
     fn round_trips_config_and_sessions() {
         let dir = std::env::temp_dir().join(format!("keel_sess_test_{}", uuid::Uuid::new_v4()));
         let cfg = DesktopConfig {
-            custom_instructions: "Be concise.".to_string(),
+            personal_context: "Be concise.".to_string(),
             ..Default::default()
         };
         save_config(&dir, &cfg).unwrap();
         let loaded = load_config(&dir);
-        assert_eq!(loaded.custom_instructions, "Be concise.");
+        assert_eq!(loaded.personal_context, "Be concise.");
 
         let sess = ChatSession {
             id: "s1".to_string(),
@@ -984,6 +998,35 @@ mod tests {
             Some("/kept/llama-server")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_text_from_settings_moves_into_memory_once() {
+        let dir = std::env::temp_dir().join(format!("keel_cfg_memory_{}", uuid::Uuid::new_v4()));
+        for (settings, memory, joined) in [
+            ("Answer in Finnish.\n", "", "Answer in Finnish."),
+            ("", "I am vegetarian.", "I am vegetarian."),
+            (
+                "Answer in Finnish.",
+                "I am vegetarian.",
+                "Answer in Finnish.\nI am vegetarian.",
+            ),
+            ("I am vegetarian.", "I am vegetarian.", "I am vegetarian."),
+        ] {
+            let old = DesktopConfig {
+                custom_instructions: settings.into(),
+                personal_context: memory.into(),
+                ..Default::default()
+            };
+            save_config(&dir, &old).unwrap();
+            for _ in 0..2 {
+                let loaded = load_config(&dir);
+                assert_eq!(loaded.personal_context, joined);
+                assert!(loaded.custom_instructions.is_empty());
+                save_config(&dir, &loaded).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

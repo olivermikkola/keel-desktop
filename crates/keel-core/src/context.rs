@@ -5,7 +5,7 @@ use crate::sessions::{ChatSession, DesktopConfig};
 use crate::tools::{StagedEdit, StagedEditKind, StagedEditStatus};
 
 pub fn instructions(config: &DesktopConfig, project: Option<&Project>) -> String {
-    let mut parts = vec![config.custom_instructions.clone()];
+    let mut parts = vec![];
     if !config.personal_context.trim().is_empty() {
         parts.push(format!(
             "Preferences explicitly saved by the user (do not invent additional memories):\n{}",
@@ -283,7 +283,6 @@ pub fn history_for_turn_with_vision(
         .map(|m| m.content.len())
         .unwrap_or(0);
     let instruction_chars = config.personal_context.len() * 2
-        + config.custom_instructions.len()
         + project.map(|p| p.instructions.len()).unwrap_or(0)
         + query_chars;
     let available = context_size
@@ -322,7 +321,7 @@ pub fn remember_requested(config: &mut DesktopConfig, prompt: &str) -> anyhow::R
         return Ok(false);
     }
     if fact.chars().count() > 1000 {
-        anyhow::bail!("That preference is too long. Add a shorter version in Saved preferences.");
+        anyhow::bail!("That preference is too long. Add a shorter version in Memory.");
     }
     if config
         .personal_context
@@ -337,9 +336,7 @@ pub fn remember_requested(config: &mut DesktopConfig, prompt: &str) -> anyhow::R
         format!("{}\n{}", config.personal_context.trim(), fact)
     };
     if next.chars().count() > 4000 {
-        anyhow::bail!(
-            "Saved preferences are full. Edit them in the sidebar before adding another."
-        );
+        anyhow::bail!("Memory is full. Edit it in the sidebar before adding more.");
     }
     config.personal_context = next;
     Ok(true)

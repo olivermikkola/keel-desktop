@@ -1116,9 +1116,10 @@ async def main(port):
         assert await page.evaluate("document.documentElement.dataset.tone === 'ink'")
         # Text typed just before closing is still saved.
         await page.locator('[data-settings-tab="ai"]').click()
-        await page.locator('#cust-inst').fill('Answer in short sentences.')
+        await page.locator('.settings-panel').get_by_text('Advanced', exact=True).first.click()
+        await page.locator('#cust-llama').fill('/opt/my-engine')
         await page.locator('#modal-close-btn').click()
-        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_customize_settings' && c.args.update.custom_instructions==='Answer in short sentences.')")
+        await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_customize_settings' && c.args.update.llama_server_path==='/opt/my-engine')")
         await page.locator('#open-customize-btn').click()
         # Downloaded weights need a runner. Registering one enables the native contract.
         await page.locator('[data-settings-tab="voice"]').click()
@@ -1190,6 +1191,12 @@ async def main(port):
         await page.locator('#personal-context').fill('I am vegetarian and prefer concise answers.')
         await page.locator('#memory-save').click()
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='save_personal_context'&&c.args.text.includes('vegetarian'))")
+        # Settings opens the same Memory, not a second one.
+        await page.locator('#open-customize-btn').click()
+        await page.locator('[data-settings-tab="ai"]').click()
+        await page.locator('#cust-memory').click()
+        assert await page.locator('#personal-context').input_value() == 'I am vegetarian and prefer concise answers.'
+        await page.locator('#modal-close-btn').click()
         # Project instructions and documents have a persistent, editable home.
         await page.locator('#new-project-btn').click()
         await page.locator('#project-name').fill('Harbor')
@@ -1261,7 +1268,7 @@ async def main(port):
         assert await page.locator('#viewer-pane').is_visible()
         await page.locator('#prompt-input').fill('Inspect this repository')
         await page.evaluate("window.__test.emit('keel://preference-saved', {})")
-        await page.locator('#global-notice').get_by_text('Saved to preferences.', exact=False).wait_for()
+        await page.locator('#global-notice').get_by_text('Saved to Memory.', exact=False).wait_for()
         toast_box = await page.locator('#global-notice').bounding_box()
         send_box = await page.locator('#send-btn').bounding_box()
         assert toast_box['y'] + toast_box['height'] < send_box['y']

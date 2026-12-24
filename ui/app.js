@@ -618,7 +618,7 @@ async function init() {
   applyAppearance(appState.appearance);
 
   if (events) {
-    await events.listen("keel://preference-saved", () => showToast("Saved to preferences. You can edit or remove it in the sidebar."));
+    await events.listen("keel://preference-saved", () => showToast("Saved to Memory. You can edit or remove it in the sidebar."));
     await events.listen("keel://setup-stage", (event) => welcome.stage(event.payload));
     await events.listen("keel://model-fallback", (event) => {
       const p = event.payload;
@@ -4563,12 +4563,13 @@ function openCustomizeModal({ section = "general" } = {}) {
       panel.appendChild(el);
       return el;
     };
-    const instructionsCard = makeCard(panels.ai, `
-      <label for="cust-inst"><strong>Things Keel should always know</strong></label>
-      <p class="muted">For example your name, your language, or how you like answers.</p>
-      <textarea id="cust-inst" class="textarea-field" rows="3">${escapeHtml(b.config.custom_instructions)}</textarea>
+    const memoryCard = makeCard(panels.ai, `
+      <strong>Memory</strong>
+      <p class="muted">What Keel should always know. For example your name, your language, or how you like answers.</p>
+      <div class="row"><button id="cust-memory" type="button" class="btn btn-sm">Open Memory</button></div>
     `);
-    panels.ai.prepend(instructionsCard);
+    memoryCard.querySelector("#cust-memory").onclick = () => everyday.preferences();
+    panels.ai.prepend(memoryCard);
     makeCard(panels.ai, `
       <details class="advanced-drawer">
         <summary class="import-gguf-toggle">Advanced</summary>
@@ -4938,7 +4939,6 @@ function openCustomizeModal({ section = "general" } = {}) {
     const field = (id) => body.querySelector(id);
     autosave = createAutosave(
       () => ({
-        custom_instructions: field("#cust-inst").value,
         auto_apply_edits: field("#cust-auto").checked,
         harness_mode: field("#cust-harness").value,
         llama_server_path: field("#cust-llama").value || null,
@@ -4957,7 +4957,7 @@ function openCustomizeModal({ section = "general" } = {}) {
         }
       },
     );
-    for (const id of ["#cust-inst", "#cust-auto", "#cust-harness", "#cust-llama", "#cust-ctx", "#cust-profile"]) {
+    for (const id of ["#cust-auto", "#cust-harness", "#cust-llama", "#cust-ctx", "#cust-profile"]) {
       field(id).addEventListener("input", () => autosave.schedule());
     }
   });

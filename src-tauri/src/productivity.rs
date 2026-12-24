@@ -252,7 +252,7 @@ pub async fn fork_thread(
 #[tauri::command]
 pub async fn save_personal_context(state: State<'_, AppState>, text: String) -> Result<(), String> {
     if text.chars().count() > 4000 {
-        return Err("Keep saved preferences under 4000 characters".into());
+        return Err("Keep Memory under 4000 characters".into());
     }
     let mut cfg = state.config.lock().await;
     cfg.personal_context = text;

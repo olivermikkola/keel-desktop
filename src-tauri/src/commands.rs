@@ -2712,7 +2712,6 @@ pub async fn apply_all_staged_edits(
 
 #[derive(Debug, Deserialize)]
 pub struct CustomizeUpdate {
-    pub custom_instructions: String,
     pub auto_apply_edits: bool,
     pub harness_mode: String,
     pub llama_server_path: Option<String>,
@@ -2743,7 +2742,6 @@ pub async fn save_customize_settings(
     update: CustomizeUpdate,
 ) -> Result<DesktopConfig, String> {
     let mut cfg = state.config.lock().await;
-    cfg.custom_instructions = update.custom_instructions;
     cfg.auto_apply_edits = update.auto_apply_edits;
     // Settings saves on every change, so only an actual engine choice pins it.
     if cfg.harness_mode != update.harness_mode {
