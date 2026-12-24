@@ -658,6 +658,8 @@ fn main() {
             commands::pictures_status,
             commands::install_pictures,
             commands::remove_pictures,
+            commands::install_videos,
+            commands::remove_videos,
             commands::remove_voice,
             commands::transcribe_voice,
             commands::speak_reply,

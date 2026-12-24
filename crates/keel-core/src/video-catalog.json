@@ -1,0 +1,23 @@
+{
+  "programs": {
+    "macos-aarch64": {
+      "name": "ffmpeg-macos-aarch64.zip",
+      "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip",
+      "sha256": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+      "bytes": 28623086
+    },
+    "macos-x86_64": {
+      "name": "ffmpeg-macos-x86_64.zip",
+      "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip",
+      "sha256": "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
+      "bytes": 34064287
+    },
+    "windows-x86_64": {
+      "name": "ffmpeg-windows-x86_64.zip",
+      "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+      "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+      "bytes": 119467219
+    }
+  },
+  "models": []
+}

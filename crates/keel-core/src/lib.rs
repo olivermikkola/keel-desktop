@@ -55,6 +55,7 @@ pub mod lan_host;
 pub mod publish;
 pub mod updates;
 pub mod video;
+pub mod video_setup;
 pub mod voice;
 pub mod voice_setup;
 pub mod workbook_edit;

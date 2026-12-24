@@ -55,7 +55,9 @@ The order of work towards 1.0 is in [the 1.0 roadmap](roadmap-1.0.md).
 4. **Video:** short-video rendering runs locally through FFmpeg when it is installed. The studio checks for the tool when it opens, shows the platform install command, and keeps rendering disabled until FFmpeg is detected; it does not install the runtime itself.
 5. **Explicit remote providers:** opt-in endpoint/auth configuration with a stored key, clear location labels, an explicit cost line (billed by the provider on your own key — Keel does not see or track spending), and a timed **Test connection** that reports what the server offers are in place.
 
-System RAM and GPU/VRAM detection inform model sizing and pack scheduling; keep-alive holds the chosen model between messages, using the graphics-or-processor choice from Settings. FFmpeg, and an image server if you choose one, stay user-managed.
+System RAM and GPU/VRAM detection inform model sizing and pack scheduling; keep-alive holds the chosen model between messages, using the graphics-or-processor choice from Settings. An image server, if you choose one, stays user-managed.
+
+Short Videos needs FFmpeg. Keel uses the one on the computer when there is one. Otherwise **Set up short videos** downloads FFmpeg 9.1 (GPL 3, with a pinned address and checksum): on a Mac with macOS 12 or newer 27 to 33 MB from [Martin Riedl's builds](https://ffmpeg.martin-riedl.de), on Windows 114 MB from [Gyan's builds](https://www.gyan.dev/ffmpeg/builds/). Keel runs it as a separate program and does not contain it. On Linux it has to be installed with the system's own tools, because no checked build may be passed on yet.
 
 ## Verification
 

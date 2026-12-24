@@ -1,5 +1,5 @@
 import { escapeHtml } from "./markdown.js";
-import { shortPath } from "./state.js";
+import { formatBytes, shortPath } from "./state.js";
 
 export const VIDEO_ASPECT_RATIOS = [
   { id: "9:16", label: "Vertical — Phone / Reels / TikTok (9:16)" },
@@ -152,10 +152,12 @@ export function canRenderVideo({ workspace, running = false, busy = false, scene
   return !missingVideoStep({ workspace, scenes }) && !running && !busy && Boolean(ffmpeg);
 }
 
-export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, selectFolder, openSettings, refresh, notice }) {
+export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, selectFolder, openSettings, refresh, notice, getDownload = () => null }) {
   const state = {
     jobs: [],
     ffmpeg: null,
+    keel: null,
+    installing: false,
     outputPath: "",
     title: "",
     about: "",
@@ -183,6 +185,46 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
     return state.outputPath.trim() || videoFileName(state.title.trim() || state.about.trim());
   }
 
+  /** Nothing when FFmpeg is there; otherwise one button, or how to install it. */
+  function setupHtml() {
+    if (state.installing) {
+      const last = getDownload("videos");
+      const pct = last?.total_bytes ? Math.round((last.downloaded_bytes / last.total_bytes) * 100) : 0;
+      return `<div class="picture-setup"><div class="row" style="gap:10px;align-items:center">
+          <span class="grow" role="status">Setting up short videos · <span id="dl-prog-videos" class="muted">${last ? `${formatBytes(last.downloaded_bytes)} (${pct}%)` : "Starting…"}</span></span>
+          <button type="button" class="btn btn-sm btn-ghost" id="videos-cancel">Cancel</button>
+        </div>
+        <div class="model-dl-track"><div id="dl-bar-videos" class="model-dl-fill" style="width:${pct}%"></div></div></div>`;
+    }
+    if (state.keel?.installed) {
+      return '<button type="button" id="videos-remove" class="btn btn-ghost btn-sm">Remove the video program from this computer</button>';
+    }
+    if (state.ffmpeg) return "";
+    if (state.keel?.available) {
+      return `<div class="picture-setup"><p>Keel needs the free program FFmpeg to make videos. One download, and it works without the internet after that.</p>
+        <button type="button" id="videos-install" class="btn btn-primary">Set up short videos (${formatBytes(state.keel.bytes)})</button></div>`;
+    }
+    return `<div class="picture-setup" role="status"><p>Keel needs the free program FFmpeg to make videos. Install it with one of these commands in a terminal:</p>
+      <p class="mono" style="margin:0 0 6px">Ubuntu: sudo apt install ffmpeg<br>Fedora (with RPM Fusion): sudo dnf install ffmpeg</p>
+      <button type="button" id="video-recheck" class="btn btn-sm">Check again</button></div>`;
+  }
+
+  async function installVideos(host) {
+    if (state.installing) return;
+    state.installing = true;
+    renderInto(host);
+    try {
+      const status = await invoke("install_videos");
+      notice?.(status.installed ? "Short videos are ready." : "Stopped. Setting it up again continues where it left off.");
+    } catch (error) {
+      notice?.(String(error));
+    } finally {
+      state.installing = false;
+      // The page may have been closed and opened again meanwhile.
+      await reload(document.getElementById("video-studio-host"));
+    }
+  }
+
   function renderInto(host) {
     if (!host) return;
     const workspace = getWorkspace();
@@ -197,12 +239,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
         <section class="image-controls card">
           <div class="row"><h2>Short Videos</h2><span class="capability-badge">${state.ffmpeg ? "Ready" : "Needs video tool"}</span></div>
           <p class="muted">Turn photos or short clips into a narrated video with gentle movement, bold on-screen captions, and optional background music. Everything runs privately on your computer.</p>
-          ${state.ffmpeg ? "" : `<div class="card" role="status" style="border-color:rgba(255,184,77,.5)">
-            <strong>FFmpeg is required to make a video.</strong>
-            <p class="muted" style="margin:6px 0">Keel composes the scenes with your system's FFmpeg and never downloads a media runtime on its own.</p>
-            <p class="mono" style="margin:0 0 6px">Fedora: sudo dnf install ffmpeg · Ubuntu: sudo apt install ffmpeg · macOS: brew install ffmpeg · Windows: winget install Gyan.FFmpeg</p>
-            <button type="button" id="video-recheck" class="btn btn-sm">Check again</button>
-          </div>`}
+          ${setupHtml()}
 
           <strong>1. Pick photos or clips</strong>
           <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -429,6 +466,15 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
     host.querySelector("#video-folder").onclick = selectFolder;
     const recheck = host.querySelector("#video-recheck");
     if (recheck) recheck.onclick = async () => { recheck.disabled = true; await reload(host); };
+    const setUp = host.querySelector("#videos-install");
+    if (setUp) setUp.onclick = () => installVideos(host);
+    const stopSetUp = host.querySelector("#videos-cancel");
+    if (stopSetUp) stopSetUp.onclick = () => { stopSetUp.disabled = true; invoke("cancel_tool_download").catch((error) => notice?.(String(error))); };
+    const removeProgram = host.querySelector("#videos-remove");
+    if (removeProgram) removeProgram.onclick = async () => {
+      try { await invoke("remove_videos"); } catch (error) { notice?.(String(error)); }
+      await reload(host);
+    };
     const audioBtn = host.querySelector("#video-audio-settings");
     if (audioBtn && openSettings) audioBtn.onclick = openSettings;
 
@@ -586,6 +632,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
     try {
       const detected = await invoke("detect_video_tools");
       state.ffmpeg = detected?.ffmpeg || null;
+      state.keel = detected?.keel || null;
     } catch {
       state.ffmpeg = null;
     }

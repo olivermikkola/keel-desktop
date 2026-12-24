@@ -63,7 +63,10 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'list_workspace_files_cmd':result=window.__test.includeSlidePhotos ? [...files,'lake.jpg','screenshot.png'] : files;break;
  case 'list_image_jobs':result=jobs;break;
  case 'list_video_jobs':result=window.__videoJobs || (window.__videoJobs=[]);break;
- case 'detect_video_tools':result={ffmpeg:'/usr/bin/ffmpeg'};break;
+ case 'detect_video_tools':{const keel=(window.__test.videos ||= {available:true,installed:false,bytes:28623086});result={ffmpeg:keel.installed?'/keel/ffmpeg':null,keel:{...keel}};break;}
+ case 'install_videos':
+  result=await new Promise((done)=>{window.__test.videosDownload=()=>{window.__test.videos.installed=true;done({...window.__test.videos});};});break;
+ case 'remove_videos': window.__test.videos.installed=false; result={...window.__test.videos}; break;
  case 'start_video_job': {
   window.__videoJobs = window.__videoJobs || [];
   const vjob={id:crypto.randomUUID(),request:args.request,workspace_path:args.workspacePath,status:'succeeded',artifact_path:args.request.path,manifest_path:'videos/keel-short.json',storyboard_path:'videos/keel-short.storyboard.md',plan:{path:args.request.path,title:args.request.title||null,voice:'local',aspect_ratio:'9:16',width:1080,height:1920,clips:[{image_path:'assets/keel-test.png',narration:'Scene one.',overlay:'HOOK',motion:'slow_zoom',duration:2.5,start:0}],total_seconds:2.5},used_tts:false,error:null,created_at:Date.now()/1000};
@@ -1497,6 +1500,13 @@ async def main(port):
         await page.locator('#apps-back').click()
         await page.locator('#tool-video-open').click()
         await page.locator('#video-render').wait_for()
+        # One button sets short videos up.
+        await page.get_by_role('button', name='Set up short videos (27 MB)').click()
+        await page.evaluate("window.__test.emit('keel://download-progress',{model_id:'videos',downloaded_bytes:14311543,total_bytes:28623086,done:false})")
+        await page.locator('#dl-prog-videos').get_by_text('50%', exact=False).wait_for()
+        await page.screenshot(path=str(OUTPUT / 'videos-downloading.png'))
+        await page.evaluate("window.__test.videosDownload()")
+        await page.locator('#videos-remove').wait_for()
         # Nothing is made up: no scenes until the user adds a photo and a line.
         assert await page.locator('.video-scene-card').count() == 0
         assert await page.locator('#video-render').is_disabled()

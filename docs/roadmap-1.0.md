@@ -43,7 +43,7 @@ Fixes that came out of this round:
 | --- | --- |
 | **Code with a local model** | Depends on the model. The same small bug: Bonsai 2.5 27B read code for 50 minutes and changed nothing; Qwen4 35B did the edits in 9 minutes. But its fix did not work, and it said it did after five lucky test runs. |
 | **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
-| **Short Videos** | Needs FFmpeg, which the user must install. |
+| **Short Videos** | Needs FFmpeg. One button gets it on Windows and Mac; on Linux the user must install it. |
 | **Keel Code engine** | Must be installed separately; without it, Code falls back to a simpler built-in engine. |
 | **Waiting** | Shows "Working…" for minutes. No sign of how far it is or how long it takes. |
 | **Word** | Reads `.docx` but cannot write it. Old `.doc`/`.xls` and PowerPoint are not supported. |
@@ -64,7 +64,7 @@ This changes today's rule that such programs [stay user-managed](ai-hub.md). It 
 
 - **Voice:** done. One button downloads Parakeet and Piper with a Finnish and an English voice.
 - **Pictures:** done. One button downloads stable-diffusion.cpp and FLUX.2 klein 4B, about 4.9 GB. One model for everyone: it moves parts to ordinary memory by itself. Still to try on a real Windows PC and Mac.
-- **Short Videos:** the same for FFmpeg.
+- **Short Videos:** done for Windows and Mac. Linux needs an FFmpeg build with a clean licence; the two looked at so far contain parts that may not be passed on or are disputed.
 - Check the licence of every model and program before it is offered.
 
 *Done when:* on a clean computer, Apps → Make Pictures → one download → a picture in the folder. The same for speaking a message and hearing the answer, in Finnish too.
