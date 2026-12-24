@@ -886,6 +886,69 @@ async def screens_during_a_reply(browser, port):
     await page.close()
 
 
+async def typed_text_stays(browser, port):
+    """Text somebody typed is only thrown away when they say so."""
+    page = await new_page(browser, port)
+
+    # A form on Models, while a download redraws the screen.
+    await page.locator('[data-view=models]').click()
+    await page.locator('#models-external summary').click()
+    await page.locator('#ws-ext-url').fill('https://models.example/v1')
+    await page.locator('#ws-ext-key').fill('not-a-real-key')
+    await page.locator('#ws-ext-name').fill('my-model')
+    await page.evaluate("window.__test.emit('keel://download-queue-changed', {active_model_id:null, paused:false, items:[]})")
+    assert await page.locator('#ws-ext-url').input_value() == 'https://models.example/v1'
+    assert await page.locator('#ws-ext-key').input_value() == 'not-a-real-key'
+    assert await page.locator('#ws-ext-remote').is_checked()
+    assert await page.evaluate("document.activeElement.id") == 'ws-ext-name'
+    await page.locator('#ws-ext-use').click()
+    await page.get_by_text('Connected.', exact=True).wait_for()
+    assert await page.locator('#ws-ext-key').input_value() == ''
+
+    # A dialog, left by each of the ways that do not save.
+    async def ask_on_leaving(field):
+        for leave in (
+            lambda: page.keyboard.press('Escape'),
+            lambda: page.locator('#modal-close-btn').click(),
+            lambda: page.locator('#modal-backdrop').click(position={'x': 5, 'y': 5}),
+        ):
+            await leave()
+            await page.locator('#modal-unsaved').wait_for()
+            await page.locator('#modal-keep-writing').click()
+            await page.locator('#modal-unsaved').wait_for(state='hidden')
+        assert await page.locator(field).input_value() == 'Something I wrote'
+        await page.locator('#modal-close-btn').click()
+        await page.screenshot(path=str(OUTPUT / f'unsaved-{field[1:]}.png'))
+        await page.locator('#modal-discard').click()
+        await page.locator('#modal-backdrop').wait_for(state='hidden')
+
+    await page.locator('[data-view=chat]').click()
+    await page.locator('#memory-btn').click()
+    await page.keyboard.press('Escape')
+    await page.locator('#modal-backdrop').wait_for(state='hidden')
+    await page.locator('#memory-btn').click()
+    await page.locator('#personal-context').fill('Something I wrote')
+    await ask_on_leaving('#personal-context')
+    await page.locator('#new-project-btn').click()
+    await page.locator('#project-instructions').fill('Something I wrote')
+    await ask_on_leaving('#project-instructions')
+
+    # Continue sends its own words and leaves the message box alone.
+    await page.evaluate("window.__test.holdDesktopTurn = true")
+    await page.locator('#prompt-input').fill('Plan my weekend')
+    await page.locator('#send-btn').click()
+    await page.locator('#stop-btn').click()
+    await page.locator('[data-continue-message]').wait_for()
+    await page.locator('#prompt-input').fill('My next question')
+    await page.locator('[data-continue-message]').click()
+    await page.wait_for_function("window.__test.calls.filter(c=>c.cmd==='send_message').length===2")
+    sent = await page.evaluate("window.__test.calls.findLast(c=>c.cmd==='send_message').args.input.prompt")
+    assert sent.startswith('Continue where you left off.'), sent
+    assert await page.locator('#prompt-input').input_value() == 'My next question'
+    assert not page.errors, page.errors
+    await page.close()
+
+
 async def acp_code_mode(browser, port):
     """Code mode on Keel Code (CLI) over ACP: Code settings from the engine
     pill (tool set), then a live turn with a thought, a tool call, a GUI
@@ -1263,10 +1326,19 @@ async def main(port):
         assert await document_check.get_by_text('0%', exact=True).count() == 0
         await document_check.evaluate("(el) => el.scrollIntoView({block: 'start'})")
         await page.screenshot(path=str(OUTPUT / 'tools-check-documents.png'))
+        # Another question set keeps the answers that are there, and says they are older.
+        await page.locator('#check-new-prompt').fill('Is there a late fee?')
+        await page.locator('#check-add-q').click()
+        await page.locator('#check-outdated').wait_for()
         await page.locator('[data-pack="contracts"]').click()
-        assert await page.locator('#check-copy-csv').count() == 0
+        await document_check.get_by_text('Source · Part 2 of 3 · “Amount due: 68 EUR”', exact=True).wait_for()
+        await page.locator('#check-save-csv').click()
+        asked = await page.evaluate("window.__test.calls.findLast(c => c.cmd === 'export_document_check_csv').args.questions.map(q => q.id)")
+        assert asked == ['q-pay', 'q-kind', 'q-when'], asked
         await page.locator('#check-run').click()
-        await page.locator('#check-copy-csv').wait_for()
+        await page.locator('#check-outdated').wait_for(state='detached')
+        asked = await page.evaluate("window.__test.calls.findLast(c => c.cmd === 'run_document_check').args.questions.map(q => q.prompt)")
+        assert len(asked) == 4 and asked[-1] == 'Is there a late fee?', asked
         await page.evaluate('window.__test.holdDocumentCheck = true')
         await page.locator('#check-run').click()
         await page.wait_for_function('Boolean(window.__test.documentCheck)')
@@ -1277,8 +1349,8 @@ async def main(port):
         await page.locator('#check-copy-csv').wait_for()
         assert await page.locator('#check-run').is_enabled()
         await page.locator('[data-remove-doc="0"]').click()
-        assert await page.locator('#check-copy-csv').count() == 0
-        assert await page.locator('#check-save-csv').count() == 0
+        await page.locator('#check-outdated').wait_for()
+        assert await page.locator('#check-run').is_disabled()
         await page.evaluate('window.__test.pickPartialDocument = true')
         await page.locator('#check-pick-files').click()
         await document_check.get_by_text('Partial import').wait_for()
@@ -1297,7 +1369,7 @@ async def main(port):
         await document_check.get_by_text('dropped-invoice.txt').wait_for()
         await document_check.get_by_text('unreadable.pdf: Could not read PDF.').wait_for()
         assert await page.locator('#attachment-chips').get_by_text('dropped-invoice.txt').count() == 0
-        assert await page.locator('#check-copy-csv').count() == 0
+        await page.locator('#check-outdated').wait_for()
         await document_check.evaluate("(el) => el.scrollIntoView({block: 'start'})")
         await page.screenshot(path=str(OUTPUT / 'tools-check-dropped-document.png'))
         await page.locator('#check-run').click()
@@ -1412,6 +1484,7 @@ async def main(port):
         await job_chats_stay_closed(browser, port)
         await home_activity(browser, port)
         await screens_during_a_reply(browser, port)
+        await typed_text_stays(browser, port)
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
         await github_account(browser, port)
