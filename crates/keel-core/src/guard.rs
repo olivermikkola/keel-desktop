@@ -474,8 +474,33 @@ pub struct RepeatToolGuard {
     counts: HashMap<String, usize>,
 }
 
+/// What makes two searches the same. For the web, the order, case and
+/// punctuation of the words do not matter; a file pattern must be identical.
+fn search_key(name: &str, args: &serde_json::Value) -> Option<String> {
+    match name {
+        "search_files" => Some(format!("{name}?{args}")),
+        "web_search" => {
+            let query = args.get("query")?.as_str()?.to_lowercase();
+            let mut words: Vec<&str> = query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect();
+            words.sort_unstable();
+            Some(format!("{name}?{}", words.join(" ")))
+        }
+        _ => None,
+    }
+}
+
 impl RepeatToolGuard {
     pub fn record(&mut self, name: &str, args: &serde_json::Value) -> Option<String> {
+        if let Some(key) = search_key(name, args) {
+            let count = self.counts.entry(key).or_insert(0);
+            *count += 1;
+            return (*count >= 2).then(|| format!(
+                "This is the same `{name}` search as before, now {count} times. Unless a file changed in between, the results are the ones above. Use them, search for something different, or say what you could not find."
+            ));
+        }
         let key = format!("{name}:{}", serde_json::to_string(args).unwrap_or_default());
         let count = self.counts.entry(key).or_insert(0);
         *count += 1;
@@ -615,6 +640,17 @@ mod tests {
         assert!(guard.record("read_file", &args).is_none());
         assert!(guard.record("read_file", &args).is_none());
         assert!(guard.record("read_file", &args).is_some());
+
+        let web = |query: &str| serde_json::json!({ "query": query });
+        assert!(guard.record("web_search", &web("Oulu weather")).is_none());
+        assert!(guard
+            .record("web_search", &web("Oulu weather May"))
+            .is_none());
+        assert!(guard.record("web_search", &web("weather, oulu?")).is_some());
+        let files = |pattern: &str| serde_json::json!({ "pattern": pattern });
+        assert!(guard.record("search_files", &files("a.*b")).is_none());
+        assert!(guard.record("search_files", &files("a b")).is_none());
+        assert!(guard.record("search_files", &files("a.*b")).is_some());
 
         let mut cb = CircuitBreaker::default();
         assert!(!cb.record_failure());
