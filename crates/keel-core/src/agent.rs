@@ -18,6 +18,80 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
+/// For a model server on this computer. It answers one request at a time and
+/// says nothing to the ones that wait, so silence alone is no failure:
+/// [`while_engine_lives`] decides that instead of a time limit.
+fn local_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+fn http_client_for(endpoint: &str) -> Result<&'static reqwest::Client> {
+    if crate::runtime::is_loopback_url(endpoint) {
+        local_http_client()
+    } else {
+        shared_http_client()
+    }
+}
+
+/// How a silent local model server is watched.
+#[derive(Clone, Copy)]
+struct Patience {
+    look_every: Duration,
+    /// An engine that hangs may still answer the health check.
+    give_up_after: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    look_every: Duration::from_secs(20),
+    give_up_after: Duration::from_secs(30 * 60),
+};
+
+/// Waits for `reply` as long as the local model server is alive. A chat can
+/// wait minutes for a Keelbot job, and the other way round. Taking that for a
+/// crash would restart the engine and kill the work it is doing.
+async fn while_engine_lives<T>(
+    endpoint: &str,
+    patience: Patience,
+    reply: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, EndpointUnreachable> {
+    if !crate::runtime::is_loopback_url(endpoint) {
+        return Ok(reply.await);
+    }
+    let dead = EndpointUnreachable { is_loopback: true };
+    let health = reqwest::Url::parse(endpoint)
+        .and_then(|url| url.join("/health"))
+        .map_err(|_| dead)?;
+    let started = Instant::now();
+    let mut no_answer = 0;
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            reply = &mut reply => return Ok(reply),
+            () = tokio::time::sleep(patience.look_every) => {}
+        }
+        let alive = async {
+            // Any answer will do: other servers do not know this address.
+            let ask = local_http_client().ok()?.get(health.clone());
+            ask.timeout(Duration::from_secs(10)).send().await.ok()
+        };
+        tokio::select! {
+            reply = &mut reply => return Ok(reply),
+            alive = alive => no_answer = if alive.is_some() { 0 } else { no_answer + 1 },
+        }
+        if no_answer >= 3 || started.elapsed() >= patience.give_up_after {
+            return Err(dead);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CompletionContextExceeded;
 
@@ -40,8 +114,8 @@ pub async fn complete_plain_text(
     max_tokens: usize,
     api_key: Option<&str>,
 ) -> Result<String> {
-    let client = shared_http_client()?;
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let client = http_client_for(&endpoint)?;
     let mut payload = json!({
         "model": model,
         "messages": [
@@ -58,12 +132,13 @@ pub async fn complete_plain_text(
     });
     let request = |payload: &Value| {
         let req = client.post(&endpoint).json(payload);
-        match api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        let req = match api_key.map(str::trim).filter(|key| !key.is_empty()) {
             Some(key) => req.bearer_auth(key),
             None => req,
-        }
+        };
+        while_engine_lives(&endpoint, PATIENCE, req.send())
     };
-    let mut resp = request(&payload).send().await.map_err(|err| {
+    let mut resp = request(&payload).await?.map_err(|err| {
         if err.is_connect() {
             anyhow::Error::new(EndpointUnreachable {
                 is_loopback: crate::runtime::is_loopback_url(base_url),
@@ -80,7 +155,7 @@ pub async fn complete_plain_text(
             fields.remove("chat_template_kwargs");
             fields.remove("reasoning_effort");
         }
-        if let Ok(retry) = request(&payload).send().await {
+        if let Ok(Ok(retry)) = request(&payload).await {
             resp = retry;
         }
     }
@@ -430,8 +505,8 @@ where
         .map(|t| (t.full_name.clone(), t.clone()))
         .collect();
 
-    let client = shared_http_client()?;
     let endpoint = format!("{}/chat/completions", params.base_url.trim_end_matches('/'));
+    let client = http_client_for(&endpoint)?;
 
     let mut repeat_guard = RepeatToolGuard::default();
     let mut breaker = CircuitBreaker::default();
@@ -1196,14 +1271,15 @@ where
         }
     };
 
-    let mut resp = authenticated(client.post(endpoint).json(&body))
-        .send()
-        .await
-        .map_err(|_| {
-            anyhow::Error::new(EndpointUnreachable {
-                is_loopback: crate::runtime::is_loopback_url(endpoint),
-            })
-        })?;
+    let unreachable = || {
+        anyhow::Error::new(EndpointUnreachable {
+            is_loopback: crate::runtime::is_loopback_url(endpoint),
+        })
+    };
+    let send = authenticated(client.post(endpoint).json(&body)).send();
+    let mut resp = while_engine_lives(endpoint, PATIENCE, send)
+        .await?
+        .map_err(|_| unreachable())?;
 
     if matches!(resp.status().as_u16(), 400 | 422) {
         // Retry once without vendor-specific kwargs for strict OpenAI-compatible servers.
@@ -1213,10 +1289,8 @@ where
             obj.remove("stream_options");
             obj.remove("reasoning_effort");
         }
-        if let Ok(retry_resp) = authenticated(client.post(endpoint).json(&compat_body))
-            .send()
-            .await
-        {
+        let send = authenticated(client.post(endpoint).json(&compat_body)).send();
+        if let Ok(Ok(retry_resp)) = while_engine_lives(endpoint, PATIENCE, send).await {
             if retry_resp.status().is_success() {
                 resp = retry_resp;
             }
@@ -1235,10 +1309,8 @@ where
             obj.remove("stream_options");
             obj.remove("reasoning_effort");
         }
-        if let Ok(retry_resp) = authenticated(client.post(endpoint).json(&text_only))
-            .send()
-            .await
-        {
+        let send = authenticated(client.post(endpoint).json(&text_only)).send();
+        if let Ok(Ok(retry_resp)) = while_engine_lives(endpoint, PATIENCE, send).await {
             if retry_resp.status().is_success() {
                 resp = retry_resp;
             }
@@ -1284,8 +1356,9 @@ where
     let mut cut_off = false;
 
     loop {
-        let data_lines = match stream.next().await {
-            Some(chunk) => decoder.push(&chunk?)?,
+        let next = while_engine_lives(endpoint, PATIENCE, stream.next()).await?;
+        let data_lines = match next {
+            Some(chunk) => decoder.push(&chunk.map_err(|_| unreachable())?)?,
             None => {
                 finished = true;
                 decoder.finish()?
@@ -1572,6 +1645,55 @@ mod tests {
                 "unexpected technical detail `{forbidden}` in: {message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_engine_is_waited_for_and_a_dead_one_is_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let health = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 512];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                assert!(request[..read].starts_with(b"GET /health "));
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let patience = Patience {
+            look_every: Duration::from_millis(20),
+            give_up_after: Duration::from_secs(20),
+        };
+        // Far longer than three missed looks.
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            "answer"
+        };
+        let answer = while_engine_lives(&endpoint, patience, slow).await;
+        assert_eq!(answer, Ok("answer"));
+
+        let hung = Patience {
+            give_up_after: Duration::from_millis(200),
+            ..patience
+        };
+        let never = std::future::pending::<()>;
+        assert!(while_engine_lives(&endpoint, hung, never()).await.is_err());
+
+        health.abort();
+        let _ = health.await;
+        let started = Instant::now();
+        let dead = while_engine_lives(&endpoint, patience, never()).await;
+        assert_eq!(dead, Err(EndpointUnreachable { is_loopback: true }));
+        assert!(started.elapsed() < patience.give_up_after);
     }
 
     /// Serves one streamed chat reply and hands back the request it got.
