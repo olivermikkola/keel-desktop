@@ -306,6 +306,27 @@ pub fn default_config_dir() -> PathBuf {
         .join("keel-desktop")
 }
 
+/// Chats, memory and connector keys are for this user only. Closing the folders
+/// also covers what earlier versions saved in them.
+pub fn keep_folders_private() {
+    for dir in [default_data_dir(), default_config_dir()] {
+        if let Err(error) = make_private(&dir) {
+            eprintln!("Could not make {} private: {error}", dir.display());
+        }
+    }
+}
+
+/// On Windows these folders are already inside the user's own profile.
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Model ids that left the catalog, with the entry an existing config should
 /// follow instead. The files are the same kind of model; the id only named a
 /// duplicate listing.

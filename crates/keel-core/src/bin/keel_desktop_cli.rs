@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    keel_core::sessions::keep_folders_private();
     if args.first().map(String::as_str) == Some("host") {
         let mut bind: SocketAddr = format!("0.0.0.0:{DEFAULT_MOBILE_HOST_PORT}").parse()?;
         let mut base_url: Option<String> = None;
