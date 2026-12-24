@@ -59,6 +59,7 @@ import {
   shortPath,
 } from "./state.js";
 import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, renderWorkbook, inlineWorkspaceImages, isWorkbook } from "./viewers.js";
+import { forgetTyped, hasTypedText, redrawKeepingText } from "./typed.js";
 import { createWelcome } from "./welcome.js";
 
 const tauri = window.__TAURI__?.core;
@@ -405,8 +406,8 @@ function queueFirstPrompt(text) {
   waitForAssistant();
 }
 
-function waitForAssistant() {
-  appState.sendWhenReady = true;
+function waitForAssistant(text = null) {
+  appState.sendWhenReady = text || true;
   if (welcome.status().busy || appState.waking) { renderHeader(); return; }
   if (modelToWake(appState.bootstrap)) { wakeAssistant(); return; }
   renderHeader();
@@ -415,8 +416,9 @@ function waitForAssistant() {
 
 async function sendQueuedPrompt() {
   if (!appState.sendWhenReady) return;
+  const text = typeof appState.sendWhenReady === "string" ? appState.sendWhenReady : null;
   appState.sendWhenReady = false;
-  if (isRuntimeLive(appState.bootstrap?.runtime) && els.promptInput.value.trim()) await sendCurrentPrompt();
+  if (isRuntimeLive(appState.bootstrap?.runtime) && (text || els.promptInput.value.trim())) await sendPrompt(text);
   renderHeader();
 }
 
@@ -1721,6 +1723,7 @@ function renderModelSwitcher() {
     closeModelSwitcher();
     try {
       await invoke("clear_external_endpoint");
+      forgetTyped(els.viewModels, EXTERNAL_SERVER_FIELDS);
       await refreshBootstrap();
       renderAll();
       if (modelToWake(appState.bootstrap)) await wakeAssistant();
@@ -2281,11 +2284,16 @@ function renderApprovalCard(req) {
 }
 
 async function sendCurrentPrompt() {
+  await sendPrompt();
+}
+
+/** With `text`, sends that and leaves what is in the message box alone. */
+async function sendPrompt(text = null) {
   if (appState.streaming || appState.choosingWorkspace || !appState.session) return;
-  const prompt = els.promptInput.value.trim() || (appState.pendingDocuments.length ? "Summarize the attached documents and highlight the key points." : "");
+  const prompt = text || els.promptInput.value.trim() || (appState.pendingDocuments.length ? "Summarize the attached documents and highlight the key points." : "");
   if (!prompt) return;
   if (!appState.workspacePath && modeForPreset(appState.session.app_preset) !== "chat") {
-    if (await openWorkspace({ carryDraft: true })) await sendCurrentPrompt();
+    if (await openWorkspace({ carryDraft: true })) await sendPrompt(text);
     return;
   }
   const harnessMode = appState.bootstrap.config.harness_mode;
@@ -2295,18 +2303,20 @@ async function sendCurrentPrompt() {
     // A stopped model is not a dead end: start it (or finish setup) and send afterwards.
     const otherReason = promptBlockReason(appState.session, { state: "running" }, appState.workspacePath, harnessMode);
     if (otherReason) showNotice(otherReason);
-    else waitForAssistant();
+    else waitForAssistant(text);
     return;
   }
   clearNotice();
   els.approvalSlot.innerHTML = "";
 
-  const documents = appState.pendingDocuments;
-  appState.pendingDocuments = [];
-  els.promptInput.value = "";
-  saveDraft();
-  renderAttachmentChips();
-  autoSizePromptInput();
+  const documents = text ? [] : appState.pendingDocuments;
+  if (!text) {
+    appState.pendingDocuments = [];
+    els.promptInput.value = "";
+    saveDraft();
+    renderAttachmentChips();
+    autoSizePromptInput();
+  }
   // Remove any previous failed-to-send placeholder pair before appending the fresh attempt.
   appState.session.messages = appState.session.messages.filter((m) => !m.unsent);
   appState.session.messages.push({
@@ -2356,9 +2366,11 @@ async function sendCurrentPrompt() {
       }
     }
   } catch (err) {
-    els.promptInput.value = prompt;
-    appState.pendingDocuments = documents;
-    saveDraft(); renderAttachmentChips(); autoSizePromptInput();
+    if (!text) {
+      els.promptInput.value = prompt;
+      appState.pendingDocuments = documents;
+      saveDraft(); renderAttachmentChips(); autoSizePromptInput();
+    }
     appState.session.messages.push({
       id: `err-${Date.now()}`,
       role: "assistant",
@@ -2787,6 +2799,7 @@ async function downloadHuggingFaceModel(url, label = "model") {
   try {
     const beforeIds = new Set((appState.bootstrap?.models || []).map((m) => m.id));
     await invoke("download_huggingface_gguf", { url: trimmed });
+    if (document.getElementById("ws-hf-url")?.value.trim() === trimmed) forgetTyped(els.viewModels, ["ws-hf-url"]);
     await refreshBootstrap();
     const added = (appState.bootstrap?.models || []).find((m) => !beforeIds.has(m.id));
     if (added) {
@@ -2816,6 +2829,9 @@ async function downloadHuggingFaceModel(url, label = "model") {
     renderAll();
   }
 }
+
+const EXTERNAL_SERVER_FIELDS = ["ws-ext-url", "ws-ext-name", "ws-ext-key", "ws-ext-remote"];
+const CUSTOM_TOOL_FIELDS = ["mcp-name", "mcp-cmd", "mcp-args", "mcp-env", "mcp-scope"];
 
 function renderModelsWorkspace() {
   const b = appState.bootstrap;
@@ -3041,7 +3057,7 @@ function renderModelsWorkspace() {
     .filter(Boolean)
     .join(" · ");
 
-  els.viewModels.innerHTML = `
+  redrawKeepingText(els.viewModels, `
     <div class="models-main-col">
       <div class="model-setup-row"><div><strong>Not sure which one?</strong><p class="muted">Keel picks the right model for this computer and sets everything up automatically.</p></div><button id="models-setup-btn" class="btn ${isRunningLocal || isRunningExternal ? "" : "btn-primary "}btn-sm">Set it up for me</button></div>
 
@@ -3100,13 +3116,13 @@ function renderModelsWorkspace() {
           <button id="ws-scan-models" type="button" class="btn btn-sm">Look in my Models folder</button>
         </div>
         <div class="row" style="margin-top:8px">
-          <input id="ws-hf-url" class="input grow" placeholder="Paste a Hugging Face link (e.g. prism-ml/Ternary-Bonsai-2.5-27B-GGUF)" />
+          <input id="ws-hf-url" data-keep class="input grow" placeholder="Paste a Hugging Face link (e.g. prism-ml/Ternary-Bonsai-2.5-27B-GGUF)" />
           <button id="ws-hf-dl" class="btn btn-sm" ${anyBusy ? "disabled" : ""}>${appState.busyModelId === "hf-custom" ? "Downloading…" : "Download"}</button>
         </div>
         <p id="ws-hf-progress" class="muted" style="margin:0;min-height:14px;font-size:12px"></p>
       </details>
 
-      <details class="card">
+      <details class="card" id="models-external">
         <summary class="import-gguf-toggle">Connect an external server (Ollama, LM Studio, FastFlowLM NPU, llama.cpp, or local file path)</summary>
         <div class="row" style="margin-top:8px">
           <span class="muted">Quick fill:</span>
@@ -3117,20 +3133,20 @@ function renderModelsWorkspace() {
           ${isRunningExternal ? '<button type="button" id="ws-ext-clear" class="btn btn-ghost btn-sm">Switch back to built-in AI</button>' : ""}
         </div>
         <div class="row">
-          <input id="ws-ext-url" class="input grow mono" value="${escapeHtml(b.config.external_base_url || "")}" placeholder="http://127.0.0.1:11434/v1" />
-          <input id="ws-ext-name" class="input" style="max-width:160px" value="${escapeHtml(b.config.external_model_name || "")}" placeholder="Model name (optional)" />
+          <input id="ws-ext-url" data-keep class="input grow mono" value="${escapeHtml(b.config.external_base_url || "")}" placeholder="http://127.0.0.1:11434/v1" />
+          <input id="ws-ext-name" data-keep class="input" style="max-width:160px" value="${escapeHtml(b.config.external_model_name || "")}" placeholder="Model name (optional)" />
           <button id="ws-ext-use" class="btn btn-primary btn-sm">Connect</button>
         </div>
         <div class="row" style="margin-top:6px">
-          <input id="ws-ext-key" class="input grow mono" type="password" autocomplete="off" placeholder="API key (optional)" />
+          <input id="ws-ext-key" data-keep class="input grow mono" type="password" autocomplete="off" placeholder="API key (optional)" />
         </div>
         <label class="row" style="margin-top:6px;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--muted)">
-          <input id="ws-ext-remote" type="checkbox" style="margin-top:2px" ${isRemoteModelServer(b.config.external_base_url || "") ? "checked" : ""} />
+          <input id="ws-ext-remote" data-keep type="checkbox" style="margin-top:2px" ${isRemoteModelServer(b.config.external_base_url || "") ? "checked" : ""} />
           <span>This server is not on this computer</span>
         </label>
         <p class="muted" id="ws-ext-notice">${serverDataNotice(b.config.external_base_url || "")}</p>
         <div class="row">
-          <input id="ws-local-gguf" class="input grow mono" placeholder="Or paste a local .gguf file path" />
+          <input id="ws-local-gguf" data-keep class="input grow mono" placeholder="Or paste a local .gguf file path" />
           <button id="ws-local-imp" class="btn btn-sm">Import path</button>
         </div>
       </details>
@@ -3200,7 +3216,8 @@ function renderModelsWorkspace() {
       </div>
 
     </aside>
-  `;
+  `);
+  document.getElementById("ws-ext-notice").textContent = serverDataNotice(document.getElementById("ws-ext-url").value);
 
   const ownModel = document.getElementById("models-own");
   if (ownModel) ownModel.ontoggle = () => { appState.ownModelOpen = ownModel.open; };
@@ -3318,6 +3335,7 @@ function renderModelsWorkspace() {
   document.getElementById("ws-ext-clear")?.addEventListener("click", async () => {
     try {
       await invoke("clear_external_endpoint");
+      forgetTyped(els.viewModels, EXTERNAL_SERVER_FIELDS);
       await refreshBootstrap();
       renderAll();
       if (modelToWake(appState.bootstrap)) await wakeAssistant();
@@ -3365,6 +3383,7 @@ function renderModelsWorkspace() {
     try {
       const rawPath = document.getElementById("ws-local-gguf").value.trim();
       await invoke("import_local_gguf", { path: rawPath });
+      forgetTyped(els.viewModels, ["ws-local-gguf"]);
       const base = rawPath.split(/[\\/]/).pop() || "model.gguf";
       await refreshBootstrap();
       appState.selectedModelInspectorId = modelIdForFile(rawPath);
@@ -3386,7 +3405,7 @@ function renderModelsWorkspace() {
         confirmRemote: !!document.getElementById("ws-ext-remote")?.checked,
         apiKey: apiKey.length ? apiKey : null,
       });
-      if (keyInput) keyInput.value = "";
+      forgetTyped(els.viewModels, EXTERNAL_SERVER_FIELDS);
       await refreshBootstrap();
       renderAll();
       showToast("Connected.");
@@ -3477,7 +3496,7 @@ function renderConnectorsWorkspace() {
     })
     .join("");
 
-  els.viewConnectors.innerHTML = `
+  redrawKeepingText(els.viewConnectors, `
     <div class="connectors-inner">
       <div class="card">
         <div class="row">
@@ -3504,16 +3523,16 @@ function renderConnectorsWorkspace() {
 
       ${trustBannerHtml}
 
-      <details class="card">
+      <details class="card" id="mcp-add">
         <summary class="import-gguf-toggle">Developer: add a custom tool (MCP)</summary>
         <div class="row" style="margin-top:8px">
-          <input id="mcp-name" class="input" placeholder="name (e.g. filesystem)" />
-          <input id="mcp-cmd" class="input mono" placeholder="command (e.g. npx)" />
+          <input id="mcp-name" data-keep class="input" placeholder="name (e.g. filesystem)" />
+          <input id="mcp-cmd" data-keep class="input mono" placeholder="command (e.g. npx)" />
         </div>
-        <input id="mcp-args" class="input mono" placeholder="space-separated args" />
-        <textarea id="mcp-env" class="input mono" rows="2" placeholder="Optional env vars (one KEY=VALUE per line)" style="margin-top:6px"></textarea>
+        <input id="mcp-args" data-keep class="input mono" placeholder="space-separated args" />
+        <textarea id="mcp-env" data-keep class="input mono" rows="2" placeholder="Optional env vars (one KEY=VALUE per line)" style="margin-top:6px"></textarea>
         <div class="row">
-          <select id="mcp-scope" class="select-field grow">
+          <select id="mcp-scope" data-keep class="select-field grow">
             <option value="global">All folders</option>
             <option value="workspace" ${appState.workspacePath ? "" : "disabled"}>Only this folder${appState.workspacePath ? "" : " — pick a folder first"}</option>
           </select>
@@ -3524,7 +3543,7 @@ function renderConnectorsWorkspace() {
 
       ${serversHtml}
     </div>
-  `;
+  `);
 
   renderSearchService({ invoke, confirmAction, card: document.getElementById("search-card"), toast: showToast });
   renderAccounts({ invoke, confirmAction, cards: { gmail: document.getElementById("gmail-card"), github: document.getElementById("github-card") }, toast: showToast });
@@ -3605,6 +3624,7 @@ function renderConnectorsWorkspace() {
         },
         workspacePath: appState.workspacePath,
       });
+      forgetTyped(els.viewConnectors, CUSTOM_TOOL_FIELDS);
       appState.bootstrap.mcp_servers = updated;
       renderConnectorsWorkspace();
     } catch (err) {
@@ -3650,6 +3670,8 @@ function renderConnectorsWorkspace() {
 }
 
 let modalOnClose = null;
+/** Set by a dialog that holds text somebody wrote: true while closing it would lose that text. */
+let modalHasUnsaved = null;
 let modalReturnFocus;
 function openModal(title, builder) {
   if (els.modalBackdrop.classList.contains("hidden")) {
@@ -3660,12 +3682,28 @@ function openModal(title, builder) {
   els.modalTitle.textContent = title;
   els.modalBody.innerHTML = "";
   els.modalBody.parentElement.classList.remove("modal-settings");
-  builder(els.modalBody);
+  modalHasUnsaved = null;
+  askAboutUnsaved(false);
+  const hasUnsaved = builder(els.modalBody);
+  if (typeof hasUnsaved === "function") modalHasUnsaved = hasUnsaved;
   els.modalBackdrop.classList.remove("hidden");
   els.modalBody.querySelector("input, textarea, select, button")?.focus();
 }
 
+function askAboutUnsaved(show) {
+  document.getElementById("modal-unsaved").classList.toggle("hidden", !show);
+  if (show) document.getElementById("modal-keep-writing").focus();
+}
+
+/** The ways out that do not save: Esc, the cross, and a click beside the dialog. */
+function dismissModal() {
+  if (modalHasUnsaved?.()) askAboutUnsaved(true);
+  else closeModal();
+}
+
 function closeModal() {
+  modalHasUnsaved = null;
+  askAboutUnsaved(false);
   modalOnClose?.();
   modalOnClose = null;
   els.modalBackdrop.classList.add("hidden");
@@ -3712,6 +3750,7 @@ async function openPublishModal() {
         <button id="pub-submit" class="btn btn-primary" ${testPassed === false ? "disabled" : ""}>Commit &amp; publish</button>
       </div>
     `;
+    let published = false;
     body.querySelector("#pub-submit").onclick = async (event) => {
       const statusEl = body.querySelector("#pub-status");
       event.target.disabled = true;
@@ -3732,12 +3771,14 @@ async function openPublishModal() {
         statusEl.innerHTML = res.pr_url
           ? `Published <span class="mono">${escapeHtml(res.branch)}</span> (${escapeHtml(res.commit_sha)}) · <a href="#" data-external-link="${escapeHtml(res.pr_url)}">Open the pull request</a>`
           : `Committed <span class="mono">${escapeHtml(res.branch)}</span> (${escapeHtml(res.commit_sha)})${res.pushed ? " and pushed" : ""}.${res.next_command ? ` Next: <span class="mono">${escapeHtml(res.next_command)}</span>` : ""}`;
+        published = true;
         showToast("Changes published.");
       } catch (err) {
         statusEl.textContent = String(err);
         event.target.disabled = false;
       }
     };
+    return () => !published && hasTypedText(body);
   });
 }
 
@@ -5117,7 +5158,7 @@ function wireUi() {
     }
     if (event.key === "Escape") {
       if (appState.modelSwitcherOpen) { closeModelSwitcher(); return; }
-      if (modalOpen) { closeModal(); return; }
+      if (modalOpen) { dismissModal(); return; }
       if (welcome.isOpen()) return;
       // Only where the reply is on screen, so that nobody ends it without seeing it.
       if (appState.streaming && MODES[appState.activeView]) {
@@ -5170,9 +5211,14 @@ function wireUi() {
   els.harnessPillBtn.onclick = () => openCustomizeModal({ section: "code" });
   els.diffsPillBtn.onclick = openDiffsModal;
   els.publishPrBtn.onclick = openPublishModal;
-  document.getElementById("modal-close-btn").onclick = closeModal;
+  document.getElementById("modal-close-btn").onclick = dismissModal;
+  document.getElementById("modal-discard").onclick = closeModal;
+  document.getElementById("modal-keep-writing").onclick = () => {
+    askAboutUnsaved(false);
+    els.modalBody.querySelector("textarea, input")?.focus();
+  };
   els.modalBackdrop.addEventListener("click", (event) => {
-    if (event.target === els.modalBackdrop) closeModal();
+    if (event.target === els.modalBackdrop) dismissModal();
   });
 
   document.addEventListener("keydown", (event) => {
@@ -5211,9 +5257,7 @@ function wireUi() {
     }
     const continueBtn = e.target.closest("[data-continue-message]");
     if (continueBtn && !appState.streaming) {
-      els.promptInput.value = "Continue where you left off. Keep the partial answer and the proposed edits that are already staged, and finish the task from there.";
-      saveDraft();
-      await sendCurrentPrompt();
+      await sendPrompt("Continue where you left off. Keep the partial answer and the proposed edits that are already staged, and finish the task from there.");
       return;
     }
     const retryUnsent = e.target.closest("[data-retry-unsent]");

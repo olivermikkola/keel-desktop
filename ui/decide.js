@@ -30,6 +30,9 @@ export const CHECK_STARTER_PACKS = [
   },
 ];
 
+const MAX_QUESTIONS = 10;
+const STARTER_IDS = new Set(CHECK_STARTER_PACKS.flatMap((pack) => pack.questions.map((q) => q.id)));
+
 export function formatConfidencePercent(confidence) {
   const pct = Math.round(Math.max(0, Math.min(1, Number(confidence || 0))) * 100);
   return `${pct}%`;
@@ -71,6 +74,9 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
     documents: [], // { id, name, text, truncated? }
     questions: CHECK_STARTER_PACKS[0].questions.map((q) => ({ ...q, options: [...q.options] })),
     results: [],
+    // The questions the results answer. They can differ from the ones on screen.
+    checkedQuestions: [],
+    outdated: false,
     pasting: false,
     pasteText: "",
     newQPrompt: "",
@@ -105,7 +111,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
         state.documents.push(...added.map((doc) => ({
           id: doc.id || crypto.randomUUID(), name: doc.name, text: doc.image_only ? "" : doc.text, truncated: doc.truncated, image_only: doc.image_only,
         })));
-        state.results = [];
+        state.outdated = state.results.length > 0;
       }
     } catch (error) {
       notice(String(error));
@@ -194,7 +200,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
               </label>
               ${state.newQKind !== "yes_no" ? `<label>Options (comma-separated)<input id="check-new-options" class="input" value="${escapeHtml(state.newQOptions)}" placeholder="Low, Medium, High" /></label>` : "<div></div>"}
             </div>
-            <button type="button" id="check-add-q" class="btn btn-sm" ${state.busy || state.questions.length >= 10 || !state.newQPrompt.trim() ? "disabled" : ""}>+ Add question</button>
+            <button type="button" id="check-add-q" class="btn btn-sm" ${state.busy || state.questions.length >= MAX_QUESTIONS || !state.newQPrompt.trim() ? "disabled" : ""}>+ Add question</button>
           </div>
 
         </section>
@@ -203,6 +209,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
           <h2>Results</h2>
           ${state.results.length ? `
             <p class="muted">${resultStatus}</p>
+            ${state.outdated ? '<p id="check-outdated" class="muted" role="status">You changed the files or questions after this check. These answers are from before the change.</p>' : ""}
             <div class="row" style="gap:8px;margin-bottom:12px;flex-wrap:wrap">
               <button type="button" id="check-copy-csv" class="btn btn-sm">Copy table for spreadsheets</button>
               ${getWorkspace() ? '<button type="button" id="check-save-csv" class="btn btn-sm btn-ghost">Save spreadsheet to folder</button>' : ""}
@@ -214,7 +221,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
                   ${doc.truncated ? '<p class="muted">Only part of this document was imported. Answers use the extracted text.</p>' : ""}
                   ${doc.error ? `<p class="muted">${escapeHtml(doc.error)}</p>` : ""}
                   ${(doc.answers || []).map((ans) => {
-                    const q = state.questions.find((item) => item.id === ans.question_id);
+                    const q = state.checkedQuestions.find((item) => item.id === ans.question_id);
                     return `
                       <div style="border-top:1px solid var(--border);padding-top:8px">
                         <div class="row" style="justify-content:space-between;align-items:baseline;gap:8px">
@@ -241,7 +248,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
     }
 
     const inputsChanged = () => {
-      state.results = [];
+      state.outdated = state.results.length > 0;
       renderInto(host);
     };
 
@@ -288,7 +295,11 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
       btn.onclick = () => {
         const pack = CHECK_STARTER_PACKS.find((p) => p.id === btn.dataset.pack);
         if (!pack) return;
-        state.questions = pack.questions.map((q) => ({ ...q, options: [...q.options] }));
+        // Questions somebody wrote stay; only the ready-made ones change.
+        const own = state.questions.filter((q) => !STARTER_IDS.has(q.id));
+        const room = MAX_QUESTIONS - own.length;
+        if (room < pack.questions.length) notice(`There is room for ${MAX_QUESTIONS} questions. Remove some of your own to add all of these.`);
+        state.questions = [...pack.questions.slice(0, room).map((q) => ({ ...q, options: [...q.options] })), ...own];
         inputsChanged();
       };
     });
@@ -305,7 +316,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
       newPrompt.oninput = (ev) => {
         state.newQPrompt = ev.target.value;
         const btn = host.querySelector("#check-add-q");
-        if (btn) btn.disabled = state.busy || state.questions.length >= 10 || !state.newQPrompt.trim();
+        if (btn) btn.disabled = state.busy || state.questions.length >= MAX_QUESTIONS || !state.newQPrompt.trim();
       };
     }
     const newKind = host.querySelector("#check-new-kind");
@@ -337,18 +348,21 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
     host.querySelector("#check-run")?.addEventListener("click", async () => {
       const runId = crypto.randomUUID();
       state.runId = runId;
+      const questions = [...state.questions];
       renderInto(host);
       try {
         const results = await invoke("run_document_check", {
           runId,
           documents: state.documents,
-          questions: state.questions,
+          questions,
         });
         if (results === null) {
           notice("Document check stopped.");
           return;
         }
         state.results = results;
+        state.checkedQuestions = questions;
+        state.outdated = false;
       } catch (err) {
         notice(String(err));
       } finally {
@@ -381,7 +395,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
     if (copyBtn) {
       copyBtn.onclick = async () => {
         try {
-          await navigator.clipboard.writeText(resultsToCsv(state.questions, state.results));
+          await navigator.clipboard.writeText(resultsToCsv(state.checkedQuestions, state.results));
           notice("Copied results as CSV.");
         } catch {
           notice("Could not access clipboard.");
@@ -395,7 +409,7 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
         try {
           const savedPath = await invoke("export_document_check_csv", {
             workspacePath: getWorkspace(),
-            questions: state.questions,
+            questions: state.checkedQuestions,
             results: state.results,
           });
           notice(`Saved spreadsheet to ${savedPath}.`);
