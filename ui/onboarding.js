@@ -107,12 +107,23 @@ export function friendlyRuntimeError(raw) {
   if (/out of memory|enough free memory|failed to allocate|bad_alloc/i.test(text)) {
     return "This computer doesn't have enough free memory for this model. Try a lighter model in Models.";
   }
-  if (/damaged|corrupt|incomplete|not a valid local model|sha-?256|checksum/i.test(text)) {
+  if (/(sha-?256|checksum) (mismatch|did not match)/i.test(text)) {
+    return "The download didn't pass Keel's safety check, so it was thrown away. Try again to get a clean copy.";
+  }
+  // Documents, keys and other files can be damaged too, and say so themselves.
+  if (/\b(model|gguf)\b/i.test(text) && /damaged|corrupt|incomplete|not a valid local model/i.test(text)) {
     return "This model file looks damaged. Open Models and click Repair to download a clean copy.";
   }
-  if (/127\.0\.0\.1|localhost|\/v1\/chat\/completions|could not reach model endpoint|connection refused|error sending request/i.test(text)) {
+  if (/127\.0\.0\.1|localhost|\/v1\/chat\/completions|could not reach model endpoint|connection refused/i.test(text)) {
     return "Your AI stopped responding. Try sending your message again, or pick another model.";
   }
+  if (/error sending request|dns error/i.test(text)) {
+    return "Keel couldn't reach the internet. Check your connection, then try again.";
+  }
+  if (/^MCP request timed out/i.test(text)) {
+    return "The connector took too long to answer. Try again, or turn it off in Connectors.";
+  }
+  if (/^(shell command|arena view) timed out/i.test(text)) return text;
   if (/llama-server|llama\.cpp|model runner exited|exit status/i.test(text)) {
     return "This model couldn't start on this computer. Try a lighter model in Models.";
   }
