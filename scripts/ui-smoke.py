@@ -27,8 +27,9 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  window.__test.calls.push({cmd,args});
  let result;
  switch(cmd) {
- case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'},...(window.__test.includeQueueModels ? [{id:'q-alpha',name:'Alpha 2B',installed:false,damaged:false,quantization:'Q4',bytes:1200000000,detail:'Compact model',tier:'fast'},{id:'q-beta',name:'Beta 4B',installed:false,damaged:false,quantization:'Q4',bytes:2400000000,detail:'Everyday model',tier:'balanced'},{id:'q-gamma',name:'Gamma 9B',installed:false,damaged:false,quantization:'Q2_0',bytes:3600000000,detail:'Stronger model',tier:'balanced'}] : [])].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),download_queue:dlQueueSnap(),sessions:sessions.map(s=>({...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:[],ocr_available:true,system_ram_gb:16};break;
- case 'refresh_mcp_servers': result=[];break;
+ case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'},...(window.__test.includeQueueModels ? [{id:'q-alpha',name:'Alpha 2B',installed:false,damaged:false,quantization:'Q4',bytes:1200000000,detail:'Compact model',tier:'fast'},{id:'q-beta',name:'Beta 4B',installed:false,damaged:false,quantization:'Q4',bytes:2400000000,detail:'Everyday model',tier:'balanced'},{id:'q-gamma',name:'Gamma 9B',installed:false,damaged:false,quantization:'Q2_0',bytes:3600000000,detail:'Stronger model',tier:'balanced'}] : [])].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),download_queue:dlQueueSnap(),sessions:sessions.map(s=>({message_count:s.messages.length,...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:window.__test.mcpServers || [],ocr_available:true,system_ram_gb:16};break;
+ case 'refresh_mcp_servers': result=window.__test.mcpServers || [];break;
+ case 'remove_mcp_server': result=window.__test.mcpServers=window.__test.mcpServers.filter(s=>s.name!==args.name);break;
  case 'toggle_mcp_server': result=[];break;
  case 'set_workspace_mcp_trust': result=[];break;
  case 'is_directory': result=false;break;
@@ -717,6 +718,57 @@ async def keelbot_schedules(browser, port):
     await page.screenshot(path=str(OUTPUT / 'keelbot-notes.png'))
     assert not page.errors, page.errors
     await page.close()
+
+async def keyboard_and_small_window(browser, port):
+    """Chats and models open without a mouse, the list of chats has room in the
+    smallest window, and a custom tool is not removed by one click."""
+    page = await new_page(browser, port)
+    await page.evaluate("window.__test.mcpServers=[{name:'files',command:'npx',args:[],env:{},enabled:false,scope:'global'}]")
+    for text in ('Plan my weekend', 'Find a bike'):
+        await page.locator('.sidebar-new-thread').click()
+        await page.locator('#prompt-input').fill(text)
+        await page.locator('#send-btn').click()
+        await page.locator('.recent-item.active').get_by_text(text, exact=True).wait_for()
+        await page.locator('#send-btn').wait_for()
+    await page.set_viewport_size({'width': 880, 'height': 600})
+    chats = page.locator('.recent-open')
+    first = await chats.nth(0).bounding_box()
+    second = await chats.nth(1).bounding_box()
+    room = await page.locator('.sidebar-scroll').evaluate('(el) => el.clientHeight')
+    assert room >= 100, room
+    assert first and second
+    await page.screenshot(path=str(OUTPUT / 'sidebar-smallest-window.png'))
+    other = page.locator('.recent-item:not(.active) .recent-open').first
+    title = await other.locator('.recent-title').inner_text()
+    await page.locator('#thread-search').focus()
+    for _ in range(40):
+        await page.keyboard.press('Tab')
+        if await other.evaluate('(el) => el === document.activeElement'):
+            break
+    await page.keyboard.press('Enter')
+    await page.locator('.recent-item.active').get_by_text(title, exact=True).wait_for()
+
+    await page.set_viewport_size({'width': 1440, 'height': 1000})
+    await page.evaluate("window.__test.includeQueueModels = true")
+    await page.locator('[data-view=models]').click()
+    name = page.locator('[data-select-model="q-beta"] .model-name-btn')
+    await name.focus()
+    await page.keyboard.press('Enter')
+    await page.locator('.models-inspector-col').get_by_role('heading', name='Beta 4B').wait_for()
+    assert await name.evaluate('(el) => el === document.activeElement')
+
+    await page.locator('[data-view=connectors]').click()
+    remove = page.locator('[data-rm-mcp="files"]')
+    await remove.click()
+    await page.get_by_text('Remove “files”?').wait_for()
+    await page.locator('#confirm-cancel-btn').click()
+    assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='remove_mcp_server')")
+    await remove.click()
+    await page.locator('#confirm-ok-btn').click()
+    await remove.wait_for(state='detached')
+    assert not page.errors, page.errors
+    await page.close()
+
 
 async def github_account(browser, port):
     page = await new_page(browser, port)
@@ -1487,6 +1539,7 @@ async def main(port):
         await typed_text_stays(browser, port)
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
+        await keyboard_and_small_window(browser, port)
         await github_account(browser, port)
         await search_service(browser, port)
         await acp_code_mode(browser, port)

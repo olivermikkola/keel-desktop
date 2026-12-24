@@ -1107,6 +1107,8 @@ function renderSidebar() {
   const b = appState.bootstrap;
   if (!b) return;
 
+  // Redrawing the list must not throw a keyboard user back to the top of the window.
+  const focusedChat = els.sessionsList.contains(document.activeElement) ? document.activeElement.dataset.openChat : null;
   els.sessionsList.innerHTML = "";
   const projectsList = document.getElementById("projects-list");
   projectsList.innerHTML = `<button class="project-row ${!appState.activeProjectId ? "active" : ""}" data-project="">All conversations</button>` + (b.projects || []).map((project) => `<div class="project-row-wrap"><button class="project-row ${appState.activeProjectId === project.id ? "active" : ""}" data-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button><button class="text-action" data-edit-project="${escapeHtml(project.id)}" aria-label="Edit ${escapeHtml(project.name)}">⋯</button></div>`).join("");
@@ -1130,9 +1132,11 @@ function renderSidebar() {
     const row = document.createElement("div");
     row.className = `recent-item ${appState.session?.id === s.id ? "active" : ""}`;
     row.innerHTML = `
-      <span class="recent-mode">${MODES[modeForPreset(s.app_preset)].title}</span><span class="recent-title">${s.pinned ? "⌑ " : ""}${escapeHtml(s.title)}</span>
-      <span class="recent-age">${escapeHtml(formatRelativeTime(s.updated_at))}</span>
-      <button class="recent-del" title="Delete chat" aria-label="Delete chat">&times;</button>
+      <button class="recent-open" data-open-chat="${escapeHtml(s.id)}" ${appState.session?.id === s.id ? 'aria-current="true"' : ""}>
+        <span class="recent-mode">${MODES[modeForPreset(s.app_preset)].title}</span><span class="recent-title">${s.pinned ? "⌑ " : ""}${escapeHtml(s.title)}</span>
+        <span class="recent-age">${escapeHtml(formatRelativeTime(s.updated_at))}</span>
+      </button>
+      <button class="recent-del" title="Delete chat" aria-label="Delete chat ${escapeHtml(s.title)}">&times;</button>
     `;
     row.onclick = (e) => {
       if (e.target.closest(".recent-del")) return;
@@ -1163,6 +1167,7 @@ function renderSidebar() {
       document.getElementById("global-notice").appendChild(undo);
     };
     els.sessionsList.appendChild(row);
+    if (focusedChat === s.id) row.querySelector(".recent-open").focus({ preventScroll: true });
   }
 
   const rt = b.runtime;
@@ -2954,7 +2959,7 @@ function renderModelsWorkspace() {
         <div class="model-clean-row ${isSelected ? "active" : ""} ${m.damaged ? "damaged" : ""}" data-select-model="${escapeHtml(m.id)}">
           <div class="grow">
             <div class="model-clean-title">
-              <span>${escapeHtml(m.name)}</span>
+              <button type="button" class="model-name-btn" aria-pressed="${isSelected}">${escapeHtml(m.name)}</button>
               ${badgeText ? `<span class="${badgeClass}">${escapeHtml(badgeText)}</span>` : ""}
               ${fitBadge ? `<span class="${fitBadgeClass}" title="${escapeHtml(fitBadge.detail)}">${escapeHtml(fitBadge.status)}</span>` : ""}
             </div>
@@ -3284,9 +3289,11 @@ function renderModelsWorkspace() {
   });
   els.viewModels.querySelectorAll("[data-select-model]").forEach((row) => {
     row.onclick = (e) => {
-      if (e.target.closest("button")) return;
-      appState.selectedModelInspectorId = row.getAttribute("data-select-model");
+      if (e.target.closest("button:not(.model-name-btn)")) return;
+      const id = row.getAttribute("data-select-model");
+      appState.selectedModelInspectorId = id;
       renderModelsWorkspace();
+      els.viewModels.querySelector(`[data-select-model="${CSS.escape(id)}"] .model-name-btn`)?.focus({ preventScroll: true });
     };
   });
   els.viewModels.querySelectorAll("[data-start-model]").forEach((btn) => {
@@ -3651,21 +3658,22 @@ function renderConnectorsWorkspace() {
     };
   });
   els.viewConnectors.querySelectorAll("[data-rm-mcp]").forEach((btn) => {
-    btn.onclick = async () => {
-      try {
-        btn.disabled = true;
-        const updated = await invoke("remove_mcp_server", {
-          name: btn.getAttribute("data-rm-mcp"),
-          scope: btn.getAttribute("data-rm-scope") || "global",
-          workspacePath: appState.workspacePath,
-        });
-        appState.bootstrap.mcp_servers = updated;
-        renderConnectorsWorkspace();
-      } catch (err) {
-        showToast(friendlyRuntimeError(err));
-        btn.disabled = false;
-      }
-    };
+    const name = btn.getAttribute("data-rm-mcp");
+    const scope = btn.getAttribute("data-rm-scope") || "global";
+    btn.onclick = () => confirmAction(
+      `Remove “${name}”?`,
+      "Its command and settings are deleted. To use it again, you have to enter them again. To stop it for now, choose Disable instead.",
+      "Remove",
+      async () => {
+        try {
+          const updated = await invoke("remove_mcp_server", { name, scope, workspacePath: appState.workspacePath });
+          appState.bootstrap.mcp_servers = updated;
+          renderConnectorsWorkspace();
+        } catch (err) {
+          showToast(friendlyRuntimeError(err));
+        }
+      },
+    );
   });
 }
 
