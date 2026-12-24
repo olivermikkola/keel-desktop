@@ -224,7 +224,7 @@ const everyday = createEveryday({
   invoke, state: () => appState, refresh: refreshBootstrap, render: renderAll,
   modal: openModal, closeModal, toast: showToast, renderSidebar,
   selectProject: async (id) => {
-    if (appState.streaming) return;
+    if (replyInTheWay()) return;
     appState.activeProjectId = id;
     appState.searchResults = null;
     const searchInput = document.getElementById("thread-search");
@@ -557,9 +557,28 @@ function renderToolOrEditHtml(tool) {
   `;
 }
 
+// Creating pictures and videos needs the memory that the reply is using.
+const VIEWS_DURING_REPLY = ["home", "keelbot", "library", "models", "connectors"];
+
+/** Says why nothing happens when a click has to wait for the reply. */
+function replyInTheWay() {
+  if (appState.streaming) showToast("Keel is still answering. Wait for it to finish, or press Stop first.");
+  return appState.streaming;
+}
+
+/** Runs `run` at once, or after a yes when it would end work that is going on. */
+async function askBeforeStoppingWork(question, confirmLabel, run) {
+  const running = await invoke("running_work").catch(() => []);
+  const names = (running || []).map((name) => `“${name}”`);
+  if (appState.streaming) names.unshift("the reply in your chat");
+  if (!names.length) return run();
+  confirmAction(question, `Keel is still working on ${names.join(" and ")}. This stops if you continue.`, confirmLabel, run);
+}
+
 async function setActiveView(view) {
-  const backToActiveRun = ["home", "keelbot"].includes(appState.activeView) && modeForPreset(appState.session?.app_preset) === view;
-  if (appState.choosingWorkspace || (appState.streaming && !["home", "keelbot"].includes(view) && !backToActiveRun)) return;
+  if (appState.choosingWorkspace) return;
+  const backToActiveRun = !MODES[appState.activeView] && modeForPreset(appState.session?.app_preset) === view;
+  if (!VIEWS_DURING_REPLY.includes(view) && !backToActiveRun && replyInTheWay()) return;
   if (MODES[view]) {
     const currentPreset = appState.session?.app_preset;
     const returningFromWorkSubApp = view === "work" && appState.activeView === "work" && currentPreset && currentPreset !== "general";
@@ -575,9 +594,7 @@ async function setActiveView(view) {
   }
   appState.activeView = view;
   if (view === "home" && !appState.streaming) await refreshBootstrap();
-  if (view === "models") {
-    await refreshBootstrap();
-  }
+  if (view === "models" && !appState.streaming) await refreshBootstrap();
   if (view === "connectors" && appState.bootstrap) {
     if (!appState.streaming) await refreshBootstrap();
     try {
@@ -847,7 +864,7 @@ function hasViewerContent() {
 }
 
 async function createNewSession(preset = "chat", workspacePath = appState.workspacePath) {
-  if (appState.streaming) return;
+  if (replyInTheWay()) return;
   saveDraft();
   workspacePath = await invoke("folder_for_new_chat", { workspacePath });
   const reusableId = findReusableEmptySession(appState.bootstrap?.sessions || [], {
@@ -901,7 +918,8 @@ function activeWorkspacePath() {
 }
 
 async function loadSession(id) {
-  if (appState.streaming) return;
+  if (appState.streaming && id === appState.session?.id) return setActiveView(modeForPreset(appState.session.app_preset));
+  if (replyInTheWay()) return;
   saveDraft();
   appState.lastContextTokens = 0;
   appState.lastAnswerSeconds = 0;
@@ -1091,7 +1109,7 @@ function renderSidebar() {
   const projectsList = document.getElementById("projects-list");
   projectsList.innerHTML = `<button class="project-row ${!appState.activeProjectId ? "active" : ""}" data-project="">All conversations</button>` + (b.projects || []).map((project) => `<div class="project-row-wrap"><button class="project-row ${appState.activeProjectId === project.id ? "active" : ""}" data-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button><button class="text-action" data-edit-project="${escapeHtml(project.id)}" aria-label="Edit ${escapeHtml(project.name)}">⋯</button></div>`).join("");
   projectsList.querySelectorAll("[data-project]").forEach((button) => { button.onclick = async () => {
-    if (appState.streaming) return;
+    if (replyInTheWay()) return;
     appState.activeProjectId = button.dataset.project || null; appState.searchResults = null;
     const searchInput = document.getElementById("thread-search");
     if (searchInput) searchInput.value = "";
@@ -1120,7 +1138,7 @@ function renderSidebar() {
     };
     row.querySelector(".recent-del").onclick = async (e) => {
       e.stopPropagation();
-      if (appState.streaming) return;
+      if (replyInTheWay()) return;
       const remaining = await invoke("delete_session_cmd", { id: s.id });
       drafts.delete(s.id);
       try { localStorage.removeItem(`keel_draft_${s.id}`); } catch { /* Ignore storage errors. */ }
@@ -1386,6 +1404,10 @@ function closeModelSwitcher() {
 async function switchToModel(modelId) {
   if (appState.busyModelId || appState.waking) return;
   closeModelSwitcher();
+  return askBeforeStoppingWork("Switch to another model now?", "Switch model", () => startOtherModel(modelId));
+}
+
+async function startOtherModel(modelId) {
   appState.busyModelId = modelId;
   appState.busyModelAction = "starting";
   renderAll();
@@ -1708,13 +1730,7 @@ function renderModelSwitcher() {
   });
   menu.querySelector("#switcher-stop")?.addEventListener("click", async () => {
     closeModelSwitcher();
-    try {
-      await invoke("stop_runtime");
-      await refreshBootstrap();
-      renderAll();
-    } catch (err) {
-      showToast(friendlyRuntimeError(err));
-    }
+    await turnAiOff();
   });
   menu.querySelector("#switcher-discover")?.addEventListener("click", () => {
     closeModelSwitcher();
@@ -1725,6 +1741,18 @@ function renderModelSwitcher() {
   menu.querySelector("#switcher-browse")?.addEventListener("click", () => {
     closeModelSwitcher();
     setActiveView("models");
+  });
+}
+
+async function turnAiOff() {
+  await askBeforeStoppingWork("Turn the AI off now?", "Turn off", async () => {
+    try {
+      await invoke("stop_runtime");
+      await refreshBootstrap();
+      renderAll();
+    } catch (err) {
+      showToast(friendlyRuntimeError(err));
+    }
   });
 }
 
@@ -3276,13 +3304,7 @@ function renderModelsWorkspace() {
   });
 
   document.getElementById("insp-stop-rt")?.addEventListener("click", async () => {
-    try {
-      await invoke("stop_runtime");
-      await refreshBootstrap();
-      renderAll();
-    } catch (err) {
-      showToast(friendlyRuntimeError(err));
-    }
+    await turnAiOff();
   });
   document.getElementById("insp-start-rt")?.addEventListener("click", () => {
     if (inspected) switchToModel(inspected.id);
@@ -5097,7 +5119,8 @@ function wireUi() {
       if (appState.modelSwitcherOpen) { closeModelSwitcher(); return; }
       if (modalOpen) { closeModal(); return; }
       if (welcome.isOpen()) return;
-      if (appState.streaming) {
+      // Only where the reply is on screen, so that nobody ends it without seeing it.
+      if (appState.streaming && MODES[appState.activeView]) {
         els.stopBtn.click();
       }
     }

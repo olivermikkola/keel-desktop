@@ -162,6 +162,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  cfg.recent_workspaces=[args.path];result=args.path;break;}
  case 'start_model':runtime={...runtime,state:'running',active_model_id:args.modelId || 'test'};cfg.external_base_url=null;cfg.external_model_name=null;result=runtime;break;
  case 'auto_start_model':runtime={...runtime,state:'running',active_model_id:'test'};result=runtime;break;
+ case 'running_work':result=window.__test.runningWork || [];break;
  case 'stop_runtime':runtime={...runtime,state:'stopped',active_model_id:null};cfg.external_base_url=null;cfg.external_model_name=null;result=runtime;break;
  case 'clear_external_endpoint':runtime={...runtime,state:'stopped',active_model_id:null};cfg.external_base_url=null;cfg.external_model_name=null;result=runtime;break;
  case 'download_catalog_model':window.__test.includeDamaged=false;result=[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'}];break;
@@ -842,6 +843,49 @@ async def home_activity(browser, port):
     assert not page.errors, page.errors
     await page.close()
 
+async def screens_during_a_reply(browser, port):
+    """Looking around is fine during a reply; what must wait says so; and nothing
+    stops running work without asking."""
+    page = await new_page(browser, port)
+    await page.evaluate("window.__test.holdDesktopTurn=true")
+    await page.locator('#prompt-input').fill('What is the weather?')
+    await page.locator('#send-btn').click()
+    await page.locator('#stop-btn').wait_for()
+    notice = page.locator('#global-notice')
+    for view in ('models', 'library', 'connectors'):
+        await page.locator(f'.mode-nav-item[data-view="{view}"]').click()
+        await page.locator(f'#view-{view}').wait_for(state='visible')
+        await page.keyboard.press('Escape')
+    assert await notice.is_hidden()
+    await page.locator('.mode-nav-item[data-view="tools"]').click()
+    await notice.get_by_text('Keel is still answering').wait_for()
+
+    # Back to the reply, which Escape on another screen did not stop.
+    await page.locator('.mode-nav-item[data-view="chat"]').click()
+    await page.locator('#stop-btn').wait_for()
+
+    async def turn_off(answer):
+        await page.locator('#model-pill-btn').click()
+        await page.locator('#switcher-stop').click()
+        await page.get_by_text('This stops if you continue.').wait_for()
+        text = await page.locator('#modal-body').inner_text()
+        await page.locator(answer).click()
+        return text
+
+    text = await turn_off('#confirm-cancel-btn')
+    assert 'the reply in your chat' in text, text
+    await page.evaluate("window.__test.finishDesktopTurn()")
+    await page.locator('#send-btn').wait_for()
+    await page.evaluate("window.__test.runningWork=['Morning mail']")
+    text = await turn_off('#confirm-cancel-btn')
+    assert '“Morning mail”' in text and 'reply' not in text, text
+    assert await page.evaluate("window.__TAURI__.core.invoke('get_runtime_status').then(r=>r.state)") == 'running'
+    await turn_off('#confirm-ok-btn')
+    await page.wait_for_function("window.__TAURI__.core.invoke('get_runtime_status').then(r=>r.state==='stopped')")
+    assert not page.errors, page.errors
+    await page.close()
+
+
 async def acp_code_mode(browser, port):
     """Code mode on Keel Code (CLI) over ACP: Code settings from the engine
     pill (tool set), then a live turn with a thought, a tool call, a GUI
@@ -1367,6 +1411,7 @@ async def main(port):
         await side_panel(browser, port)
         await job_chats_stay_closed(browser, port)
         await home_activity(browser, port)
+        await screens_during_a_reply(browser, port)
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
         await github_account(browser, port)

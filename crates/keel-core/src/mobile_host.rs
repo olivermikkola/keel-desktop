@@ -2260,6 +2260,27 @@ impl MobileHostRuntime {
         self.schedules.lock().await.clone()
     }
 
+    /// Names of the jobs and phone chats that use the model now.
+    pub async fn running_work(&self) -> Vec<String> {
+        let busy: Vec<String> = self
+            .lock_turns()
+            .iter()
+            .filter(|(_, turn)| matches!(turn.status.as_str(), "running" | "waiting_approval"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let jobs = self.list_schedules().await;
+        busy.into_iter()
+            .map(|id| {
+                let job = jobs
+                    .iter()
+                    .find(|job| job.last_thread_id.as_ref() == Some(&id));
+                job.map(|job| job.name.clone())
+                    .or_else(|| Some(load_session(&self.data_dir, &id).ok()?.title))
+                    .unwrap_or_else(|| "a chat".to_string())
+            })
+            .collect()
+    }
+
     /// Every job with what it is waiting for, for the Keelbot page.
     pub async fn schedule_overview(&self) -> Vec<ScheduleOverview> {
         self.list_schedules()
