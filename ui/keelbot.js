@@ -204,7 +204,7 @@ const RUN_TEXT = {
 function resultHtml(run, open) {
   const failed = run.status !== "done";
   const body = failed
-    ? `<p>${escapeHtml(run.error || `Keel was closed while the job was running. ${run.job.repeat ? "It runs again at its next time." : "Press Run now to start it again."}`)}</p>`
+    ? `<p>${escapeHtml(run.error || `Keel was closed while the job was running. ${run.job.repeat ? "It runs again at its next time." : "Press Run now to start it again."}`)}</p>${run.summary ? renderMarkdown(run.summary) : ""}`
     : renderMarkdown(run.summary || "The job finished without writing anything.");
   return `
     <details class="keelbot-result ${failed ? "failed" : ""}" data-run="${escapeHtml(run.id)}" ${open ? "open" : ""}>
