@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the two programs Voice uses, unchanged, from pinned sources:
+# Builds the two programs Voice uses, from pinned and unchanged sources:
 #   piper-tts (reads aloud, GPL-3.0) and parakeet-cli from whisper.cpp (listens, MIT).
 # Keel starts them as separate programs. The archive holds their licences, and the
 # source archive next to it holds everything needed to build Piper again.
@@ -35,6 +35,8 @@ case "$platform" in
     whisper_flags=(-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON)
     ;;
 esac
+# Windows would need another runtime file for OpenMP; ggml has its own threads.
+case "$platform" in windows-*) whisper_flags+=(-DGGML_OPENMP=OFF) ;; esac
 
 cmake -S "$work/piper/libpiper" -B "$work/piper-build" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$out/piper" -DCMAKE_INSTALL_RPATH="$rpath"
@@ -54,6 +56,27 @@ bin="$work/whisper-build/bin"
 find "$bin" -maxdepth 1 \( -name 'parakeet-cli' -o -name 'parakeet-cli.exe' -o -name '*.so*' -o -name '*.dll' \) \
   -exec cp -P {} "$out/listen/" \;
 
+if [[ "$platform" = windows-* ]]; then
+  # Both programs take file names in the system's text encoding. UTF-8 makes
+  # every name work, such as C:\Users\Päivi.
+  cat > "$work/utf8.manifest" <<XML
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <application><windowsSettings>
+    <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+  </windowsSettings></application>
+</assembly>
+XML
+  mt=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/mt.exe | sort -V | tail -1)
+  vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath)
+  runtime=$(ls -d "$(cygpath "$vs")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT | sort -V | tail -1)
+  for exe in "$out/piper/bin/piper_exe.exe" "$out/listen/parakeet-cli.exe"; do
+    "$mt" -nologo -manifest "$(cygpath -w "$work/utf8.manifest")" "-outputresource:$(cygpath -w "$exe");#1"
+    # A new Windows may not have the C++ runtime.
+    cp "$runtime"/{msvcp140,msvcp140_1,vcruntime140,vcruntime140_1}.dll "$(dirname "$exe")/"
+  done
+fi
+
 cp "$work/piper/COPYING" "$out/licenses/piper-GPL-3.0.txt"
 cp "$work"/piper/licenses/* "$out/licenses/"
 cp "$work/whisper/LICENSE" "$out/licenses/whisper.cpp-MIT.txt"
@@ -64,7 +87,7 @@ find "$jtalk" -maxdepth 2 -iname 'COPYING*' -exec cp {} "$out/licenses/open_jtal
 find "$work/piper/libpiper/lib" -maxdepth 2 -name LICENSE -exec cp {} "$out/licenses/onnxruntime-MIT.txt" \;
 find "$work/piper/libpiper/lib" -maxdepth 2 -name ThirdPartyNotices.txt -exec cp {} "$out/licenses/onnxruntime-parts.txt" \;
 cat > "$out/README.txt" <<TXT
-Two programs that Keel Desktop starts for Voice. Built unchanged by
+Two programs that Keel Desktop starts for Voice. Built from unchanged sources by
 scripts/build-speech-tools.sh in https://github.com/olivermikkola/keel-desktop
 
 piper/   Piper 1.9.2 with espeak-ng, GPL-3.0. https://github.com/OHF-Voice/piper1-gpl

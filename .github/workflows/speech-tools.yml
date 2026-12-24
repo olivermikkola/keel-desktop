@@ -68,4 +68,4 @@ jobs:
           sha256sum files/*.tar.gz
           gh release create "$TAG" files/*.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --latest=false --title "Speech tools ($TAG)" \
-            --notes "Piper 1.9.2 (GPL-3.0) and parakeet-cli from whisper.cpp (MIT), built unchanged. Keel Desktop downloads these for Voice; there is nothing to install by hand. The source code of Piper and the parts built into it is in keel-speech-source.tar.gz."
+            --notes "Piper 1.9.2 (GPL-3.0) and parakeet-cli from whisper.cpp (MIT), built from unchanged sources. Keel Desktop downloads these for Voice; there is nothing to install by hand. The source code of Piper and the parts built into it is in keel-speech-source.tar.gz."
