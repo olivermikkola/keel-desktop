@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex, RwLock};
 
@@ -59,6 +61,69 @@ struct SharedLanState {
     host_name: String,
     lan_url: String,
     http_port: u16,
+}
+
+/// Different wrong PINs one device may try before it has to wait.
+const MAX_WRONG_PINS: u32 = 10;
+const WRONG_PIN_WAIT: Duration = Duration::from_secs(10 * 60);
+const MAX_HEAD_BYTES: u64 = 32 * 1024;
+const MAX_REQUEST_TIME: Duration = Duration::from_secs(30);
+
+/// Counts wrong PINs per device, so that a six-digit PIN cannot be guessed.
+#[derive(Default)]
+struct PinGuard {
+    devices: HashMap<IpAddr, WrongPins>,
+}
+
+struct WrongPins {
+    count: u32,
+    last: String,
+    at: Instant,
+}
+
+enum PinCheck {
+    Right,
+    Wrong,
+    Wait,
+}
+
+impl PinGuard {
+    fn check(
+        &mut self,
+        device: IpAddr,
+        provided: Option<&str>,
+        expected: &str,
+        now: Instant,
+    ) -> PinCheck {
+        self.devices
+            .retain(|_, wrong| now.duration_since(wrong.at) < WRONG_PIN_WAIT);
+        if self
+            .devices
+            .get(&device)
+            .is_some_and(|wrong| wrong.count >= MAX_WRONG_PINS)
+        {
+            return PinCheck::Wait;
+        }
+        let Some(provided) = provided else {
+            return PinCheck::Wrong;
+        };
+        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            self.devices.remove(&device);
+            return PinCheck::Right;
+        }
+        let wrong = self.devices.entry(device).or_insert(WrongPins {
+            count: 0,
+            last: String::new(),
+            at: now,
+        });
+        // A console that keeps sending its old PIN is not guessing.
+        if wrong.count == 0 || wrong.last != provided {
+            wrong.count += 1;
+            wrong.last = provided.to_string();
+            wrong.at = now;
+        }
+        PinCheck::Wrong
+    }
 }
 
 pub struct LanHostManager {
@@ -164,19 +229,21 @@ impl LanHostManager {
                 .timeout(std::time::Duration::from_secs(180))
                 .build()
                 .unwrap_or_default();
+            let pins = Arc::new(std::sync::Mutex::new(PinGuard::default()));
             loop {
                 tokio::select! {
                     _ = rx_http.changed() => {
                         if *rx_http.borrow() { break; }
                     }
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else { break; };
+                        let Ok((stream, peer)) = accepted else { break; };
                         let st = Arc::clone(&shared_http);
                         let cl = client.clone();
                         let live = live_http.clone();
+                        let pins = Arc::clone(&pins);
                         tokio::spawn(async move {
                             refresh_upstream(&st, &live).await;
-                            let _ = handle_http_connection(stream, st, cl).await;
+                            let _ = handle_http_connection(stream, peer.ip(), &pins, st, cl).await;
                         });
                     }
                 }
@@ -314,22 +381,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn handle_http_connection(
-    stream: TcpStream,
-    shared: Arc<RwLock<SharedLanState>>,
-    client: reqwest::Client,
-) -> Result<()> {
-    let (reader_half, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader_half);
+struct LanRequest {
+    request_line: String,
+    pairing_header: Option<String>,
+    auth_bearer: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Reads one request, or `None` when it is empty or its headers are too long.
+async fn read_lan_request<R: AsyncRead + Unpin>(stream: R) -> Result<Option<LanRequest>> {
+    let mut reader = BufReader::new(stream.take(MAX_HEAD_BYTES));
 
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await? == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    let path = target.split('?').next().unwrap_or("/");
 
     let mut content_length: usize = 0;
     let mut pairing_header: Option<String> = None;
@@ -338,6 +404,9 @@ async fn handle_http_connection(
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
+        if !line.ends_with('\n') && reader.get_ref().limit() == 0 {
+            return Ok(None);
+        }
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -361,8 +430,42 @@ async fn handle_http_connection(
 
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
+        // What is already in the buffer was counted as headers.
+        reader.get_mut().set_limit(content_length as u64);
         reader.read_exact(&mut body).await?;
     }
+    Ok(Some(LanRequest {
+        request_line,
+        pairing_header,
+        auth_bearer,
+        body,
+    }))
+}
+
+async fn handle_http_connection(
+    stream: TcpStream,
+    device: IpAddr,
+    pins: &std::sync::Mutex<PinGuard>,
+    shared: Arc<RwLock<SharedLanState>>,
+    client: reqwest::Client,
+) -> Result<()> {
+    let (reader_half, mut writer) = stream.into_split();
+    let request = tokio::time::timeout(MAX_REQUEST_TIME, read_lan_request(reader_half))
+        .await
+        .context("The request took too long")??;
+    let Some(LanRequest {
+        request_line,
+        pairing_header,
+        auth_bearer,
+        body,
+    }) = request
+    else {
+        return Ok(());
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         write_cors_empty(&mut writer).await?;
@@ -379,13 +482,22 @@ async fn handle_http_connection(
     let snapshot = shared.read().await.clone();
     if let Some(ref expected_pin) = snapshot.pairing_pin {
         let provided = pairing_header.as_deref().or(auth_bearer.as_deref());
-        let authorized = provided
-            .map(|p| constant_time_eq(p.as_bytes(), expected_pin.as_bytes()))
-            .unwrap_or(false);
-        if !authorized {
-            let err = br#"{"error":"Keel Desktop pairing PIN is missing or invalid."}"#;
-            write_json_response(&mut writer, 401, "Unauthorized", err).await?;
-            return Ok(());
+        let check = pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check(device, provided, expected_pin, Instant::now());
+        match check {
+            PinCheck::Right => {}
+            PinCheck::Wrong => {
+                let err = br#"{"error":"Keel Desktop pairing PIN is missing or invalid."}"#;
+                write_json_response(&mut writer, 401, "Unauthorized", err).await?;
+                return Ok(());
+            }
+            PinCheck::Wait => {
+                let err = br#"{"error":"Too many wrong PINs from this device. Wait 10 minutes, then try again."}"#;
+                write_json_response(&mut writer, 429, "Too Many Requests", err).await?;
+                return Ok(());
+            }
         }
     }
 
@@ -518,6 +630,54 @@ mod tests {
             mgr.shared.read().await.upstream.base_url,
             "http://127.0.0.1:9102/v1"
         );
+    }
+
+    #[test]
+    fn guessing_the_pin_stops_after_ten_tries() {
+        let mut pins = PinGuard::default();
+        let start = Instant::now();
+        let guesser = IpAddr::from([192, 168, 1, 20]);
+        let console = IpAddr::from([192, 168, 1, 30]);
+        // The console sends an old PIN again and again, then the right one.
+        for _ in 0..50 {
+            let old = pins.check(console, Some("111111"), "424242", start);
+            assert!(matches!(old, PinCheck::Wrong));
+            assert!(matches!(
+                pins.check(console, None, "424242", start),
+                PinCheck::Wrong
+            ));
+        }
+        for n in 0..MAX_WRONG_PINS {
+            let guess = (500_000 + n).to_string();
+            let wrong = pins.check(guesser, Some(&guess), "424242", start);
+            assert!(matches!(wrong, PinCheck::Wrong));
+        }
+        let mut right = |device, now| pins.check(device, Some("424242"), "424242", now);
+        assert!(matches!(right(guesser, start), PinCheck::Wait));
+        assert!(matches!(right(console, start), PinCheck::Right));
+        assert!(matches!(
+            right(guesser, start + WRONG_PIN_WAIT),
+            PinCheck::Right
+        ));
+    }
+
+    #[tokio::test]
+    async fn long_headers_are_dropped_but_a_long_message_is_read() {
+        let body = vec![b'a'; 300_000];
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nX-Keel-Pairing-Code: 424242\r\n";
+        let mut whole = format!("{head}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        whole.extend_from_slice(&body);
+        let read = read_lan_request(&whole[..]).await.unwrap().unwrap();
+        assert_eq!(read.pairing_header.as_deref(), Some("424242"));
+        assert_eq!(read.body, body);
+
+        let long = "a".repeat(MAX_HEAD_BYTES as usize);
+        for request in [long.clone(), format!("{head}X-Long: {long}\r\n\r\n")] {
+            assert!(read_lan_request(request.as_bytes())
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
