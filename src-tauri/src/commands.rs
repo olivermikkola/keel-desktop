@@ -18,6 +18,7 @@ use keel_core::mcp::{
     load_workspace_mcp_config, save_global_mcp_config, save_workspace_mcp_config, McpScope,
     McpServerConfig, McpServerStatus, McpToolInfo,
 };
+use keel_core::mobile_host::MobileHostStatus;
 use keel_core::model_check::{self, ModelCheckReport};
 use keel_core::models::{
     candidate_models_for_auto_start, catalog_download_url, clear_pending_download,
@@ -4149,13 +4150,16 @@ pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<Str
 #[tauri::command]
 pub async fn get_mobile_host_status(
     state: State<'_, AppState>,
-) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+) -> Result<MobileHostStatus, String> {
     let guard = state.mobile_host.lock().await;
     if let Some(ref handle) = *guard {
         Ok(handle.status().await)
     } else {
         let port = state.config.lock().await.mobile_host_port;
-        Ok(keel_core::mobile_host::stopped_status(port, None))
+        Ok(MobileHostStatus {
+            phones: state.keelbot.phones().phones(),
+            ..keel_core::mobile_host::stopped_status(port, None)
+        })
     }
 }
 
@@ -4164,7 +4168,7 @@ pub async fn get_mobile_host_status(
 #[tauri::command]
 pub async fn allow_mobile_host_firewall(
     state: State<'_, AppState>,
-) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+) -> Result<MobileHostStatus, String> {
     let port = {
         let guard = state.mobile_host.lock().await;
         match *guard {
@@ -4185,7 +4189,7 @@ pub async fn set_mobile_host_enabled(
     state: State<'_, AppState>,
     enabled: bool,
     port: Option<u16>,
-) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
+) -> Result<MobileHostStatus, String> {
     let chosen_port = {
         let mut cfg = state.config.lock().await;
         if let Some(p) = port.filter(|&p| p >= 1024) {
@@ -4203,7 +4207,10 @@ pub async fn set_mobile_host_enabled(
         if let Some(handle) = guard.take() {
             handle.stop();
         }
-        return Ok(keel_core::mobile_host::stopped_status(chosen_port, None));
+        return Ok(MobileHostStatus {
+            phones: state.keelbot.phones().phones(),
+            ..keel_core::mobile_host::stopped_status(chosen_port, None)
+        });
     }
 
     if let Some(ref existing) = *guard {
@@ -4225,18 +4232,43 @@ pub async fn set_mobile_host_enabled(
 }
 
 #[tauri::command]
-pub async fn rotate_mobile_host_token(
+pub async fn list_phones(
     state: State<'_, AppState>,
-) -> Result<keel_core::mobile_host::MobileHostStatus, String> {
-    let guard = state.mobile_host.lock().await;
-    if let Some(ref handle) = *guard {
-        handle.rotate_token().await.map_err(|e| e.to_string())
-    } else {
-        let _ = keel_core::mobile_host::rotate_host_token(&state.data_dir)
-            .map_err(|e| e.to_string())?;
-        let port = state.config.lock().await.mobile_host_port;
-        Ok(keel_core::mobile_host::stopped_status(port, None))
-    }
+) -> Result<Vec<keel_core::phone_keys::Phone>, String> {
+    Ok(state.keelbot.phones().phones())
+}
+
+/// A new QR code. The old one stops working; paired phones stay.
+#[tauri::command]
+pub async fn new_phone_code(state: State<'_, AppState>) -> Result<(), String> {
+    let result = state.keelbot.phones().new_invitation();
+    result.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn rename_phone(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    let result = state.keelbot.phones().rename(&id, &name);
+    result.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn set_phone_commands(
+    state: State<'_, AppState>,
+    id: String,
+    allowed: bool,
+) -> Result<(), String> {
+    let result = state.keelbot.phones().allow_commands(&id, allowed);
+    result.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn remove_phone(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let result = state.keelbot.phones().remove(&id);
+    result.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -4559,7 +4591,6 @@ mod audio_prepare_pack_vram_wiring {
                 Arc::clone(&config),
                 Arc::clone(&runtime),
                 "test-host".to_string(),
-                String::new(),
                 None,
                 None,
             ),

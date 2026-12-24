@@ -20,6 +20,7 @@ pub mod mobile_host;
 pub mod model_check;
 pub mod models;
 pub mod packs;
+pub mod phone_keys;
 pub mod plan;
 pub mod remote;
 pub mod runtime;

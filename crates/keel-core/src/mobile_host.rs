@@ -1,16 +1,17 @@
 //! Pinned-TLS local host server and 24/7 scheduler for pairing Keel Mobile via QR code.
 //!
 //! Security model:
-//! - Generates and persists a self-signed X.509 certificate and a 256-bit bearer token
-//!   under `<data_dir>/secrets/` (`0o600` on Unix; never written into `config.json`).
+//! - Generates and persists a self-signed X.509 certificate under `<data_dir>/secrets/`
+//!   (`0o600` on Unix; never written into `config.json`).
+//! - Every phone has its own 256-bit bearer key: see [`crate::phone_keys`].
 //! - The QR code (`keelpair://v1?...`) carries the host display name, ordered HTTPS URLs
-//!   (LAN + optional Tailscale), the leaf certificate's SHA-256 fingerprint, and the token.
-//! - Every `/api/v1/*` request requires a matching `Authorization: Bearer <token>` header
-//!   checked in constant time.
+//!   (LAN + optional Tailscale), the leaf certificate's SHA-256 fingerprint, and the
+//!   key for the next phone.
+//! - Every `/api/v1/*` request requires `Authorization: Bearer <key>` of a paired phone.
+//! - A phone may run commands only when that was turned on for it at this computer, and
+//!   each command still needs its own yes.
 
 use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use qrcode::render::{svg, unicode};
 use qrcode::QrCode;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
@@ -33,7 +34,7 @@ use tokio::task::AbortHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::accounts::{Account, AccountAccess};
-use crate::agent::{run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
+use crate::agent::{commands_available, run_agent_turn, AgentEvent, ApprovalDecision, TurnParams};
 use crate::apps::AppPreset;
 use crate::compaction::ChatTurnMessage;
 use crate::job_clock::{next_daily_run, normalize_time, unattended_note};
@@ -41,6 +42,7 @@ use crate::job_runs::{retry_time, LateClock, LateReason};
 use crate::keep_awake::KeepAwake;
 use crate::mcp::McpConfigFile;
 use crate::models::list_models;
+use crate::phone_keys::{Phone, PhoneKeys};
 use crate::remote::load_external_api_key;
 use crate::runtime::RuntimeManager;
 use crate::sessions::{
@@ -69,7 +71,7 @@ const ANSWER_WAIT_SECS: u64 = 12 * 60 * 60;
 const MAX_SCHEDULE_RUNS: usize = 20;
 const MAX_RUN_SUMMARY_CHARS: usize = 4_000;
 
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -98,6 +100,11 @@ pub struct MobileHostStatus {
     pub pending_approvals: usize,
     pub schedule_count: usize,
     pub error: Option<String>,
+    #[serde(default)]
+    pub phones: Vec<Phone>,
+    /// False where Keel itself never runs commands (macOS).
+    #[serde(default)]
+    pub commands_available: bool,
     /// Whether the computer's firewall is likely to keep phones out.
     #[serde(default = "crate::firewall::FirewallStatus::clear")]
     pub firewall: crate::firewall::FirewallStatus,
@@ -553,7 +560,6 @@ pub struct HostIdentity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
     pub fingerprint: String,
-    pub token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -761,7 +767,7 @@ pub struct MobileHostRuntime {
     pub host_name: String,
     pub override_endpoint: Option<EndpointOverride>,
     ensure_model: Option<EnsureModel>,
-    token: Mutex<String>,
+    phones: std::sync::Mutex<PhoneKeys>,
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
     schedule_dispatch: Mutex<()>,
@@ -784,15 +790,23 @@ pub struct MobileHostHandle {
 }
 
 impl MobileHostHandle {
-    pub async fn status(&self) -> MobileHostStatus {
-        let token = self.runtime.current_token().await;
-        let uri = build_pairing_uri(
+    /// What the QR code holds: the way in for one more phone.
+    pub fn pairing_uri(&self) -> Result<String> {
+        let key = self.runtime.phones().invitation()?;
+        Ok(build_pairing_uri(
             &self.runtime.host_name,
             &self.urls,
             &self.fingerprint,
-            &token,
-        );
-        let qr_svg = render_qr_svg(&uri).ok();
+            &key,
+        ))
+    }
+
+    pub async fn status(&self) -> MobileHostStatus {
+        let (uri, error) = match self.pairing_uri() {
+            Ok(uri) => (Some(uri), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let qr_svg = uri.as_deref().and_then(|uri| render_qr_svg(uri).ok());
         let (active_turns, pending_approvals) = self.runtime.activity_counts().await;
         let schedule_count = self.runtime.list_schedules().await.len();
         MobileHostStatus {
@@ -801,20 +815,16 @@ impl MobileHostHandle {
             host_name: self.runtime.host_name.clone(),
             urls: self.urls.clone(),
             fingerprint: self.fingerprint.clone(),
-            pairing_uri: Some(uri),
+            pairing_uri: uri,
             qr_svg,
             active_turns,
             pending_approvals,
             schedule_count,
-            error: None,
+            error,
+            phones: self.runtime.phones().phones(),
+            commands_available: commands_available(),
             firewall: crate::firewall::status(&self.runtime.data_dir, self.port),
         }
-    }
-
-    pub async fn rotate_token(&self) -> Result<MobileHostStatus> {
-        let new_token = rotate_host_token(&self.runtime.data_dir)?;
-        *self.runtime.token.lock().await = new_token;
-        Ok(self.status().await)
     }
 
     pub fn stop(&self) {
@@ -841,6 +851,8 @@ pub fn stopped_status(port: u16, error: Option<String>) -> MobileHostStatus {
         pending_approvals: 0,
         schedule_count: 0,
         error,
+        phones: Vec::new(),
+        commands_available: commands_available(),
         firewall: crate::firewall::FirewallStatus::clear(),
     }
 }
@@ -911,11 +923,11 @@ pub fn detect_reachable_urls(port: u16) -> Vec<String> {
     urls
 }
 
-fn secrets_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn secrets_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("secrets")
 }
 
-fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -946,35 +958,15 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn generate_random_token() -> String {
-    let mut raw = [0u8; 32];
-    raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    URL_SAFE_NO_PAD.encode(raw)
-}
-
 pub fn cert_fingerprint_sha256(cert_der: &[u8]) -> String {
     let digest = Sha256::digest(cert_der);
     hex::encode(digest)
-}
-
-pub fn rotate_host_token(data_dir: &Path) -> Result<String> {
-    let token = generate_random_token();
-    let path = secrets_dir(data_dir).join("mobile_host_token");
-    write_private_bytes(&path, token.as_bytes())?;
-    Ok(token)
 }
 
 pub fn load_or_create_identity(data_dir: &Path, extra_sans: &[String]) -> Result<HostIdentity> {
     let dir = secrets_dir(data_dir);
     let cert_path = dir.join("mobile_host_cert.der");
     let key_path = dir.join("mobile_host_key.der");
-    let token_path = dir.join("mobile_host_token");
-
-    let token = match std::fs::read_to_string(&token_path) {
-        Ok(raw) if raw.trim().len() >= 16 => raw.trim().to_string(),
-        _ => rotate_host_token(data_dir)?,
-    };
 
     if let (Ok(cert_der), Ok(key_der)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
         if !cert_der.is_empty() && !key_der.is_empty() {
@@ -983,7 +975,6 @@ pub fn load_or_create_identity(data_dir: &Path, extra_sans: &[String]) -> Result
                 cert_der,
                 key_der,
                 fingerprint,
-                token,
             });
         }
     }
@@ -1026,7 +1017,6 @@ pub fn load_or_create_identity(data_dir: &Path, extra_sans: &[String]) -> Result
         cert_der,
         key_der,
         fingerprint,
-        token,
     })
 }
 
@@ -1174,17 +1164,6 @@ pub fn render_qr_terminal(payload: &str) -> Result<String> {
         .build())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn schedules_path(data_dir: &Path) -> PathBuf {
     data_dir.join("mobile_host_schedules.json")
 }
@@ -1230,7 +1209,6 @@ impl MobileHostRuntime {
         config: Arc<Mutex<DesktopConfig>>,
         runtime: Arc<Mutex<RuntimeManager>>,
         host_name: String,
-        token: String,
         override_endpoint: Option<EndpointOverride>,
         ensure_model: Option<EnsureModel>,
     ) -> Arc<Self> {
@@ -1247,6 +1225,7 @@ impl MobileHostRuntime {
                 schedule.last_status = ScheduleRunStatus::Interrupted.label().to_string();
             }
         }
+        let phones = std::sync::Mutex::new(PhoneKeys::load(&data_dir));
         Arc::new(Self {
             data_dir,
             config,
@@ -1254,7 +1233,7 @@ impl MobileHostRuntime {
             host_name,
             override_endpoint,
             ensure_model,
-            token: Mutex::new(token),
+            phones,
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
             schedule_dispatch: Mutex::new(()),
@@ -1286,8 +1265,14 @@ impl MobileHostRuntime {
         self.turns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub async fn current_token(&self) -> String {
-        self.token.lock().await.clone()
+    pub fn phones(&self) -> std::sync::MutexGuard<'_, PhoneKeys> {
+        self.phones.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn may_run_commands(&self, phone_id: &str) -> bool {
+        self.phones()
+            .get(phone_id)
+            .is_some_and(|phone| phone.may_run_commands)
     }
 
     pub async fn activity_counts(&self) -> (usize, usize) {
@@ -1617,17 +1602,18 @@ impl MobileHostRuntime {
         enable_thinking: bool,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
-        self.start_thread_turn_for_schedule(thread_id, prompt, enable_thinking, None, request_id)
+        self.start_turn(thread_id, prompt, enable_thinking, None, request_id, false)
             .await
     }
 
-    async fn start_thread_turn_for_schedule(
+    async fn start_turn(
         self: &Arc<Self>,
         thread_id: &str,
         prompt: String,
         enable_thinking: bool,
         job: Option<JobRun>,
         request_id: Option<String>,
+        phone_may_run_commands: bool,
     ) -> Result<(String, u64)> {
         let (schedule_run_id, web_allowed_by_job, may_retry) = match job {
             Some(job) => (Some(job.run_id), job.allow_web, job.may_retry),
@@ -1851,7 +1837,7 @@ impl MobileHostRuntime {
                             max_steps: 16,
                             api_key,
                             accounts,
-                            allow_commands: is_job,
+                            allow_commands: is_job || phone_may_run_commands,
                         },
                         &mut allowed,
                         move |ev| {
@@ -2230,10 +2216,11 @@ impl MobileHostRuntime {
         true
     }
 
-    /// An answer sent over the phone connection. All phones share one key, so a
-    /// yes to a command only counts at this computer.
+    /// An answer sent by a phone. A yes to a command counts only from a phone
+    /// that may run commands, also when a job or another phone asked.
     async fn resolve_phone_approval(
         &self,
+        phone_id: &str,
         thread_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
@@ -2243,8 +2230,10 @@ impl MobileHostRuntime {
             .get(thread_id)
             .and_then(|state| state.pending_approvals.get(approval_id))
             .is_some_and(|pending| pending.info.tool == "run_shell");
-        if is_command && decision != ApprovalDecision::Deny {
-            bail!("Commands can only be allowed on the computer. Answer this in Keel Desktop.");
+        if is_command && decision != ApprovalDecision::Deny && !self.may_run_commands(phone_id) {
+            bail!(
+                "This phone may not run commands. Turn that on in Keel Desktop: Settings, Phone & Xbox."
+            );
         }
         self.resolve_approval(thread_id, approval_id, decision)
             .await
@@ -2782,12 +2771,13 @@ impl MobileHostRuntime {
             save_schedules_to_disk(&self.data_dir, &updated)?;
             *guard = updated;
         }
-        self.start_thread_turn_for_schedule(
+        self.start_turn(
             &thread_id,
             sched.prompt.clone(),
             false,
             Some(job),
             None,
+            false,
         )
         .await?;
         Ok(thread_id)
@@ -2855,7 +2845,6 @@ pub async fn start_mobile_host(
         config,
         runtime,
         detect_host_name(),
-        String::new(),
         override_endpoint,
         ensure_model,
     );
@@ -2887,7 +2876,6 @@ pub async fn serve_mobile_host(
     }
 
     let identity = load_or_create_identity(&host_runtime.data_dir, &sans)?;
-    *host_runtime.token.lock().await = identity.token.clone();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = vec![CertificateDer::from(identity.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
@@ -3091,17 +3079,15 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         return Ok(());
     };
 
-    let expected = rt.current_token().await;
-    let supplied = req
+    let phone = req
         .headers
         .get("authorization")
         .and_then(|v| {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         })
-        .map(str::trim)
-        .unwrap_or("");
-    if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+        .and_then(|key| rt.phones().sign_in(key.trim()));
+    let Some(phone) = phone else {
         write_json_response(
             &mut write_half,
             401,
@@ -3111,7 +3097,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         .await?;
         let _ = write_half.shutdown().await;
         return Ok(());
-    }
+    };
     read_request_body(&mut reader, &mut req).await?;
 
     let segments: Vec<&str> = req
@@ -3200,7 +3186,14 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 .and_then(Value::as_str)
                 .map(String::from);
             match rt
-                .start_thread_turn_with_request(thread_id, prompt, enable_thinking, request_id)
+                .start_turn(
+                    thread_id,
+                    prompt,
+                    enable_thinking,
+                    None,
+                    request_id,
+                    rt.may_run_commands(&phone.id),
+                )
                 .await
             {
                 Ok((turn_id, after_seq)) => {
@@ -3251,6 +3244,8 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     tokio::select! {
                         recv = rx.recv() => {
                             match recv {
+                                // A phone removed meanwhile hears nothing more.
+                                Ok(_) if rt.phones().get(&phone.id).is_none() => break,
                                 Ok(ev) => {
                                     if ev.seq > last_sent {
                                         last_sent = ev.seq;
@@ -3323,7 +3318,10 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 Some("allow_always" | "always") => ApprovalDecision::AllowAlways,
                 _ => ApprovalDecision::Deny,
             };
-            match rt.resolve_phone_approval(thread_id, aid, decision).await {
+            match rt
+                .resolve_phone_approval(&phone.id, thread_id, aid, decision)
+                .await
+            {
                 Ok(()) => {
                     write_json_response(&mut write_half, 200, "OK", &json!({ "resolved": true }))
                         .await?;
@@ -3658,18 +3656,13 @@ mod tests {
     }
 
     #[test]
-    fn identity_persists_and_rotates_token_outside_config() {
+    fn identity_persists() {
         let dir = temp_dir("ident");
         let id1 = load_or_create_identity(&dir, &["127.0.0.1".into()]).unwrap();
         assert_eq!(id1.fingerprint.len(), 64);
-        assert!(id1.token.len() >= 32);
 
         let id2 = load_or_create_identity(&dir, &["127.0.0.1".into()]).unwrap();
         assert_eq!(id1.fingerprint, id2.fingerprint);
-        assert_eq!(id1.token, id2.token);
-
-        let new_tok = rotate_host_token(&dir).unwrap();
-        assert_ne!(new_tok, id1.token);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3686,7 +3679,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             None,
             None,
         );
@@ -4061,7 +4053,6 @@ mod tests {
             })),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             Some(EndpointOverride {
                 base_url,
                 model_name: "test".to_string(),
@@ -4177,7 +4168,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             Some(EndpointOverride {
                 base_url,
                 model_name: "test".to_string(),
@@ -4617,7 +4607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commands_are_offered_to_jobs_but_not_to_a_phone() {
+    async fn commands_are_offered_to_jobs_and_trusted_phones_only() {
         let dir = temp_dir("phone_commands");
         let folder = dir.join("work");
         std::fs::create_dir_all(&folder).unwrap();
@@ -4627,7 +4617,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             Some(EndpointOverride {
                 base_url,
                 model_name: "test".to_string(),
@@ -4654,6 +4643,11 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10));
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        wait_for_turn_end(&host, &chat).await;
+        host.start_turn(&chat, prompt.to_string(), false, None, None, true)
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &chat).await;
         let offered = |turn: usize, name: &str| {
             seen.lock().unwrap()[turn]["tools"]
                 .as_array()
@@ -4663,6 +4657,7 @@ mod tests {
         };
         assert_eq!(offered(0, "run_shell"), cfg!(not(target_os = "macos")));
         assert!(!offered(1, "run_shell"));
+        assert_eq!(offered(2, "run_shell"), cfg!(not(target_os = "macos")));
         assert!(offered(1, "read_file"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4676,6 +4671,8 @@ mod tests {
             .await
             .unwrap()
             .id;
+        let key = host.phones().invitation().unwrap();
+        let phone = host.phones().sign_in(&key).unwrap().id;
         for (tool, expected) in [
             ("run_shell", ApprovalDecision::AllowOnce),
             ("web_search", ApprovalDecision::AllowAlways),
@@ -4693,18 +4690,84 @@ mod tests {
                 .pending_approvals
                 .insert("q".to_string(), PendingHostApproval { info, responder });
             if tool == "run_shell" {
-                // A phone cannot say yes, and the question stays open.
+                // This phone cannot say yes, and the question stays open.
                 let refused = host
-                    .resolve_phone_approval(&chat, "q", ApprovalDecision::AllowOnce)
+                    .resolve_phone_approval(&phone, &chat, "q", ApprovalDecision::AllowOnce)
                     .await
                     .unwrap_err();
-                assert!(refused.to_string().contains("on the computer"), "{refused}");
+                assert!(refused.to_string().contains("may not run"), "{refused}");
+                host.phones().allow_commands(&phone, true).unwrap();
             }
-            host.resolve_approval(&chat, "q", ApprovalDecision::AllowAlways)
+            host.resolve_phone_approval(&phone, &chat, "q", ApprovalDecision::AllowAlways)
                 .await
                 .unwrap();
             assert_eq!(answer.await.unwrap(), expected, "{tool}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_is_cut_off_at_once_and_the_others_stay() {
+        let dir = temp_dir("removed_phone");
+        let ask = calls("web_search", json!({ "query": "news" }));
+        let (host, _) = job_host(&dir, vec![ask, says("No news.")]).await;
+        let handle = serve_mobile_host("127.0.0.1:0".parse().unwrap(), Arc::clone(&host), None)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let base = format!("https://127.0.0.1:{}/api/v1", handle.port);
+        let get = |path: &str, key: &str| {
+            let request = client.get(format!("{base}{path}")).bearer_auth(key);
+            async move { request.send().await.unwrap() }
+        };
+        let shown = || {
+            parse_pairing_uri(&handle.pairing_uri().unwrap())
+                .unwrap()
+                .token
+        };
+        let lost = shown();
+        assert_eq!(get("/info", &lost).await.status(), 200);
+        let kept = shown();
+        assert_eq!(get("/info", &kept).await.status(), 200);
+        assert_eq!(handle.status().await.phones.len(), 2);
+
+        // The lost phone is listening to a run that waits for an answer.
+        let chat = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap()
+            .id;
+        host.start_thread_turn(&chat, "Search the web for news".to_string(), false)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let question = loop {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let waiting = host.lock_turns()[&chat]
+                .pending_approvals
+                .keys()
+                .next()
+                .cloned();
+            if let Some(id) = waiting {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let events = format!("/threads/{chat}/events?after=0");
+        let lost_stream = get(&events, &lost).await;
+        let kept_stream = get(&events, &kept).await;
+        let id = host.phones().phones()[0].id.clone();
+        host.phones().remove(&id).unwrap();
+        assert_eq!(get("/info", &lost).await.status(), 401);
+        host.resolve_approval(&chat, &question, ApprovalDecision::Deny)
+            .await
+            .unwrap();
+        assert!(!lost_stream.text().await.unwrap().contains("No news."));
+        assert!(kept_stream.text().await.unwrap().contains("No news."));
+        assert_eq!(get("/info", &kept).await.status(), 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4815,7 +4878,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             Some(EndpointOverride {
                 base_url,
                 model_name: "test".to_string(),
@@ -4871,7 +4933,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            String::new(),
             None,
             None,
         );
@@ -4925,7 +4986,6 @@ mod tests {
                 Arc::new(Mutex::new(DesktopConfig::default())),
                 Arc::new(Mutex::new(RuntimeManager::default())),
                 "test-host".to_string(),
-                "token".to_string(),
                 None,
                 None,
             )
@@ -4985,7 +5045,6 @@ mod tests {
             cfg,
             rt,
             "test-host".to_string(),
-            "token".to_string(),
             None,
             Some(ensure),
         );
@@ -5013,7 +5072,6 @@ mod tests {
             Arc::new(Mutex::new(cfg)),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            "token".to_string(),
             None,
             None,
         );
@@ -5197,7 +5255,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             Arc::new(Mutex::new(RuntimeManager::default())),
             "test-host".to_string(),
-            "the-real-token-0123456789abcdef".to_string(),
             None,
             None,
         )
@@ -5531,7 +5588,6 @@ mod tests {
             Arc::new(Mutex::new(DesktopConfig::default())),
             rt,
             "test-host".to_string(),
-            "token".to_string(),
             None,
             Some(ensure),
         ));
