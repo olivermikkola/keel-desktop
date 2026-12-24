@@ -130,6 +130,26 @@ test("connectedExternalLocation keeps cost warning for remote connected state, n
   assert.equal(connectedExternalLocation({ state: "running", base_url: "http://127.0.0.1:18180/v1" }), "On this computer");
 });
 
+test("friendlyRuntimeError blames the model only for the model's own problems", () => {
+  for (const own of [
+    "This Excel file is damaged.",
+    "This is not a working Excel file. It may be damaged or only partly downloaded.",
+    "The PDF is damaged",
+    "The saved search key is damaged. Remove it on the Connectors page.",
+    "The file from Google is incomplete",
+    "Shell command timed out after 60s",
+  ]) assert.equal(friendlyRuntimeError(own), own);
+  for (const model of [
+    "This model file is incomplete or damaged.",
+    "This file is damaged or not a valid local model.",
+    "Error: broken.gguf is corrupt",
+  ]) assert.match(friendlyRuntimeError(model), /^This model file looks damaged/);
+  assert.match(friendlyRuntimeError("SHA-256 mismatch for x: expected a, got b"), /download didn't pass/);
+  assert.match(friendlyRuntimeError("error sending request for url (https://github.com/x)"), /reach the internet/);
+  assert.match(friendlyRuntimeError("error sending request for url (http://127.0.0.1:18180/v1)"), /AI stopped responding/);
+  assert.match(friendlyRuntimeError("MCP request timed out"), /connector took too long/);
+});
+
 test("friendlyRuntimeError strips raw HTTP endpoints, ports, and engine jargon", () => {
   const raw = "Runtime error: Could not reach model endpoint http://127.0.0.1:18180/v1/chat/completions";
   const cleaned = friendlyRuntimeError(raw);
