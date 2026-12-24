@@ -103,6 +103,60 @@ impl std::fmt::Display for CompletionContextExceeded {
 
 impl std::error::Error for CompletionContextExceeded {}
 
+/// The model said that the conversation does not fit, and maybe how long it is.
+#[derive(Debug)]
+struct PromptTooLong {
+    tokens: Option<u64>,
+}
+
+impl std::fmt::Display for PromptTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This conversation exceeded the model’s context limit. Start a new thread or increase the context window in Settings.")
+    }
+}
+
+impl std::error::Error for PromptTooLong {}
+
+/// Corrects Keel's guess of a prompt's length with what the model reports.
+struct PromptLength {
+    context_size: usize,
+    tool_tokens: usize,
+    /// Real tokens per guessed token. Never below 1, to stay on the safe side.
+    ratio: f64,
+}
+
+impl PromptLength {
+    /// Guessed tokens that the messages may have.
+    fn budget(&self) -> usize {
+        let room = (self.context_size * 4 / 5) as f64 / self.ratio;
+        (room as usize).saturating_sub(self.tool_tokens).max(1024)
+    }
+
+    /// Room for the answer after messages of this guessed length.
+    fn answer_room(&self, guessed: usize) -> usize {
+        let prompt = (guessed + self.tool_tokens) as f64 * self.ratio;
+        self.context_size
+            .saturating_sub(prompt as usize)
+            .clamp(512, 4096)
+    }
+
+    fn learn(&mut self, guessed: usize, real: u64) {
+        let ratio = real as f64 / (guessed + self.tool_tokens).max(1) as f64;
+        self.ratio = ratio.clamp(1.0, 8.0);
+    }
+
+    fn was_too_long(&mut self, guessed: usize, real: Option<u64>) {
+        let at_least = self.ratio * 1.3;
+        if let Some(real) = real {
+            self.learn(guessed, real);
+        }
+        self.ratio = self.ratio.max(at_least).min(8.0);
+    }
+}
+
+/// Times a prompt that the model refused as too long is shortened and sent again.
+const MAX_SHORTER_TRIES: usize = 3;
+
 /// Sends a single non-streaming chat completion request to the active local (or
 /// explicitly configured) OpenAI-compatible server and returns the plain text
 /// reply with any `<think>...</think>` reasoning block stripped.
@@ -541,48 +595,64 @@ where
         0
     } else {
         serde_json::to_string(&tool_schemas)
-            .map(|s| s.len() / 4 + 32)
+            .map(|s| crate::compaction::text_tokens(&s) + 32)
             .unwrap_or(0)
     };
-    let budget = ((params.context_size * 4) / 5)
-        .saturating_sub(tool_schema_tokens)
-        .max(1024);
+    let mut length = PromptLength {
+        context_size: params.context_size,
+        tool_tokens: tool_schema_tokens,
+        ratio: 1.0,
+    };
     let steps = params.max_steps.max(1);
     let mut out_of_steps = true;
     let mut unfinished = None;
 
     for _step in 0..steps {
-        let (compacted, did_compact) = compact_messages(messages, budget, 6);
-        messages = compacted;
-        if did_compact {
-            emit(AgentEvent::Compacted {
-                note: "Compacted earlier messages to stay inside context budget.".to_string(),
-            });
-        }
+        let mut shorter_tries = 0;
+        let resp = loop {
+            let budget = length.budget();
+            let (compacted, did_compact) = compact_messages(messages, budget, 6);
+            messages = compacted;
+            if did_compact {
+                emit(AgentEvent::Compacted {
+                    note: "Compacted earlier messages to stay inside context budget.".to_string(),
+                });
+            }
 
-        let est_prompt = crate::compaction::estimate_tokens(&messages);
-        if est_prompt > budget {
-            bail!("This request is larger than the selected model’s context. Shorten the message or project instructions, or attach a document so Keel can select excerpts.");
-        }
+            let est_prompt = crate::compaction::estimate_tokens(&messages);
+            if est_prompt > budget {
+                bail!("This request is larger than the selected model’s context. Shorten the message or project instructions, or attach a document so Keel can select excerpts.");
+            }
 
-        let max_tokens = params
-            .context_size
-            .saturating_sub(est_prompt + tool_schema_tokens)
-            .clamp(512, 4096);
-
-        let resp = stream_completion(
-            client,
-            &endpoint,
-            &params.model_name,
-            &messages,
-            &tool_schemas,
-            true,
-            params.enable_thinking,
-            max_tokens,
-            params.api_key.as_deref(),
-            &mut emit,
-        )
-        .await?;
+            let reply = stream_completion(
+                client,
+                &endpoint,
+                &params.model_name,
+                &messages,
+                &tool_schemas,
+                true,
+                params.enable_thinking,
+                length.answer_room(est_prompt),
+                params.api_key.as_deref(),
+                &mut emit,
+            )
+            .await;
+            match reply {
+                Ok(resp) => {
+                    if resp.prompt_tokens > 0 {
+                        length.learn(est_prompt, resp.prompt_tokens);
+                    }
+                    break resp;
+                }
+                Err(error) => match error.downcast_ref::<PromptTooLong>() {
+                    Some(refused) if shorter_tries < MAX_SHORTER_TRIES => {
+                        shorter_tries += 1;
+                        length.was_too_long(est_prompt, refused.tokens);
+                    }
+                    _ => return Err(error),
+                },
+            }
+        };
 
         total_prompt_tokens += resp.prompt_tokens;
         total_completion_tokens += resp.completion_tokens;
@@ -801,6 +871,7 @@ where
                 "Using the information you already gathered above, write your complete, well-structured answer now without calling any more tools."
             },
         ));
+        let budget = length.budget();
         let (compacted, did_compact) = compact_messages(messages, budget, 6);
         messages = compacted;
         if did_compact {
@@ -810,10 +881,6 @@ where
         }
         let est_prompt = crate::compaction::estimate_tokens(&messages);
         if est_prompt <= budget {
-            let synth_max_tokens = params
-                .context_size
-                .saturating_sub(est_prompt)
-                .clamp(512, 4096);
             let closing = stream_completion(
                 client,
                 &endpoint,
@@ -822,7 +889,7 @@ where
                 &tool_schemas,
                 false,
                 params.enable_thinking,
-                synth_max_tokens,
+                length.answer_room(est_prompt),
                 params.api_key.as_deref(),
                 &mut emit,
             )
@@ -1377,7 +1444,10 @@ where
         if lower.contains("exceed") && (lower.contains("context") || lower.contains("token"))
             || lower.contains("n_ctx")
         {
-            bail!("This conversation exceeded the model’s context limit. Start a new thread or increase the context window in Settings.");
+            let tokens = serde_json::from_str::<Value>(&err_body)
+                .ok()
+                .and_then(|body| body.pointer("/error/n_prompt_tokens")?.as_u64());
+            return Err(PromptTooLong { tokens }.into());
         }
         if let Ok(parsed) = serde_json::from_str::<Value>(&err_body) {
             if let Some(msg) = parsed
@@ -1837,6 +1907,113 @@ mod tests {
             assert!(outcome.content.starts_with(expected), "{}", outcome.content);
             assert_eq!(outcome.content == "Done.", expected == "Done.");
         }
+    }
+
+    #[test]
+    fn the_guess_of_a_prompt_follows_what_the_model_reports() {
+        let mut length = PromptLength {
+            context_size: 8_000,
+            tool_tokens: 400,
+            ratio: 1.0,
+        };
+        assert_eq!(length.budget(), 6_000);
+        // Finnish: 1.5 real tokens for each guessed one.
+        length.learn(3_600, 6_000);
+        assert_eq!(length.budget(), 3_866);
+        assert_eq!(length.answer_room(3_600), 2_000);
+        // English costs less than the guess, but the guess stays careful.
+        length.learn(3_600, 3_000);
+        assert_eq!(length.budget(), 6_000);
+
+        length.was_too_long(5_600, Some(12_000));
+        assert_eq!(length.budget(), 2_800);
+        // A server that gives no number, or a number that helps nothing.
+        length.was_too_long(2_000, None);
+        assert!(length.budget() < 2_100);
+        length.was_too_long(2_000, Some(10));
+        assert!(length.budget() < 1_600);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_that_is_too_long_is_shortened_and_sent_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const REFUSED: &str = r#"{"error":{"code":400,"message":"request (9000 tokens) exceeds the available context size (4096 tokens)","type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":4096}}"#;
+        const ANSWER: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut sizes = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    let body = request.windows(4).position(|part| part == b"\r\n\r\n");
+                    let whole = body.is_some_and(|at| {
+                        serde_json::from_slice::<Value>(&request[at + 4..]).is_ok()
+                    });
+                    if whole || read == 0 {
+                        break;
+                    }
+                }
+                sizes.push(request.len());
+                let fits = request.len() < 10_000;
+                let (status, reply) = if fits {
+                    ("200 OK", ANSWER)
+                } else {
+                    ("400 Bad Request", REFUSED)
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                if fits {
+                    return sizes;
+                }
+            }
+        });
+        let mut history = Vec::new();
+        for n in 0..6 {
+            history.push(ChatTurnMessage::text("user", format!("Question {n}")));
+            history.push(ChatTurnMessage::text(
+                "assistant",
+                "A long answer. ".repeat(140),
+            ));
+        }
+        history.push(ChatTurnMessage::text("user", "And now?"));
+        let outcome = run_agent_turn(
+            TurnParams {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                model_name: "small".into(),
+                context_size: 8192,
+                app_preset: AppPreset::Chat,
+                custom_instructions: String::new(),
+                workspace_root: None,
+                auto_apply_edits: false,
+                enable_thinking: false,
+                history,
+                waiting_edits: vec![],
+                mcp_config: McpConfigFile::default(),
+                mcp_tools: vec![],
+                max_steps: 1,
+                api_key: None,
+                accounts: Default::default(),
+            },
+            &mut HashSet::new(),
+            |_| {},
+            |_, _, _, _| async { ApprovalDecision::Deny },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.content, "Done.");
+        let sizes = server.await.unwrap();
+        assert!(sizes[0] > 10_000, "{sizes:?}");
     }
 
     /// A request that names a CSV used to lose the file tools unless it also
