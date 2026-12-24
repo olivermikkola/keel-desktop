@@ -1,0 +1,42 @@
+{
+  "programs": {
+    "linux-x86_64": {
+      "name": "sd-linux-x86_64.zip",
+      "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "sha256": "1ad5020b26750e9002e33926f6bcf2f9b94e9c5c3c0e83c04da697ddec0c31e8",
+      "bytes": 48913075
+    },
+    "macos-aarch64": {
+      "name": "sd-macos.zip",
+      "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "sha256": "01c76ce533a1b1071a6e9c790de6a48f0cbdf254b19f039948e4b94caa6b3b11",
+      "bytes": 48843882
+    },
+    "windows-x86_64": {
+      "name": "sd-windows-x86_64.zip",
+      "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-win-vulkan-x64.zip",
+      "sha256": "c5243240d92027d2b59e835e8e863d83bfad5494b2ba551707189767ef56b8f8",
+      "bytes": 32977078
+    }
+  },
+  "models": [
+    {
+      "name": "flux-2-klein-4b-Q4_0.gguf",
+      "url": "https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/3b1f5a9dc3abb32238b053aeb3d823c30afdacbd/flux-2-klein-4b-Q4_0.gguf",
+      "sha256": "d1023499ef3f2f82ff7c50e6778495195c1b6cc34835741778868428111f9ff4",
+      "bytes": 2460378560
+    },
+    {
+      "name": "Qwen3-4B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q4_K_M.gguf",
+      "sha256": "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
+      "bytes": 2497281312
+    },
+    {
+      "name": "flux2-vae.safetensors",
+      "url": "https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/a3efc24f613ef42d9428af62fdbd6f5fd8856c4a/full_encoder_small_decoder.safetensors",
+      "sha256": "ea4273f02d1fafbf8e1d1c2cf6018ed8748652eb0bf34f2dd91171f16f15ab62",
+      "bytes": 249519092
+    }
+  ]
+}

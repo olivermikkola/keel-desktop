@@ -41,7 +41,6 @@ Fixes that came out of this round:
 
 | Area | Problem |
 | --- | --- |
-| **Make Pictures** | Asks for a local address or a program and a model file. Nothing can be installed from the app. Models that come in several files cannot be used at all. |
 | **Code with a local model** | Depends on the model. The same small bug: Bonsai 2.5 27B read code for 50 minutes and changed nothing; Qwen4 35B did the edits in 9 minutes. But its fix did not work, and it said it did after five lucky test runs. |
 | **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
 | **Short Videos** | Needs FFmpeg, which the user must install. |
@@ -55,7 +54,7 @@ Fixes that came out of this round:
 
 ## Not tested in this round
 
-Voice, Short Videos, making a picture, Xbox, the `.rpm` package, and the Windows and Mac apps in daily use. "Not tested" means just that: it may work. Phone pairing and updating inside the app have worked before, but were not tried again now.
+Voice, Short Videos, Xbox, the `.rpm` package, and the Windows and Mac apps in daily use. "Not tested" means just that: it may work. Phone pairing and updating inside the app have worked before, but were not tried again now.
 
 ## Order of work
 
@@ -64,7 +63,7 @@ Voice, Short Videos, making a picture, Xbox, the `.rpm` package, and the Windows
 This changes today's rule that such programs [stay user-managed](ai-hub.md). It is the biggest gap between what the Apps page promises and what happens. Keel already does it for the AI engine: it downloads a fixed version, checks it, and starts it. Use the same way for:
 
 - **Voice:** done. One button downloads Parakeet and Piper with a Finnish and an English voice.
-- **Pictures:** stable-diffusion.cpp and one recommended model for each memory size. Support models in several files (`--diffusion-model`, `--vae`, text encoder). Free the chat model from the graphics chip while a picture is made.
+- **Pictures:** done. One button downloads stable-diffusion.cpp and FLUX.2 klein 4B, about 4.9 GB. One model for everyone: it moves parts to ordinary memory by itself. Still to try on a real Windows PC and Mac.
 - **Short Videos:** the same for FFmpeg.
 - Check the licence of every model and program before it is offered.
 
@@ -142,4 +141,3 @@ Keel Code is its own project and does the work here. Desktop needs:
 ## Open questions
 
 - Should a new Work chat take over the folder from Code? Today it does. It is handy for one project and confusing for others.
-- Which picture model? It must fit in ordinary memory and have a licence that allows this.

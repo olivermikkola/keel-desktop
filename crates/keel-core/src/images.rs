@@ -1,6 +1,7 @@
-//! Optional local image generation via AUTOMATIC1111 / Forge API or direct
+//! Optional local image generation: Keel's own engine ([`crate::picture_setup`]),
+//! an AUTOMATIC1111 / Forge API, or a direct
 //! `stable-diffusion.cpp` (`sd-cli`, MIT, Vulkan/Metal/CUDA/CPU) local binary.
-//! Keel owns its job and artifact records; the user owns the image engine and weights.
+//! For the last two, the user owns the image engine and weights.
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub enum ImageBackendKind {
     Server,
     /// Direct `leejet/stable-diffusion.cpp` CLI (`sd-cli`, MIT, Vulkan/Metal/CUDA/CPU).
     StableDiffusionCpp,
+    /// The engine and model Keel downloads with one button.
+    Keel,
 }
 
 /// Optional visual style presets ported from Keel Mobile (`ImageRequest.Style`).
@@ -114,6 +117,7 @@ pub struct ImageRequest {
 impl ImageRequest {
     fn validate(&self) -> Result<()> {
         match self.backend {
+            ImageBackendKind::Keel => {}
             ImageBackendKind::Server => {
                 local_endpoint(&self.endpoint)?;
             }
@@ -247,6 +251,9 @@ pub fn sd_cpp_argv(request: &ImageRequest, model: &str, out_png: &Path) -> Vec<S
         request.height.to_string(),
         "--steps".into(),
         request.steps.to_string(),
+        // Without this sd-cli draws the same picture every time.
+        "--seed".into(),
+        "-1".into(),
         "-o".into(),
         out_png.to_string_lossy().into_owned(),
     ];
@@ -275,6 +282,9 @@ pub struct ImageJob {
     pub artifact_path: Option<String>,
     pub error: Option<String>,
     pub created_at: u64,
+    /// Steps drawn and steps in all, while Keel's own engine works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<(u32, u32)>,
 }
 
 struct ImageState {
@@ -327,6 +337,13 @@ impl ImageService {
         jobs
     }
 
+    /// Whether Keel's own engine is using this computer's memory now.
+    pub async fn is_drawing(&self) -> bool {
+        self.state.lock().await.jobs.values().any(|job| {
+            job.status == ImageJobStatus::Running && job.request.backend == ImageBackendKind::Keel
+        })
+    }
+
     pub async fn start<F>(
         &self,
         workspace: &Path,
@@ -334,7 +351,7 @@ impl ImageService {
         on_change: F,
     ) -> Result<ImageJob>
     where
-        F: Fn(ImageJob) + Send + 'static,
+        F: Fn(ImageJob) + Send + Sync + 'static,
     {
         request.validate()?;
         let root = crate::tools::validate_workspace_root(workspace)?;
@@ -346,6 +363,7 @@ impl ImageService {
             artifact_path: None,
             error: None,
             created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            progress: None,
         };
         let mut state = self.state.lock().await;
         if !state.tasks.is_empty() {
@@ -356,7 +374,12 @@ impl ImageService {
         let service = self.clone();
         let mut running = job.clone();
         let handle = tokio::spawn(async move {
-            let result = generate_png(&running.request).await;
+            let result = if running.request.backend == ImageBackendKind::Keel {
+                service.draw(&mut running, &on_change).await
+            } else {
+                generate_png(&running.request).await
+            };
+            running.progress = None;
             let mut state = service.state.lock().await;
             if state.jobs.get(&running.id).map(|j| &j.status) != Some(&ImageJobStatus::Running) {
                 return;
@@ -383,6 +406,82 @@ impl ImageService {
         Ok(job)
     }
 
+    /// Draws with Keel's own engine and tells how far it is.
+    async fn draw<F>(&self, job: &mut ImageJob, on_change: &F) -> Result<Vec<u8>>
+    where
+        F: Fn(ImageJob) + Sync,
+    {
+        let data = self.directory.parent().context("No data folder")?;
+        let out_dir = std::env::temp_dir().join(format!("keel_sd_{}", job.id));
+        let out_png = out_dir.join("out.png");
+        let (program, args) = crate::picture_setup::command(data, &job.request, &out_png)
+            .context("Set up Pictures first.")?;
+        std::fs::create_dir_all(&out_dir)?;
+        let _cleanup = RemoveOnDrop(out_dir);
+        let mut command = crate::appimage::tokio_command(program);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // no console window
+        let mut child = command
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Could not start the picture program. Remove Pictures and set it up again.")?;
+        let mut stdout = child.stdout.take().context("No output")?;
+        let mut stderr = child.stderr.take().context("No output")?;
+        // Read at the same time, or a full pipe would stop the program.
+        let messages = tokio::spawn(async move {
+            let mut text = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut text).await;
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        let mut line = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = tokio::io::AsyncReadExt::read(&mut stdout, &mut chunk).await?;
+            for &byte in &chunk[..read] {
+                if byte != b'\n' && byte != b'\r' {
+                    if line.len() < 4096 {
+                        line.push(byte);
+                    }
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+                if let Some(step) = drawing_step(&text) {
+                    if job.progress != Some(step) {
+                        job.progress = Some(step);
+                        let mut state = self.state.lock().await;
+                        // Cancelled meanwhile: that is what stays.
+                        match state.jobs.get_mut(&job.id) {
+                            Some(kept) if kept.status == ImageJobStatus::Running => {
+                                kept.progress = Some(step)
+                            }
+                            _ => bail!("Stopped."),
+                        }
+                        drop(state);
+                        on_change(job.clone());
+                    }
+                }
+            }
+            if read == 0 {
+                break;
+            }
+        }
+        let status = child.wait().await?;
+        if !status.success() || !out_png.is_file() {
+            let messages = messages.await.unwrap_or_default();
+            match program_error(&messages) {
+                Some(problem) => bail!("The picture could not be made: {problem}"),
+                None => bail!(
+                    "The picture program stopped ({status}). The computer may be short of memory: close other programs or choose a smaller size."
+                ),
+            }
+        }
+        read_png(&out_png)
+    }
+
     /// Cancels Keel's request, never the server's global queue or someone else's job.
     pub async fn cancel(&self, id: &str) -> Result<ImageJob> {
         let mut state = self.state.lock().await;
@@ -392,13 +491,56 @@ impl ImageService {
                 handle.abort();
             }
             job.status = ImageJobStatus::Cancelled;
-            job.error =
-                Some("Stopped waiting. The image server may still finish its computation.".into());
+            job.progress = None;
+            job.error = Some(
+                match job.request.backend {
+                    ImageBackendKind::Server => {
+                        "Stopped waiting. The image server may still finish its computation."
+                    }
+                    _ => "Stopped.",
+                }
+                .into(),
+            );
             save_job(&self.directory, &job)?;
             state.jobs.insert(id.to_string(), job.clone());
         }
         Ok(job)
     }
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `  |=====>     | 1/4 -   5.18s/it - ETA 00:15` is step 1 of 4. The bar for
+/// loading the model counts in GB/s instead.
+fn drawing_step(line: &str) -> Option<(u32, u32)> {
+    let (count, speed) = line.rsplit_once("| ")?.1.split_once(" - ")?;
+    if !speed.contains("s/it") && !speed.contains("it/s") {
+        return None;
+    }
+    let (done, all) = count.trim().split_once('/')?;
+    Some((done.parse().ok()?, all.parse().ok()?))
+}
+
+/// The first `[E] what went wrong --- file.cpp:32`. Later ones only follow from it.
+fn program_error(messages: &str) -> Option<&str> {
+    let error = messages
+        .lines()
+        .find_map(|line| line.strip_prefix("[E] "))?;
+    Some(error.split(" --- ").next().unwrap_or(error).trim())
+}
+
+fn read_png(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() > MAX_IMAGE_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        bail!("The picture program wrote no usable picture");
+    }
+    Ok(bytes)
 }
 
 fn save_job(directory: &Path, job: &ImageJob) -> Result<()> {
@@ -465,6 +607,7 @@ async fn generate_png(request: &ImageRequest) -> Result<Vec<u8>> {
     match request.backend {
         ImageBackendKind::Server => generate_png_server(request).await,
         ImageBackendKind::StableDiffusionCpp => generate_png_sd_cpp(request).await,
+        ImageBackendKind::Keel => bail!("Use Make Pictures for this"),
     }
 }
 
@@ -638,4 +781,33 @@ pub fn read_workspace_image(root: &Path, relative: &str) -> Result<String> {
         bail!("Preview requires a PNG, JPEG, WebP, GIF, or SVG image under 20 MB");
     };
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_step_from_the_real_output() {
+        let bar = "  |============>                                     | 1/4 -   5.18s/it - ETA 00:15\u{1b}[K";
+        assert_eq!(drawing_step(bar), Some((1, 4)));
+        let last =
+            "  |==================================================| 4/4 -   4.71s/it\u{1b}[K";
+        assert_eq!(drawing_step(last), Some((4, 4)));
+        let fast = "  |====>     | 2/4 -   3.10it/s - ETA 00:01";
+        assert_eq!(drawing_step(fast), Some((2, 4)));
+        let loading =
+            "  |###############################                   | 184/298 -   5.66GB/s\u{1b}[K";
+        assert_eq!(drawing_step(loading), None);
+    }
+
+    #[test]
+    fn names_the_first_error() {
+        let messages = "load_backend: loaded CPU backend\n[E] cannot inspect model source 'nofile': No such file or directory --- model_loader_files.cpp:32\n[E] generate failed: cannot read model family from 'nofile' --- main.cpp:835\n";
+        assert_eq!(
+            program_error(messages),
+            Some("cannot inspect model source 'nofile': No such file or directory")
+        );
+        assert_eq!(program_error("Killed"), None);
+    }
 }
