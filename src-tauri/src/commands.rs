@@ -40,6 +40,7 @@ use keel_core::tool_setup::{Tool, ToolStatus};
 use keel_core::tools::{
     apply_staged_edit, list_workspace_files, validate_workspace_root, StagedEditStatus,
 };
+use keel_core::video_setup::videos;
 use keel_core::voice_setup::{self, voice};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -3270,10 +3271,34 @@ pub async fn read_workspace_video(
 }
 
 #[tauri::command]
-pub async fn detect_video_tools() -> Result<serde_json::Value, String> {
+pub async fn detect_video_tools(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({
-        "ffmpeg": keel_core::video::detect_ffmpeg_binary(),
+        "ffmpeg": keel_core::video_setup::ffmpeg(&state.data_dir),
+        "keel": videos().status(&state.data_dir),
     }))
+}
+
+#[tauri::command]
+pub async fn install_videos(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ToolStatus, String> {
+    install_tool(&app, &state, videos()).await
+}
+
+#[tauri::command]
+pub async fn remove_videos(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    let running = keel_core::video::VideoJobStatus::Running;
+    if state
+        .videos
+        .list()
+        .await
+        .iter()
+        .any(|j| j.status == running)
+    {
+        return Err("Wait for the video to finish first".into());
+    }
+    remove_tool(&state, videos())
 }
 
 #[tauri::command]

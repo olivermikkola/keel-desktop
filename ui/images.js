@@ -157,6 +157,7 @@ export function createImageWorkspace({
   };
   const videoStudio = createVideoStudio({
     invoke,
+    getDownload,
     getWorkspace,
     getWorkspaceFiles,
     selectFolder,

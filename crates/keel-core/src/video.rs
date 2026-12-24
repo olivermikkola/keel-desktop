@@ -1545,8 +1545,8 @@ pub async fn render_short_video(
     request: &VideoRequest,
 ) -> Result<RenderedVideo> {
     let root = crate::tools::validate_workspace_root(workspace)?;
-    let ffmpeg = detect_ffmpeg_binary().context(
-        "FFmpeg was not found on PATH. Install `ffmpeg` to render short videos locally.",
+    let ffmpeg = crate::video_setup::ffmpeg(data_dir).context(
+        "Keel needs the free program FFmpeg to make videos. Open Apps, then Short Videos, to see how to get it.",
     )?;
     let mut args = parse_storyboard(
         &request.scenes,
@@ -1624,6 +1624,8 @@ pub async fn render_short_video(
         let clip_out = tmp_root.join(format!("scene_{idx:02}.mp4"));
 
         let mut cmd = crate::appimage::tokio_command(&ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // no console window
         cmd.arg("-y")
             .arg("-hide_banner")
             .arg("-loglevel")
@@ -1713,6 +1715,8 @@ pub async fn render_short_video(
     std::fs::write(&concat_list, list_body)?;
 
     let mut final_cmd = crate::appimage::tokio_command(&ffmpeg);
+    #[cfg(windows)]
+    final_cmd.creation_flags(0x0800_0000); // no console window
     final_cmd
         .arg("-y")
         .arg("-hide_banner")
