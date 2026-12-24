@@ -262,9 +262,41 @@ pub fn speak(data: &Path, catalog: &VoiceCatalog, text: &str, output: &Path) -> 
             ],
             &format!("{text}\n"),
         )?;
+        let speech = pcm16_wav(&std::fs::read(output)?)?;
+        std::fs::write(output, speech)?;
         Ok(())
     })();
     Some(spoken)
+}
+
+/// Piper writes 32-bit float sound. 16-bit is half the size, plays everywhere
+/// and is what the rest of Keel accepts.
+fn pcm16_wav(wav: &[u8]) -> Result<Vec<u8>> {
+    // Piper's header is always the same 44 bytes: RIFF, fmt (16 bytes), data.
+    let float_mono = wav.len() > 44
+        && wav.starts_with(b"RIFF")
+        && &wav[8..16] == b"WAVEfmt "
+        && wav[20..24] == [3, 0, 1, 0]
+        && wav[34..40] == *b"\x20\0data";
+    if !float_mono {
+        bail!("The voice program wrote no sound that Keel can play.");
+    }
+    let rate = u32::from_le_bytes(wav[24..28].try_into()?);
+    let samples = wav[44..].chunks_exact(4);
+    let bytes = samples.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(b"\x02\0\x10\0data");
+    out.extend_from_slice(&bytes.to_le_bytes());
+    for sample in samples {
+        let value = f32::from_le_bytes(sample.try_into()?).clamp(-1.0, 1.0);
+        out.extend_from_slice(&((value * 32767.0) as i16).to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Keel has a Finnish and an English voice, so this only tells those two apart.
@@ -313,6 +345,27 @@ mod tests {
         for name in [LISTEN_MODEL, FINNISH_VOICE, ENGLISH_VOICE] {
             assert!(catalog.models.iter().any(|m| m.name == name), "{name}");
         }
+    }
+
+    #[test]
+    fn pipers_sound_becomes_a_file_keel_can_play() {
+        let mut piper = b"RIFF\x30\0\0\0WAVEfmt \x10\0\0\0\x03\0\x01\0".to_vec();
+        piper.extend_from_slice(&22_050u32.to_le_bytes());
+        piper.extend_from_slice(&88_200u32.to_le_bytes());
+        piper.extend_from_slice(b"\x04\0\x20\0data\x0c\0\0\0");
+        for sample in [0.5f32, -1.5, 0.0] {
+            piper.extend_from_slice(&sample.to_le_bytes());
+        }
+        assert!(crate::voice::wav_info(&piper).is_err());
+        let wav = pcm16_wav(&piper).unwrap();
+        let info = crate::voice::wav_info(&wav).unwrap();
+        assert_eq!((info.sample_rate, info.channels), (22_050, 1));
+        let samples: Vec<i16> = wav[44..]
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .collect();
+        assert_eq!(samples, [16383, -32767, 0]);
+        assert!(pcm16_wav(b"not sound").is_err());
     }
 
     #[test]
