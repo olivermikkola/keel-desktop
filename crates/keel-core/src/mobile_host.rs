@@ -1874,23 +1874,23 @@ impl MobileHostRuntime {
         let active_turn = turn_id.clone();
 
         let handle = tokio::spawn(async move {
-            let mut allowed = {
+            let is_job = schedule_run_id.is_some();
+            // A job runs with nobody there, so it gets no permissions that were
+            // given in its chat.
+            let mut allowed = if is_job {
+                HashSet::new()
+            } else {
                 let guard = host.lock_turns();
                 guard
                     .get(&tid)
                     .map(|s| s.always_allowed.clone())
                     .unwrap_or_default()
             };
-            let is_job = schedule_run_id.is_some();
             // Dropped when this task ends in any way, also when it is stopped.
             let awake = Arc::new(std::sync::Mutex::new(hold_awake(is_job)));
-            // Only for this run: later messages in the same chat ask again.
-            let mut lent = Vec::new();
             if web_allowed_by_job {
                 for tool in ["web_search", "read_url"] {
-                    if allowed.insert(tool.to_string()) {
-                        lent.push(tool);
-                    }
+                    allowed.insert(tool.to_string());
                 }
             }
             let resolved = host.resolve_endpoint().await;
@@ -1906,204 +1906,205 @@ impl MobileHostRuntime {
                     }
                 }
             }
-            let outcome =
-                match resolved {
-                    Ok((base_url, model_name, context_size, api_key)) => {
-                        let emit_host = Arc::clone(&host);
-                        let emit_tid = tid.clone();
-                        let emit_turn_id = active_turn.clone();
-                        let approve_host = Arc::clone(&host);
-                        let approve_tid = tid.clone();
-                        let approve_turn_id = active_turn.clone();
+            let outcome = match resolved {
+                Ok((base_url, model_name, context_size, api_key)) => {
+                    let emit_host = Arc::clone(&host);
+                    let emit_tid = tid.clone();
+                    let emit_turn_id = active_turn.clone();
+                    let approve_host = Arc::clone(&host);
+                    let approve_tid = tid.clone();
+                    let approve_turn_id = active_turn.clone();
 
-                        run_agent_turn(
-                            TurnParams {
-                                base_url,
-                                model_name,
-                                context_size,
-                                app_preset,
-                                custom_instructions,
-                                workspace_root,
-                                auto_apply_edits,
-                                enable_thinking,
-                                history,
-                                waiting_edits,
-                                mcp_config: McpConfigFile::default(),
-                                mcp_tools: Vec::new(),
-                                max_steps: 16,
-                                api_key,
-                                accounts,
-                            },
-                            &mut allowed,
-                            move |ev| {
-                                let mut guard = emit_host.lock_turns();
-                                // Saved at once, also when the turn was stopped
-                                // meanwhile: the file may already be changed.
-                                if let AgentEvent::StagedEditAdded { edit } = &ev {
-                                    if let Err(error) =
-                                        save_turn_edit(&emit_host.data_dir, &emit_tid, edit)
-                                    {
-                                        eprintln!("Could not save a proposed change: {error}");
+                    run_agent_turn(
+                        TurnParams {
+                            base_url,
+                            model_name,
+                            context_size,
+                            app_preset,
+                            custom_instructions,
+                            workspace_root,
+                            auto_apply_edits,
+                            enable_thinking,
+                            history,
+                            waiting_edits,
+                            mcp_config: McpConfigFile::default(),
+                            mcp_tools: Vec::new(),
+                            max_steps: 16,
+                            api_key,
+                            accounts,
+                        },
+                        &mut allowed,
+                        move |ev| {
+                            let mut guard = emit_host.lock_turns();
+                            // Saved at once, also when the turn was stopped
+                            // meanwhile: the file may already be changed.
+                            if let AgentEvent::StagedEditAdded { edit } = &ev {
+                                if let Err(error) =
+                                    save_turn_edit(&emit_host.data_dir, &emit_tid, edit)
+                                {
+                                    eprintln!("Could not save a proposed change: {error}");
+                                }
+                            }
+                            let Some(st) = guard
+                                .get_mut(&emit_tid)
+                                .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
+                            else {
+                                return;
+                            };
+                            st.reply.record(&ev);
+                            match ev {
+                                AgentEvent::ContentDelta { text } => {
+                                    st.emit("text", json!({ "text": text }));
+                                }
+                                AgentEvent::ThinkingDelta { text } => {
+                                    st.emit("thinking", json!({ "text": text }));
+                                }
+                                AgentEvent::ToolCallStart { name, arguments } => {
+                                    st.tool_started = Some(Instant::now());
+                                    st.used_tool = true;
+                                    st.emit(
+                                        "tool_start",
+                                        json!({
+                                            "name": name,
+                                            "summary": tool_call_summary(&name, &arguments),
+                                            "arguments_json": serde_json::to_string(&arguments)
+                                                .unwrap_or_default()
+                                        }),
+                                    );
+                                }
+                                AgentEvent::ToolCallResult {
+                                    name,
+                                    result,
+                                    is_error,
+                                    ..
+                                } => {
+                                    let duration_ms = st
+                                        .tool_started
+                                        .take()
+                                        .map(|started| started.elapsed().as_millis() as u64);
+                                    st.emit(
+                                        "tool_result",
+                                        json!({
+                                            "name": name,
+                                            "result": result,
+                                            "is_error": is_error,
+                                            "duration_ms": duration_ms
+                                        }),
+                                    );
+                                }
+                                AgentEvent::StagedEditAdded { edit } => {
+                                    if let Ok(v) = serde_json::to_value(&edit) {
+                                        st.emit("staged_edit", v);
                                     }
                                 }
-                                let Some(st) = guard
-                                    .get_mut(&emit_tid)
-                                    .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
-                                else {
-                                    return;
+                                AgentEvent::PlanUpdated { steps } => {
+                                    st.plan = steps.clone();
+                                    st.emit("plan", json!({ "steps": steps }));
+                                }
+                                AgentEvent::ApprovalRequired { .. }
+                                | AgentEvent::Compacted { .. }
+                                | AgentEvent::SubagentStart { .. }
+                                | AgentEvent::SubagentEnd { .. }
+                                | AgentEvent::TurnFinished { .. } => {}
+                            }
+                        },
+                        move |aid, tool, summary, arguments| {
+                            let h = Arc::clone(&approve_host);
+                            let id = approve_tid.clone();
+                            let turn_id = approve_turn_id.clone();
+                            let awake = Arc::clone(&awake);
+                            async move {
+                                let (tx, mut rx) = oneshot::channel();
+                                let args_json =
+                                    serde_json::to_string_pretty(&arguments).unwrap_or_default();
+                                let info = HostApprovalInfo {
+                                    id: aid.clone(),
+                                    tool: tool.clone(),
+                                    summary: summary.clone(),
+                                    arguments_json: args_json.clone(),
                                 };
-                                st.reply.record(&ev);
-                                match ev {
-                                    AgentEvent::ContentDelta { text } => {
-                                        st.emit("text", json!({ "text": text }));
-                                    }
-                                    AgentEvent::ThinkingDelta { text } => {
-                                        st.emit("thinking", json!({ "text": text }));
-                                    }
-                                    AgentEvent::ToolCallStart { name, arguments } => {
-                                        st.tool_started = Some(Instant::now());
-                                        st.used_tool = true;
-                                        st.emit(
-                                            "tool_start",
-                                            json!({
-                                                "name": name,
-                                                "summary": tool_call_summary(&name, &arguments),
-                                                "arguments_json": serde_json::to_string(&arguments)
-                                                    .unwrap_or_default()
-                                            }),
-                                        );
-                                    }
-                                    AgentEvent::ToolCallResult {
-                                        name,
-                                        result,
-                                        is_error,
-                                        ..
-                                    } => {
-                                        let duration_ms = st
-                                            .tool_started
-                                            .take()
-                                            .map(|started| started.elapsed().as_millis() as u64);
-                                        st.emit(
-                                            "tool_result",
-                                            json!({
-                                                "name": name,
-                                                "result": result,
-                                                "is_error": is_error,
-                                                "duration_ms": duration_ms
-                                            }),
-                                        );
-                                    }
-                                    AgentEvent::StagedEditAdded { edit } => {
-                                        if let Ok(v) = serde_json::to_value(&edit) {
-                                            st.emit("staged_edit", v);
-                                        }
-                                    }
-                                    AgentEvent::PlanUpdated { steps } => {
-                                        st.plan = steps.clone();
-                                        st.emit("plan", json!({ "steps": steps }));
-                                    }
-                                    AgentEvent::ApprovalRequired { .. }
-                                    | AgentEvent::Compacted { .. }
-                                    | AgentEvent::SubagentStart { .. }
-                                    | AgentEvent::SubagentEnd { .. }
-                                    | AgentEvent::TurnFinished { .. } => {}
-                                }
-                            },
-                            move |aid, tool, summary, arguments| {
-                                let h = Arc::clone(&approve_host);
-                                let id = approve_tid.clone();
-                                let turn_id = approve_turn_id.clone();
-                                let awake = Arc::clone(&awake);
-                                async move {
-                                    let (tx, mut rx) = oneshot::channel();
-                                    let args_json = serde_json::to_string_pretty(&arguments)
-                                        .unwrap_or_default();
-                                    let info = HostApprovalInfo {
-                                        id: aid.clone(),
-                                        tool: tool.clone(),
-                                        summary: summary.clone(),
-                                        arguments_json: args_json.clone(),
-                                    };
+                                {
+                                    let mut guard = h.lock_turns();
+                                    if let Some(st) = guard
+                                        .get_mut(&id)
+                                        .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
                                     {
-                                        let mut guard = h.lock_turns();
-                                        if let Some(st) = guard.get_mut(&id).filter(|state| {
-                                            state.turn_id.as_ref() == Some(&turn_id)
-                                        }) {
-                                            if st.unanswered.is_some() {
-                                                // Nobody is there: do not wait again.
-                                                return ApprovalDecision::Deny;
-                                            }
-                                            st.status = "waiting_approval".to_string();
-                                            st.pending_approvals.insert(
-                                                aid.clone(),
-                                                PendingHostApproval {
-                                                    info,
-                                                    responder: tx,
-                                                },
-                                            );
-                                            st.emit(
-                                                "approval_request",
-                                                json!({
-                                                    "id": aid,
-                                                    "tool": tool,
-                                                    "summary": summary,
-                                                    "arguments_json": args_json
-                                                }),
-                                            );
-                                            st.emit(
+                                        if st.unanswered.is_some() {
+                                            // Nobody is there: do not wait again.
+                                            return ApprovalDecision::Deny;
+                                        }
+                                        st.status = "waiting_approval".to_string();
+                                        st.pending_approvals.insert(
+                                            aid.clone(),
+                                            PendingHostApproval {
+                                                info,
+                                                responder: tx,
+                                            },
+                                        );
+                                        st.emit(
+                                            "approval_request",
+                                            json!({
+                                                "id": aid,
+                                                "tool": tool,
+                                                "summary": summary,
+                                                "arguments_json": args_json
+                                            }),
+                                        );
+                                        st.emit(
                                     "status",
                                     json!({ "status": "waiting_approval", "error": Value::Null }),
                                 );
-                                            // One event a phone can badge on without polling
-                                            // the thread list.
-                                            st.emit(
-                                    "needs_you",
-                                    json!({ "kind": "approval", "id": aid, "tool": tool }),
-                                );
-                                        }
+                                        // One event a phone can badge on without polling
+                                        // the thread list.
+                                        st.emit(
+                                            "needs_you",
+                                            json!({ "kind": "approval", "id": aid, "tool": tool }),
+                                        );
                                     }
-                                    // The computer may sleep while a question waits.
-                                    set_awake(&awake, false);
-                                    let answer = if is_job {
-                                        h.answer_in_time(&mut rx).await
-                                    } else {
-                                        Some(rx.await.unwrap_or(ApprovalDecision::Deny))
-                                    };
-                                    set_awake(&awake, is_job);
-                                    // No answer never means yes. The run goes on, so
-                                    // that what it has done so far is not lost.
-                                    let decision = answer.unwrap_or(ApprovalDecision::Deny);
-                                    {
-                                        let mut guard = h.lock_turns();
-                                        if let Some(st) = guard.get_mut(&id).filter(|state| {
-                                            state.turn_id.as_ref() == Some(&turn_id)
-                                        }) {
-                                            st.pending_approvals.remove(&aid);
-                                            if answer.is_none() {
-                                                st.unanswered = Some(summary);
-                                            }
-                                            if decision == ApprovalDecision::AllowAlways {
-                                                st.always_allowed.insert(tool.clone());
-                                            }
-                                            st.status = "running".to_string();
-                                            st.emit(
-                                                "approval_resolved",
-                                                json!({ "id": aid, "decision": decision }),
-                                            );
-                                            st.emit(
-                                    "status",
-                                    json!({ "status": "running", "error": Value::Null }),
-                                );
-                                        }
-                                    }
-                                    decision
                                 }
-                            },
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
+                                // The computer may sleep while a question waits.
+                                set_awake(&awake, false);
+                                let answer = if is_job {
+                                    h.answer_in_time(&mut rx).await
+                                } else {
+                                    Some(rx.await.unwrap_or(ApprovalDecision::Deny))
+                                };
+                                set_awake(&awake, is_job);
+                                // No answer never means yes. The run goes on, so
+                                // that what it has done so far is not lost.
+                                let decision = answer.unwrap_or(ApprovalDecision::Deny);
+                                {
+                                    let mut guard = h.lock_turns();
+                                    if let Some(st) = guard
+                                        .get_mut(&id)
+                                        .filter(|state| state.turn_id.as_ref() == Some(&turn_id))
+                                    {
+                                        st.pending_approvals.remove(&aid);
+                                        if answer.is_none() {
+                                            st.unanswered = Some(summary);
+                                        }
+                                        if !is_job && decision == ApprovalDecision::AllowAlways {
+                                            st.always_allowed.insert(tool.clone());
+                                        }
+                                        st.status = "running".to_string();
+                                        st.emit(
+                                            "approval_resolved",
+                                            json!({ "id": aid, "decision": decision }),
+                                        );
+                                        st.emit(
+                                            "status",
+                                            json!({ "status": "running", "error": Value::Null }),
+                                        );
+                                    }
+                                }
+                                decision
+                            }
+                        },
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
 
             let end = {
                 let mut guard = host.lock_turns();
@@ -2167,10 +2168,10 @@ impl MobileHostRuntime {
                     Ok(()) => (ScheduleRunStatus::Done, None),
                     Err(error) => (ScheduleRunStatus::Error, Some(error.to_string())),
                 };
-                for tool in lent {
-                    allowed.remove(tool);
+                // What a job was allowed ends with the run.
+                if !is_job {
+                    st.always_allowed = allowed;
                 }
-                st.always_allowed = allowed;
                 st.abort = None;
                 st.schedule_run_id = None;
                 st.status = status.label().to_string();
@@ -2304,6 +2305,13 @@ impl MobileHostRuntime {
             .pending_approvals
             .remove(approval_id)
             .context("Approval request not found or already resolved")?;
+        // Every command needs its own yes: a phone can be lost or shared.
+        let decision = match decision {
+            ApprovalDecision::AllowAlways if pending.info.tool == "run_shell" => {
+                ApprovalDecision::AllowOnce
+            }
+            other => other,
+        };
         let _ = pending.responder.send(decision);
         Ok(())
     }
@@ -4565,6 +4573,72 @@ mod tests {
         host.run_due_schedules_once().await;
         wait_until_done(&host, 5).await;
         assert_eq!(asked(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn permissions_given_in_a_chat_do_not_reach_its_job() {
+        let dir = temp_dir("job_permissions");
+        let search = calls("web_search", json!({ "query": "Turku" }));
+        let (host, _) = job_host(&dir, vec![says("First."), search, says("Second.")]).await;
+        host.answer_wait_secs
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let made = host
+            .create_schedule(job(json!({ "name": "a", "prompt": "b", "next_run_at": 1 })))
+            .await
+            .unwrap();
+        let chat = host.trigger_schedule(&made.id, false).await.unwrap();
+        wait_until_done(&host, 1).await;
+
+        // Someone wrote in the job's chat and said "always" to a search.
+        let allow = |tool: &str| {
+            let mut guard = host.lock_turns();
+            guard
+                .get_mut(&chat)
+                .unwrap()
+                .always_allowed
+                .insert(tool.to_string())
+        };
+        assert!(allow("web_search"));
+        host.trigger_schedule(&made.id, false).await.unwrap();
+        let done = wait_until_done(&host, 2).await;
+        let question = done.runs[0].unanswered.as_deref();
+        assert!(question.is_some_and(|q| q.contains("Turku")), "{done:?}");
+        // The person's own messages keep it.
+        assert!(!allow("web_search"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn always_never_covers_the_next_command() {
+        let dir = temp_dir("command_always");
+        let (host, _) = job_host(&dir, vec![says("Hi.")]).await;
+        let chat = host
+            .create_thread(None, AppPreset::Code, None)
+            .await
+            .unwrap()
+            .id;
+        for (tool, expected) in [
+            ("run_shell", ApprovalDecision::AllowOnce),
+            ("web_search", ApprovalDecision::AllowAlways),
+        ] {
+            let (responder, answer) = oneshot::channel();
+            let info = HostApprovalInfo {
+                id: "q".to_string(),
+                tool: tool.to_string(),
+                summary: String::new(),
+                arguments_json: String::new(),
+            };
+            host.lock_turns()
+                .entry(chat.clone())
+                .or_insert_with(ThreadRunState::new)
+                .pending_approvals
+                .insert("q".to_string(), PendingHostApproval { info, responder });
+            host.resolve_approval(&chat, "q", ApprovalDecision::AllowAlways)
+                .await
+                .unwrap();
+            assert_eq!(answer.await.unwrap(), expected, "{tool}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
