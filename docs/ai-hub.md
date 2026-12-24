@@ -12,9 +12,9 @@ A thread keeps its mode through its persisted `app_preset`. Existing `general` t
 
 The Tools library shows what works today and what is planned. Text models are shared by all three modes. Download only a text model you need, import an existing GGUF, or explicitly connect an existing OpenAI-compatible model server. Media tools do not require a local text model.
 
-Images use an optional loopback AUTOMATIC1111 / Forge API server. Keel does not install that runtime or its model weights. A user who does not use Images downloads neither. An existing local server can be reused without duplicating its models in Keel.
+Images use an optional loopback AUTOMATIC1111 / Forge API server, or a local `stable-diffusion.cpp` program (`sd-cli`) with a model file. Keel does not install either runtime or its model weights. A user who does not use Images downloads neither. An existing local server can be reused without duplicating its models in Keel.
 
-The image adapter uses `GET /sdapi/v1/sd-models` for checkpoint discovery and `POST /sdapi/v1/txt2img` for one PNG. Endpoint configuration is explicit and restricted to HTTP loopback. Redirects are disabled. This adapter does not configure hosted inference or send prompts to a cloud fallback.
+The server adapter uses `GET /sdapi/v1/sd-models` for checkpoint discovery and `POST /sdapi/v1/txt2img` for one PNG. Endpoint configuration is explicit and restricted to HTTP loopback. Redirects are disabled. This adapter does not configure hosted inference or send prompts to a cloud fallback.
 
 Image jobs have running, succeeded, failed, and cancelled states. Their request, chosen checkpoint, output folder, and artifact path are kept in Keel's data directory. An app restart marks interrupted jobs failed and never replays them. Only one request is active at a time; **Stop waiting** cancels Keel's request, not the server's global queue. The server may still finish its computation. The UI labels this explicitly.
 
@@ -33,7 +33,7 @@ Successful images are written as new `assets/keel-<job-id>.png` files in the sel
 2. **Model packs & scheduling:** VRAM-aware detection, verified capability packs, and unload/scheduling on top of keep-alive exist; the curated Lightweight / Balanced / Powerful labels still need measured hardware rows before they are presented as advice.
 3. **Reliability evidence:** the held-out suite runs end to end and publishes measured Linux CPU and Vulkan GPU rows. Apple Metal is still unmeasured and the 27B rows are TBD; native mid-turn recovery is a documented case with no fixture yet.
 4. **Hub expansion:** audio STT/TTS packs, an image adapter, and a local video studio ship as optional tools. Explicit remote text providers with a stored key exist; there is still no silent cloud fallback.
-5. **Phone and schedules:** the local HTTPS host pairs Keel Mobile by QR code, wakes the model for a phone message, and starts new work from the phone. Keelbot jobs run at clock times while Keel Desktop is open, with or without a paired phone (or through `keel-desktop-cli host` on a headless machine).
+5. **Phone and schedules:** the local HTTPS host pairs Keel Mobile by QR code, wakes the model for a phone message, and starts new work from the phone. Keelbot jobs run at clock times, or when something in their folder changes, while Keel Desktop is open, with or without a paired phone (or through `keel-desktop-cli host` on a headless machine).
 
 ## Next milestones
 

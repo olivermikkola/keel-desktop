@@ -1,6 +1,6 @@
-# Everyday assistant — 0.7.x
+# Everyday assistant
 
-The target is an assistant a person can use for recurring writing, document, data, and coding work without managing model-server commands. 0.4.0 made those workflows concrete; 0.5.0 added approved web search, Chat vision, keep-alive, and a model check; 0.6.0 added Keel CLI Code mode, VRAM/pack scheduling, held-out eval scaffolding, local STT/TTS packs, and explicit opt-in remote providers. 0.7.x adds easy GGUF discovery, signed in-app updates, a phone-pairing host with a 24/7 scheduler, a video studio, and the Home surface for runs that need attention. It does not establish parity with Claude Pro, or justify a blanket recommendation to cancel a subscription.
+The target is an assistant a person can use for recurring writing, document, data, and coding work without managing model-server commands. 0.4.0 made those workflows concrete; 0.5.0 added approved web search, Chat vision, keep-alive, and a model check; 0.6.0 added Keel CLI Code mode, VRAM/pack scheduling, held-out eval scaffolding, local STT/TTS packs, and explicit opt-in remote providers. 0.7.x adds easy GGUF discovery, signed in-app updates, a phone-pairing host with a 24/7 scheduler, a video studio, and the Home surface for runs that need attention. 0.8.x adds Keelbot jobs, reading and changing Excel files, free web search, and updates inside the app for `.deb` and `.rpm` installs. It does not establish parity with Claude Pro, or justify a blanket recommendation to cancel a subscription.
 
 ## Ready for testing
 
@@ -183,7 +183,7 @@ These are separate from the Published targets table above. Single CPU runs durin
 | Same saved-preference check, Bonsai 9B Q2_0 | Passed | 39 seconds |
 | Carry on after Keel closed mid-reply (`native_recovery_mid_turn`), Bonsai 2 9B Q2_0, Vulkan iGPU, 2026-12-06 | 5/5 passed (continued with West and the total); with the recovered draft removed as a control, 0/3 (restarted the list) | about 1 second each |
 
-The saved-preference failure is material: persisting and supplying memory correctly does not make a small model follow it reliably. The larger recommendation passed this sample; it has not been proven reliable across a broad memory suite. CPU latency is also a limitation. GPU/Metal performance has not been measured here.
+The saved-preference failure is material: persisting and supplying memory correctly does not make a small model follow it reliably. The larger recommendation passed this sample; it has not been proven reliable across a broad memory suite. CPU latency is also a limitation. Except for the last row, these samples ran on the CPU only. The Published targets table has rows for a Vulkan GPU, and Apple Metal is unmeasured.
 
 One additional email experiment showed why the reasoning switch needed a backend fix: a 256-token response used approximately 40 seconds reasoning without producing the requested email. Passing `enable_thinking: false` to the chat template produced the two-sentence answer in approximately 9 seconds in that experiment. Default direct answers now use the actual template option, not just a prompt instruction.
 
@@ -192,4 +192,4 @@ One additional email experiment showed why the reasoning switch needed a backend
 1. Measure the held-out pack on intended user hardware with the CPU and GPU/Metal command blocks under Continuous evidence (TTFT is recorded automatically), then add stronger project-document / multi-file coverage.
 2. Fill Published targets (TTFT, p50 latency, success rate, peak RSS) only via `scripts/publish_eval_targets.py --report …` after `--scaffold` / `--dry-run` review. Do not invent cells; do not infer GPU/Metal from CPU.
 3. Test with people doing the recurring tasks they currently use Claude for, and compare completed work, correction effort, and time—not just UI appearance or a few successful prompts.
-4. Address the failures those evaluations find. Explicit remote providers (confirm non-loopback, secure API key, location/cost labels), local STT/TTS audio packs, and Keel Code Diff/`--shadow` staged review parity (when "Apply file changes without asking me first" is off) ship; video packs remain open.
+4. Address the failures those evaluations find. Explicit remote providers (confirm non-loopback, secure API key, location/cost labels), local STT/TTS audio packs, and Keel Code Diff/`--shadow` staged review parity (when "Apply file changes without asking me first" is off) ship, and so does the video studio (it needs FFmpeg).
