@@ -772,6 +772,40 @@ async def keyboard_and_small_window(browser, port):
     await page.close()
 
 
+async def text_size_reaches_every_text(browser, port):
+    """Settings → Text size used to change about one text in eight."""
+    page = await new_page(browser, port)
+    sizes = """() => [...document.querySelectorAll('body *')]
+      .filter(e => e.checkVisibility() && !e.closest('svg, option') && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()))
+      .map(e => ({text: e.textContent.trim().slice(0, 40), px: parseFloat(getComputedStyle(e).fontSize)}))"""
+    async def pick(size):
+        await page.locator('#open-customize-btn').click()
+        button = page.locator(f'[data-size-pick="{size}"]')
+        if not await button.is_visible():
+            await page.locator('.settings-tab').get_by_text('Appearance').click()
+        await button.click()
+        await page.keyboard.press('Escape')
+        await page.locator('#modal-backdrop').wait_for(state='hidden')
+    for view in ('home', 'models', 'library', 'connectors'):
+        await pick('regular')
+        await page.locator(f'[data-view={view}]').click()
+        regular = await page.evaluate(sizes)
+        await pick('large')
+        await page.locator(f'[data-view={view}]').click()
+        large = await page.evaluate(sizes)
+        assert len(regular) == len(large) > 10, (view, len(regular), len(large))
+        same = [a['text'] for a, b in zip(regular, large) if b['px'] <= a['px']]
+        assert not same, (view, same)
+        assert min(a['px'] for a in regular) >= 11, view
+    await page.set_viewport_size({'width': 880, 'height': 600})
+    assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    room = await page.locator('.sidebar-scroll').evaluate('(el) => el.clientHeight')
+    assert room >= 90, room
+    await page.screenshot(path=str(OUTPUT / 'large-text-smallest-window.png'))
+    assert not page.errors, page.errors
+    await page.close()
+
+
 async def github_account(browser, port):
     page = await new_page(browser, port)
     await page.locator('[data-view=keelbot]').click()
@@ -1573,6 +1607,7 @@ async def main(port):
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
         await keyboard_and_small_window(browser, port)
+        await text_size_reaches_every_text(browser, port)
         await github_account(browser, port)
         await search_service(browser, port)
         await acp_code_mode(browser, port)

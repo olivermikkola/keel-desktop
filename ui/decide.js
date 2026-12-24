@@ -167,28 +167,28 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
           ` : ""}
           ${state.documents.length ? `<div class="video-scene-list">${state.documents.map((doc, idx) => `
             <div class="row" style="justify-content:space-between;align-items:center;padding:6px 10px;border:1px solid var(--border);border-radius:8px">
-              <span style="font-size:13px">${escapeHtml(doc.name)} <span class="muted">${doc.image_only ? "· No text extracted" : `(${doc.text.trim().split(/\s+/).filter(Boolean).length} words)${doc.truncated ? " · Partial import" : ""}`}</span></span>
+              <span style="font-size:calc(13px * var(--text-scale))">${escapeHtml(doc.name)} <span class="muted">${doc.image_only ? "· No text extracted" : `(${doc.text.trim().split(/\s+/).filter(Boolean).length} words)${doc.truncated ? " · Partial import" : ""}`}</span></span>
               <button type="button" class="btn btn-sm btn-ghost" data-remove-doc="${idx}" ${state.busy ? "disabled" : ""}>Remove</button>
             </div>`).join("")}</div>` : '<p class="muted">No files added yet.</p>'}
 
           <label style="font-weight:600;color:var(--text);margin-top:4px">2. What do you want to check? (${state.questions.length})</label>
           <div class="row" style="gap:6px;flex-wrap:wrap">
-            <span class="muted" style="font-size:12px">Starter question packs:</span>
+            <span class="muted" style="font-size:calc(12px * var(--text-scale))">Starter question packs:</span>
             ${CHECK_STARTER_PACKS.map((pack) => `<button type="button" class="btn btn-sm btn-ghost" data-pack="${pack.id}" ${state.busy ? "disabled" : ""}>${escapeHtml(pack.label)}</button>`).join("")}
           </div>
           <div class="video-scene-list">
             ${state.questions.map((q, idx) => `
               <div class="video-scene-card">
                 <div class="row" style="justify-content:space-between;align-items:center">
-                  <strong style="font-size:13px">${idx + 1}. ${escapeHtml(q.prompt)}</strong>
+                  <strong style="font-size:calc(13px * var(--text-scale))">${idx + 1}. ${escapeHtml(q.prompt)}</strong>
                   <button type="button" class="btn btn-sm btn-ghost" data-remove-q="${idx}" ${state.busy ? "disabled" : ""}>×</button>
                 </div>
-                <span class="muted" style="font-size:12px">${q.kind === "yes_no" ? "Answer: Yes or No" : q.kind === "choice" ? `Pick one: ${escapeHtml(q.options.join(", "))}` : `Rating: ${escapeHtml(q.options.join(" → "))}`}</span>
+                <span class="muted" style="font-size:calc(12px * var(--text-scale))">${q.kind === "yes_no" ? "Answer: Yes or No" : q.kind === "choice" ? `Pick one: ${escapeHtml(q.options.join(", "))}` : `Rating: ${escapeHtml(q.options.join(" → "))}`}</span>
               </div>`).join("")}
           </div>
 
           <div class="video-scene-card">
-            <strong style="font-size:12px">Add your own question</strong>
+            <strong style="font-size:calc(12px * var(--text-scale))">Add your own question</strong>
             <input id="check-new-prompt" class="input" value="${escapeHtml(state.newQPrompt)}" placeholder="e.g. Does this mention a late fee?" />
             <div class="image-options">
               <label>Answer type
@@ -225,14 +225,14 @@ export function createDocumentCheckStudio({ invoke, getWorkspace, notice }) {
                     return `
                       <div style="border-top:1px solid var(--border);padding-top:8px">
                         <div class="row" style="justify-content:space-between;align-items:baseline;gap:8px">
-                          <span class="muted" style="font-size:12px">${escapeHtml(q?.prompt || ans.question_id)}</span>
+                          <span class="muted" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(q?.prompt || ans.question_id)}</span>
                           <span><strong>${escapeHtml(ans.answer)}</strong> ${ans.evidence ? `<span class="capability-badge" title="Model-reported confidence">${formatConfidencePercent(ans.confidence)}${ans.unsure ? " · Review" : ""}</span>` : ""}</span>
                         </div>
                         ${ans.evidence ? `
-                          <p class="muted" style="margin:4px 0 0;font-size:12px">
+                          <p class="muted" style="margin:4px 0 0;font-size:calc(12px * var(--text-scale))">
                             Source${ans.part ? ` · Part ${ans.part} of ${ans.total_parts}` : ""} · “${escapeHtml(ans.evidence)}”
                           </p>` : ""}
-                        ${ans.reason ? `<p class="muted" style="margin:4px 0 0;font-size:12px">${escapeHtml(ans.reason)}</p>` : ""}
+                        ${ans.reason ? `<p class="muted" style="margin:4px 0 0;font-size:calc(12px * var(--text-scale))">${escapeHtml(ans.reason)}</p>` : ""}
                       </div>`;
                   }).join("")}
                 </article>`).join("")}
