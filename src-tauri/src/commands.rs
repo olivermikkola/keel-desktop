@@ -654,17 +654,9 @@ async fn cached_advice(state: &AppState, model_bytes: u64) -> keel_core::hardwar
     advice
 }
 
-struct PreparedEngine {
-    path: PathBuf,
-    devices: Vec<keel_core::hardware::GraphicsDevice>,
-}
-
 /// Picks the graphics build when that is the fast path, and the processor
 /// build otherwise. A failed graphics install stays on the processor.
-async fn prepare_launch_engine(
-    app: &AppHandle,
-    state: &AppState,
-) -> Result<PreparedEngine, String> {
+async fn prepare_launch_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
     let cfg = state.config.lock().await.clone();
     let machine = keel_core::hardware::detect_machine();
     let already = keel_core::setup::installed_graphics_runtime(&state.data_dir).is_some();
@@ -681,8 +673,7 @@ async fn prepare_launch_engine(
     } else {
         resolve_or_install_engine(app, state).await?
     };
-    let devices = keel_core::hardware::probe_devices(&path);
-    Ok(PreparedEngine { path, devices })
+    Ok(path)
 }
 
 async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
@@ -818,8 +809,8 @@ async fn auto_start_local_model(
         return Err("Your AI isn't set up yet. Click Set up my AI to get started.".to_string());
     }
 
-    let prepared = prepare_launch_engine(app, state).await?;
-    let engine_str = prepared.path.to_string_lossy().into_owned();
+    let engine = prepare_launch_engine(app, state).await?;
+    let engine_str = engine.to_string_lossy().into_owned();
     let mut last_error: Option<String> = None;
 
     for cand in candidates {
@@ -837,12 +828,13 @@ async fn auto_start_local_model(
             cfg_now.context_window,
             ram_gb,
         );
+        let devices = rt.make_room(&engine).await;
         let advice = keel_core::hardware::advise(
             &keel_core::hardware::detect_machine(),
             &cfg_now.run_where,
             &cfg_now.graphics_share,
             cand.bytes,
-            &prepared.devices,
+            &devices,
         );
         let started = rt
             .start_model(launch_for(
@@ -923,16 +915,8 @@ pub async fn start_model(
         .local_path
         .ok_or_else(|| format!("{} isn't downloaded yet.", model.name))?;
 
-    let prepared = prepare_launch_engine(&app, &state).await?;
-    let engine_str = prepared.path.to_string_lossy().into_owned();
-    let advice = keel_core::hardware::advise(
-        &keel_core::hardware::detect_machine(),
-        &cfg_snapshot.run_where,
-        &cfg_snapshot.graphics_share,
-        model.bytes,
-        &prepared.devices,
-    );
-
+    let engine = prepare_launch_engine(&app, &state).await?;
+    let engine_str = engine.to_string_lossy().into_owned();
     let ram_gb = keel_core::setup::system_ram_gb();
     let ctx_size = keel_core::setup::effective_context_size(
         model.context_size,
@@ -941,8 +925,25 @@ pub async fn start_model(
     );
     let mut cfg = state.config.lock().await;
     let mut rt = state.runtime.lock().await;
-    let status = rt
-        .start_model(launch_for(
+    let status = if rt.still_loaded(
+        &model.id,
+        &path_str,
+        ctx_size,
+        &cfg_snapshot.run_where,
+        &cfg_snapshot.graphics_share,
+        cfg_snapshot.llama_server_path.as_deref(),
+    ) {
+        rt.status()
+    } else {
+        let devices = rt.make_room(&engine).await;
+        let advice = keel_core::hardware::advise(
+            &keel_core::hardware::detect_machine(),
+            &cfg_snapshot.run_where,
+            &cfg_snapshot.graphics_share,
+            model.bytes,
+            &devices,
+        );
+        rt.start_model(launch_for(
             &model.id,
             Path::new(&path_str),
             ctx_size,
@@ -951,7 +952,10 @@ pub async fn start_model(
             &cfg_snapshot,
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
+    // It was measured with other memory taken.
+    *state.placement_cache.lock().await = None;
     cfg.selected_model_id = model.id;
     cfg.external_base_url = None;
     cfg.external_model_name = None;

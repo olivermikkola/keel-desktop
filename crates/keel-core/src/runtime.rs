@@ -321,6 +321,16 @@ impl RuntimeManager {
             && loaded.settings_bin.as_deref() == wanted_bin
     }
 
+    /// Stops the model Keel runs now, and then looks at the graphics chips. While it
+    /// runs, its own memory counts as taken, and the next model can end up on a
+    /// slower chip that only looks roomier.
+    pub async fn make_room(&mut self, engine: &Path) -> Vec<crate::hardware::GraphicsDevice> {
+        if self.is_managed() {
+            self.stop().await;
+        }
+        crate::hardware::probe_devices(engine)
+    }
+
     pub async fn start_model(&mut self, launch: ModelLaunch<'_>) -> Result<RuntimeStatus> {
         if !launch.model_path.is_file() {
             bail!("This model isn't downloaded yet. Download it in Models first.");
@@ -1687,5 +1697,40 @@ mod runner_check_tests {
             status.success(),
             "runner was not armed with parent-death SIGKILL"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod room_for_the_next_model {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn free_memory_is_measured_after_the_old_model_stopped() {
+        let dir = std::env::temp_dir().join(format!("keel-room-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = crate::appimage::tokio_command("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        // An engine that sees less free memory while the old model runs.
+        let engine = dir.join("llama-server");
+        std::fs::write(dir.join("libggml-vulkan.so"), "").unwrap();
+        std::fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\nfree=1900\nkill -0 {} 2>/dev/null && free=200\necho \"  Vulkan1: NVIDIA GeForce MX150 (2048 MiB, $free MiB free)\"\n",
+                old.id().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(crate::hardware::probe_devices(&engine)[0].free_mib, 200);
+
+        let mut runtime = RuntimeManager::default();
+        runtime.child = Some(old);
+        assert_eq!(runtime.make_room(&engine).await[0].free_mib, 1900);
+        assert!(!runtime.is_managed());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
