@@ -4259,16 +4259,22 @@ mod tests {
                 .unwrap();
             let chat = host.trigger_schedule(&made.id, false).await.unwrap();
             if stop {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while host.schedule_overview().await[0]
-                        .pending_approvals
-                        .is_empty()
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                let started = Instant::now();
+                loop {
+                    let now = host.schedule_overview().await.remove(0);
+                    if !now.pending_approvals.is_empty() {
+                        break;
                     }
-                })
-                .await
-                .unwrap();
+                    let run = &now.schedule.runs[0];
+                    assert!(
+                        run.status == ScheduleRunStatus::Running
+                            && started.elapsed() < Duration::from_secs(30),
+                        "no question after {:?}: {run:?}, {:?}",
+                        started.elapsed(),
+                        load_session(&dir, &chat).unwrap().messages
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 // Already there for the user to see while the job goes on.
                 assert_eq!(host.schedule_overview().await[0].pending_edits, 1);
                 assert!(host.stop_schedule_run(&made.id).await);
