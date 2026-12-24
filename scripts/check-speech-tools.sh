@@ -19,9 +19,11 @@ model="Työ pöytä/parakeet.bin"
 get "$model" 4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e \
   https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079/ggml-parakeet-tdt-0.6b-v3-q8_0.bin
 
+# Piper varies its speech a little each time; without that, every run is the same.
 echo "Kokous on tiistaina 14. tammikuuta kello 9.30. Yöllä satoi lunta." |
   "keel-speech/piper/bin/piper_exe$exe" --model "$voice" \
-    --espeak_data keel-speech/piper/share/espeak-ng-data -f "Työ pöytä/ääni.wav"
+    --espeak_data keel-speech/piper/share/espeak-ng-data -f "Työ pöytä/ääni.wav" \
+    --noise_scale 0 --noise_w 0
 heard=$("keel-speech/listen/parakeet-cli$exe" -np -t 4 -m "$model" -f "Työ pöytä/ääni.wav" 2>/dev/null)
 echo "Heard: $heard"
 for word in tiistaina 14 9.30 satoi lunta; do
