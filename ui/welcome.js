@@ -166,7 +166,7 @@ export function createWelcome(api) {
       <input id="setup-model" class="input" placeholder="Use the first available model" />
       <label class="welcome-label" for="setup-key">API key (optional)</label>
       <input id="setup-key" class="input mono" type="password" autocomplete="off" placeholder="Only if your server requires one" />
-      <label class="row" style="margin-top:8px;align-items:flex-start;gap:8px;font-size:13px;color:var(--muted)">
+      <label class="row" style="margin-top:8px;align-items:flex-start;gap:8px;font-size:calc(13px * var(--text-scale));color:var(--muted)">
         <input id="setup-remote" type="checkbox" style="margin-top:2px" />
         <span>This server is not on this computer</span>
       </label>

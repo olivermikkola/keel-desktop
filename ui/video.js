@@ -209,25 +209,25 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             <button type="button" id="video-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
             <span class="muted mono" title="${escapeHtml(workspace || "")}">${escapeHtml(workspace ? shortPath(workspace) : "No folder yet")}</span>
           </div>
-          ${mediaFiles.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Add from folder:</span>${mediaFiles.slice(0, 8).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-insert-media="${escapeHtml(f)}">+ ${escapeHtml(f)}</button>`).join("")}</div>` : workspace ? '<p class="muted" style="font-size:12px">No photos or clips in this folder yet.</p>' : ""}
+          ${mediaFiles.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:calc(12px * var(--text-scale))">Add from folder:</span>${mediaFiles.slice(0, 8).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-insert-media="${escapeHtml(f)}">+ ${escapeHtml(f)}</button>`).join("")}</div>` : workspace ? '<p class="muted" style="font-size:calc(12px * var(--text-scale))">No photos or clips in this folder yet.</p>' : ""}
 
           <label for="video-about">2. What is this video about? (optional — for AI line writing)</label>
           <textarea id="video-about" class="input" rows="2" placeholder="e.g. A funny 20-second video about our dog Ruben, or a quick tour of our new cafe">${escapeHtml(state.about)}</textarea>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" id="video-write-ai" class="btn btn-sm" ${state.writingScript || state.busy || !state.about.trim() || state.cards.filter((c) => c.image_path.trim()).length === 0 ? "disabled" : ""}>${state.writingScript ? "Writing lines…" : "Write lines with AI"}</button>
-            <span class="muted" style="font-size:12px">Writes one spoken sentence &amp; caption for each scene below.</span>
+            <span class="muted" style="font-size:calc(12px * var(--text-scale))">Writes one spoken sentence &amp; caption for each scene below.</span>
           </div>
 
           <div class="row" style="justify-content:space-between;align-items:center;margin-top:4px">
             <label style="margin:0;font-weight:600;color:var(--text)">3. Your scenes${state.cards.length ? ` (${state.cards.length})` : ""}</label>
             <button type="button" id="video-add-scene" class="btn btn-sm btn-ghost" ${state.cards.length >= 12 ? "disabled" : ""}>+ Add scene</button>
           </div>
-          ${state.cards.length ? "" : '<p class="muted" style="font-size:12px">Each photo or clip you add becomes one scene.</p>'}
+          ${state.cards.length ? "" : '<p class="muted" style="font-size:calc(12px * var(--text-scale))">Each photo or clip you add becomes one scene.</p>'}
           <div class="video-scene-list">
             ${state.cards.map((card, idx) => `
               <div class="video-scene-card" data-scene-idx="${idx}">
                 <div class="row" style="justify-content:space-between;align-items:center">
-                  <strong style="font-size:12px">Scene ${idx + 1}</strong>
+                  <strong style="font-size:calc(12px * var(--text-scale))">Scene ${idx + 1}</strong>
                   <div class="row" style="gap:4px">
                     <button type="button" class="btn btn-sm btn-ghost" data-move-scene="${idx}" data-move-dir="-1" ${idx === 0 ? "disabled" : ""} title="Move earlier">↑</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-move-scene="${idx}" data-move-dir="1" ${idx === state.cards.length - 1 ? "disabled" : ""} title="Move later">↓</button>
@@ -279,7 +279,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
             ${openSettings ? '<button id="video-audio-settings" class="btn btn-sm btn-ghost">Voice settings…</button>' : ""}
           </div>
           <button id="video-render" class="btn btn-primary" ${canRenderVideo({ workspace, running, busy: state.busy, scenes: state.scenes, ffmpeg: state.ffmpeg }) ? "" : "disabled"}>${running ? "Making video…" : "Make short video"}</button>
-          <p id="video-missing" class="muted" role="status" style="font-size:12px">${escapeHtml(running ? "" : missingVideoStep({ workspace, scenes: state.scenes }))}</p>
+          <p id="video-missing" class="muted" role="status" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(running ? "" : missingVideoStep({ workspace, scenes: state.scenes }))}</p>
         </section>
         <section class="image-results" aria-live="polite">
           <h2>Videos you made</h2>

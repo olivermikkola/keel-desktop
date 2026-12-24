@@ -2881,7 +2881,7 @@ function renderModelsWorkspace() {
     ? `
       <div class="card" id="models-download-queue">
         <div class="row" style="justify-content:space-between;align-items:center">
-          <strong style="font-size:13px">${escapeHtml(queueSummaryText)}</strong>
+          <strong style="font-size:calc(13px * var(--text-scale))">${escapeHtml(queueSummaryText)}</strong>
           <button id="dl-queue-toggle-pause" type="button" class="btn btn-ghost btn-sm">${queue.paused ? "Resume queue" : "Pause queue"}</button>
         </div>
         <div class="stack" style="gap:6px;margin-top:8px">
@@ -2897,7 +2897,7 @@ function renderModelsWorkspace() {
                       : "Queued";
               const canMoveUp = item.status === "queued" && idx > (queue.active_model_id ? 1 : 0);
               return `
-                <div class="row" style="justify-content:space-between;font-size:12.5px;gap:8px">
+                <div class="row" style="justify-content:space-between;font-size:calc(12.5px * var(--text-scale));gap:8px">
                   <span class="grow"><strong>${escapeHtml(item.name)}</strong> · <span class="muted">${escapeHtml(statusLabel)}</span></span>
                   <div class="row" style="gap:4px">
                     ${canMoveUp ? `<button type="button" class="btn btn-ghost btn-sm" data-queue-up="${escapeHtml(item.model_id)}">Next</button>` : ""}
@@ -2917,7 +2917,7 @@ function renderModelsWorkspace() {
   const linkDownloadHtml = linkDownload
     ? `
       <div class="card" id="link-download">
-        <div class="row" style="justify-content:space-between;font-size:12.5px;gap:8px">
+        <div class="row" style="justify-content:space-between;font-size:calc(12.5px * var(--text-scale));gap:8px">
           <span class="grow">Downloading <strong>${escapeHtml(linkDownload.name)}</strong> · <span id="link-download-progress" class="muted">${escapeHtml(linkDownload.progress)}</span></span>
           <button id="link-download-cancel" type="button" class="btn btn-ghost btn-sm" ${linkDownload.cancelled ? "disabled" : ""}>Cancel</button>
         </div>
@@ -3059,7 +3059,7 @@ function renderModelsWorkspace() {
                   <span class="model-badge">${escapeHtml(item.quantization)}</span>
                 </div>
                 <div class="model-clean-sub">${escapeHtml(metaParts.join(" · "))}</div>
-                <div class="model-clean-sub mono" style="font-size:11px;opacity:.75">${escapeHtml(item.file_name)}</div>
+                <div class="model-clean-sub mono" style="font-size:calc(11px * var(--text-scale))">${escapeHtml(item.file_name)}</div>
               </div>
               ${
                 already
@@ -3127,7 +3127,7 @@ function renderModelsWorkspace() {
 
       ${
         isDiscover
-          ? `<div class="row" style="justify-content:space-between;font-size:12.5px">
+          ? `<div class="row" style="justify-content:space-between;font-size:calc(12.5px * var(--text-scale))">
                <label class="row" style="gap:6px;cursor:pointer;color:var(--muted)">
                  <input id="discover-only-fit" type="checkbox" ${appState.discoverOnlyFitting ? "checked" : ""} />
                  <span>Only show models that fit this computer</span>
@@ -3147,7 +3147,7 @@ function renderModelsWorkspace() {
 
       <details class="card models-drop-zone" id="models-own" ${appState.ownModelOpen ? "open" : ""}>
         <summary class="import-gguf-toggle">Use a model file you already have</summary>
-        <p class="muted" style="margin:8px 0;font-size:12px">Drop a .gguf file anywhere on this window, look through the Models folder in your home folder, or paste a Hugging Face link. Your own files stay where they are.</p>
+        <p class="muted" style="margin:8px 0;font-size:calc(12px * var(--text-scale))">Drop a .gguf file anywhere on this window, look through the Models folder in your home folder, or paste a Hugging Face link. Your own files stay where they are.</p>
         <div class="row">
           <button id="ws-local-pick" type="button" class="btn btn-sm">Choose a file…</button>
           <button id="ws-scan-models" type="button" class="btn btn-sm">Look in my Models folder</button>
@@ -3176,7 +3176,7 @@ function renderModelsWorkspace() {
         <div class="row" style="margin-top:6px">
           <input id="ws-ext-key" data-keep class="input grow mono" type="password" autocomplete="off" placeholder="API key (optional)" />
         </div>
-        <label class="row" style="margin-top:6px;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--muted)">
+        <label class="row" style="margin-top:6px;align-items:flex-start;gap:8px;font-size:calc(12.5px * var(--text-scale));color:var(--muted)">
           <input id="ws-ext-remote" data-keep type="checkbox" style="margin-top:2px" ${isRemoteModelServer(b.config.external_base_url || "") ? "checked" : ""} />
           <span>This server is not on this computer</span>
         </label>
@@ -3191,8 +3191,8 @@ function renderModelsWorkspace() {
     <aside class="models-inspector-col">
       <div>
         <div class="sidebar-section-label">SELECTED</div>
-        <h3 style="margin:6px 0 2px;font-size:17px">${escapeHtml(inspected ? inspected.name : "Built-in AI")}</h3>
-        <div style="font-size:12px;color:var(--muted)">${escapeHtml(inspectedStatus)}</div>
+        <h3 style="margin:6px 0 2px;font-size:calc(17px * var(--text-scale))">${escapeHtml(inspected ? inspected.name : "Built-in AI")}</h3>
+        <div style="font-size:calc(12px * var(--text-scale));color:var(--muted)">${escapeHtml(inspectedStatus)}</div>
       </div>
 
       <p class="muted">${inspected ? escapeHtml(inspected.damaged ? inspected.damage_reason || "This model file is incomplete or damaged. Click Repair to download a clean copy." : inspected.detail) : ""}</p>
@@ -3209,11 +3209,11 @@ function renderModelsWorkspace() {
         const parts = [];
         if (inspFit) parts.push(`<strong>${escapeHtml(inspFit.status)}</strong> · ${escapeHtml(inspFit.detail.replace(/^(Fits|Tight|Won't fit)\s*·\s*/, ""))}`);
         if (inspSpeed) parts.push(`<strong>Measured speed:</strong> ${escapeHtml(inspSpeed)}`);
-        return parts.length ? `<p class="muted" style="font-size:12.5px">${parts.join("<br/>")}</p>` : "";
+        return parts.length ? `<p class="muted" style="font-size:calc(12.5px * var(--text-scale))">${parts.join("<br/>")}</p>` : "";
       })()}
       <p class="muted">Chat, Work, and Code all use the model you pick here.</p>
       <div class="card">
-        <div class="row" style="font-size:12px;color:var(--accent)">
+        <div class="row" style="font-size:calc(12px * var(--text-scale));color:var(--accent)">
           <span class="status-dot ${rt.state}"></span>
           <span>${
             isRunningExternal
@@ -3228,8 +3228,8 @@ function renderModelsWorkspace() {
         ${
           rt.state === "error" && rt.error_details
             ? `<details style="margin-top:6px">
-                 <summary class="import-gguf-toggle" style="font-size:12px">Engine log details</summary>
-                 <pre class="mono" style="margin:6px 0 0;padding:8px;border-radius:8px;background:var(--ink);font-size:11px;white-space:pre-wrap;max-height:180px;overflow:auto">${escapeHtml(rt.error_details)}</pre>
+                 <summary class="import-gguf-toggle" style="font-size:calc(12px * var(--text-scale))">Engine log details</summary>
+                 <pre class="mono" style="margin:6px 0 0;padding:8px;border-radius:8px;background:var(--ink);font-size:calc(11px * var(--text-scale));white-space:pre-wrap;max-height:180px;overflow:auto">${escapeHtml(rt.error_details)}</pre>
                </details>`
             : ""
         }
@@ -3474,7 +3474,7 @@ function renderConnectorsWorkspace() {
           <strong class="grow">Review folder MCP tools before running</strong>
           <button id="mcp-trust-ws-btn" class="btn btn-primary btn-sm">Trust this folder</button>
         </div>
-        <div style="font-size:12.5px;color:var(--muted);margin-top:4px">
+        <div style="font-size:calc(12.5px * var(--text-scale));color:var(--muted);margin-top:4px">
           This folder defines custom tools in <code>.keel/mcp.json</code>. Keel will not launch them until you inspect the commands below and trust this folder.
         </div>
       </div>
@@ -3486,7 +3486,7 @@ function renderConnectorsWorkspace() {
           <strong class="grow">Folder MCP tools trusted</strong>
           <button id="mcp-revoke-ws-btn" class="btn btn-ghost btn-sm">Revoke trust</button>
         </div>
-        <div style="font-size:12.5px;color:var(--muted);margin-top:4px">
+        <div style="font-size:calc(12.5px * var(--text-scale));color:var(--muted);margin-top:4px">
           Tools in <code>.keel/mcp.json</code> are allowed to run for this folder.
         </div>
       </div>
@@ -3524,7 +3524,7 @@ function renderConnectorsWorkspace() {
           <span class="status-dot ${dotClass}"></span>
           <strong class="grow">${escapeHtml(srv.name)}</strong>
           <span class="mcp-badge ${untrusted ? "warn" : ""}">${escapeHtml(untrusted ? "This folder · Untrusted" : scopeLabel)}</span>
-          <span class="mono" style="font-size:12px;color:var(--muted)">${escapeHtml(srv.command)} ${escapeHtml((srv.args || []).join(" "))}</span>
+          <span class="mono" style="font-size:calc(12px * var(--text-scale));color:var(--muted)">${escapeHtml(srv.command)} ${escapeHtml((srv.args || []).join(" "))}</span>
           <button class="btn btn-ghost btn-sm" data-toggle-mcp="${escapeHtml(srv.name)}" data-toggle-scope="${scope}" data-toggle-next="${srv.enabled ? "false" : "true"}">${srv.enabled ? "Disable" : "Enable"}</button>
           <button class="btn btn-ghost btn-sm" data-rm-mcp="${escapeHtml(srv.name)}" data-rm-scope="${scope}">Remove</button>
         </div>
@@ -3543,17 +3543,17 @@ function renderConnectorsWorkspace() {
           <span class="status-dot ${appState.workspacePath && !b.workspace_missing ? "ready" : ""}"></span>
           <button id="conn-pick-ws" class="btn btn-sm">Change folder</button>
         </div>
-        <div class="mono" style="font-size:12.5px;color:var(--muted)">${escapeHtml(appState.workspacePath || "No folder chosen. Work and Code can only read and change files inside the folder you pick.")}</div>
-        ${b.workspace_missing ? `<div style="font-size:12.5px;margin-top:4px">Keel can’t find this folder. It was moved or deleted, or its disk is not connected. Choose another folder.</div>` : ""}
+        <div class="mono" style="font-size:calc(12.5px * var(--text-scale));color:var(--muted)">${escapeHtml(appState.workspacePath || "No folder chosen. Work and Code can only read and change files inside the folder you pick.")}</div>
+        ${b.workspace_missing ? `<div style="font-size:calc(12.5px * var(--text-scale));margin-top:4px">Keel can’t find this folder. It was moved or deleted, or its disk is not connected. Choose another folder.</div>` : ""}
       </div>
 
       <div class="card">
         <div class="row">
           <strong class="grow">Spreadsheets</strong>
           <span class="status-dot ready"></span>
-          <span style="font-size:12px;color:var(--accent)">On</span>
+          <span style="font-size:calc(12px * var(--text-scale));color:var(--accent)">On</span>
         </div>
-        <div style="font-size:12.5px;color:var(--muted)">Keel can read and analyse the CSV and Excel files in your folder.</div>
+        <div style="font-size:calc(12.5px * var(--text-scale));color:var(--muted)">Keel can read and analyse the CSV and Excel files in your folder.</div>
       </div>
 
       <div class="card account-card" id="search-card"></div>
@@ -3876,7 +3876,7 @@ function openDiffsModal() {
       card.innerHTML = `
         <div class="row">
           <strong class="grow mono">${escapeHtml(edit.summary)}</strong>
-          ${counts ? `<span class="mono" style="font-size:12px;color:var(--accent)">${escapeHtml(counts)}</span>` : ""}
+          ${counts ? `<span class="mono" style="font-size:calc(12px * var(--text-scale));color:var(--accent)">${escapeHtml(counts)}</span>` : ""}
           <span class="pill-btn">${escapeHtml(edit.status)}</span>
         </div>
         <div class="inline-edit-diff-wrap">${renderDiffHtml(edit.diff)}</div>
@@ -4227,13 +4227,13 @@ function openCustomizeModal({ section = "general" } = {}) {
                   ? "TTS output"
                   : String(art.kind || "Artifact");
             const preview = art.text_preview
-              ? `<div class="muted" style="font-size:12px">${escapeHtml(art.text_preview)}</div>`
+              ? `<div class="muted" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(art.text_preview)}</div>`
               : "";
             return `
               <div class="row" style="align-items:flex-start;gap:10px;margin-bottom:8px">
                 <div class="grow">
-                  <div class="muted" style="font-size:12px">${escapeHtml(kind)}</div>
-                  <div class="mono" style="font-size:12px;word-break:break-all">${escapeHtml(art.path || "")}</div>
+                  <div class="muted" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(kind)}</div>
+                  <div class="mono" style="font-size:calc(12px * var(--text-scale));word-break:break-all">${escapeHtml(art.path || "")}</div>
                   ${preview}
                 </div>
               </div>
@@ -4291,7 +4291,7 @@ function openCustomizeModal({ section = "general" } = {}) {
               <div class="row" style="align-items:flex-start;gap:6px 10px;margin-bottom:12px;flex-wrap:wrap" data-audio-pack="${id}">
                 <div class="grow" style="flex:1 1 14rem;min-width:14rem">
                   <div>${escapeHtml(pack.display_name || pack.id)}</div>
-                  <div class="muted" style="font-size:12px">${escapeHtml(kind)} · ${escapeHtml(status)}</div>
+                  <div class="muted" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(kind)} · ${escapeHtml(status)}</div>
                 </div>
                 <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end;flex:0 1 auto">
                   ${
@@ -4694,7 +4694,7 @@ function openCustomizeModal({ section = "general" } = {}) {
         const fw = st.firewall || {};
         const firewallNeedsAttention = st.running && fw.kind && fw.port_open !== true;
         const firewallBlock = firewallNeedsAttention
-          ? `<div id="mobile-firewall-warning" role="alert" style="margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(240,180,60,0.45);background:rgba(240,180,60,0.10);font-size:12.5px">
+          ? `<div id="mobile-firewall-warning" role="alert" style="margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid rgba(240,180,60,0.45);background:rgba(240,180,60,0.10);font-size:calc(12.5px * var(--text-scale))">
               <p style="margin:0 0 8px"><strong>Phones may not be able to connect.</strong> ${escapeHtml(fw.message || "")}</p>
               ${
                 fw.can_allow
@@ -4708,7 +4708,7 @@ function openCustomizeModal({ section = "general" } = {}) {
           st.running && st.qr_svg
             ? `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:10px 0">
                 <div style="background:#fff;padding:10px;border-radius:12px;line-height:0;box-shadow:0 1px 4px rgba(0,0,0,0.12)">${st.qr_svg}</div>
-                <div style="flex:1;min-width:190px;font-size:12.5px">
+                <div style="flex:1;min-width:190px;font-size:calc(12.5px * var(--text-scale))">
                   <p style="margin:0 0 6px">Open <strong>Keel Mobile → Connections → Pair a computer</strong> and scan this QR code.</p>
                   <p class="muted" style="margin:0 0 6px">Your phone stays free to run its own tiny model while this computer handles heavy or scheduled work in the background.</p>
                   <div style="margin:6px 0">${urlsHtml}</div>
@@ -4803,7 +4803,7 @@ function openCustomizeModal({ section = "general" } = {}) {
           ${
             st.running
               ? `<p style="margin:8px 0 4px">On your Xbox, open <strong>Keel Console → Models → Scan home LAN</strong>. It finds <strong>${escapeHtml(st.hostName || "this computer")}</strong> by itself; enter this PIN when asked:</p>
-                 <div class="mono" style="font-size:22px;letter-spacing:4px;margin:6px 0">${escapeHtml(st.pairingPin || "")}</div>
+                 <div class="mono" style="font-size:calc(22px * var(--text-scale));letter-spacing:4px;margin:6px 0">${escapeHtml(st.pairingPin || "")}</div>
                  <p class="muted" style="margin:0">Address: <code>${escapeHtml(st.lanUrl)}</code> · Model: ${escapeHtml(st.activeModel || "start a model in Keel first")}</p>
                  <div class="row" style="gap:8px;margin-top:8px"><button id="new-console-pin-btn" type="button" class="btn btn-ghost btn-sm">New PIN</button></div>`
               : `<p class="muted">Let Keel Console on your Xbox use the model running on this computer, over your home Wi-Fi. Bigger models than the console can hold. Protected by a PIN; nothing leaves your home network.</p>`
@@ -4885,7 +4885,7 @@ function openCustomizeModal({ section = "general" } = {}) {
         slot.innerHTML = trashed
           .map(
             (t) => `<div class="row" style="gap:8px;margin:4px 0">
-              <span class="grow" style="font-size:12.5px">${escapeHtml(t.title || "Untitled")} <span class="muted">(${t.message_count || 0} msgs)</span></span>
+              <span class="grow" style="font-size:calc(12.5px * var(--text-scale))">${escapeHtml(t.title || "Untitled")} <span class="muted">(${t.message_count || 0} msgs)</span></span>
               <button type="button" class="btn btn-sm" data-restore-trash="${escapeHtml(t.id)}">Restore</button>
             </div>`,
           )

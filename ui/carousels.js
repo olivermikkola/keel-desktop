@@ -129,18 +129,18 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
             <button type="button" id="slides-folder" class="btn btn-sm">${workspace ? "Change folder" : "Choose folder"}</button>
             <span class="muted mono slides-folder-path" title="${escapeHtml(workspace || "")}">${escapeHtml(workspace ? shortPath(workspace) : "No folder yet")}</span>
           </div>
-          ${folderPhotos.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:12px">Add from folder:</span>${folderPhotos.slice(0, 10).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-add-slide-photo="${escapeHtml(f)}" ${editingLocked || state.photos.length >= 8 ? "disabled" : ""}>+ ${escapeHtml(f)}</button>`).join("")}</div>` : `<p class="muted">${workspace ? "This folder has no photos. Choose one that has PNG or JPG photos, or make pictures in Apps first." : "Choose a folder that has PNG or JPG photos."}</p>`}
+          ${folderPhotos.length ? `<div class="row" style="gap:6px;flex-wrap:wrap"><span class="muted" style="font-size:calc(12px * var(--text-scale))">Add from folder:</span>${folderPhotos.slice(0, 10).map((f) => `<button type="button" class="btn btn-sm btn-ghost" data-add-slide-photo="${escapeHtml(f)}" ${editingLocked || state.photos.length >= 8 ? "disabled" : ""}>+ ${escapeHtml(f)}</button>`).join("")}</div>` : `<p class="muted">${workspace ? "This folder has no photos. Choose one that has PNG or JPG photos, or make pictures in Apps first." : "Choose a folder that has PNG or JPG photos."}</p>`}
           ${state.photos.length ? `<div class="video-scene-list">${state.photos.map((p, idx) => `
             <div class="video-scene-card">
               <div class="row" style="justify-content:space-between;align-items:center">
-                <span class="mono" style="font-size:12px">${idx + 1}. ${escapeHtml(p.path)}</span>
+                <span class="mono" style="font-size:calc(12px * var(--text-scale))">${idx + 1}. ${escapeHtml(p.path)}</span>
                 <div class="row" style="gap:4px">
                   <button type="button" class="btn btn-sm btn-ghost" data-move-photo="${idx}" data-dir="-1" ${editingLocked || idx === 0 ? "disabled" : ""}>↑</button>
                   <button type="button" class="btn btn-sm btn-ghost" data-move-photo="${idx}" data-dir="1" ${editingLocked || idx === state.photos.length - 1 ? "disabled" : ""}>↓</button>
                   <button type="button" class="btn btn-sm btn-ghost" data-remove-photo="${idx}" ${editingLocked ? "disabled" : ""}>×</button>
                 </div>
               </div>
-              <label class="row" style="gap:6px;align-items:center;font-size:12px">
+              <label class="row" style="gap:6px;align-items:center;font-size:calc(12px * var(--text-scale))">
                 <input type="checkbox" data-photo-screenshot="${idx}" ${editingLocked ? "disabled" : ""} ${p.screenshot ? "checked" : ""} />
                 <span>Show inside a phone frame (keeps screenshot text readable)</span>
               </label>
@@ -150,14 +150,14 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
           <textarea id="slides-about" class="input" rows="2" placeholder="e.g. 4 things we loved about our weekend trip to Porvoo">${escapeHtml(state.description)}</textarea>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" id="slides-write-ai" class="btn btn-sm" ${state.writing || state.busy || !state.photos.length || !state.description.trim() ? "disabled" : ""}>${state.writing ? "Writing slides…" : "Write slide text with AI"}</button>
-            <span class="muted" style="font-size:12px">Or edit the headlines and lines yourself below.</span>
+            <span class="muted" style="font-size:calc(12px * var(--text-scale))">Or edit the headlines and lines yourself below.</span>
           </div>
 
           <label style="font-weight:600;color:var(--text)">3. Slide headlines &amp; lines (${state.slides.length} slides)</label>
           <div class="video-scene-list">
             ${state.slides.map((slide, idx) => `
               <div class="video-scene-card">
-                <strong style="font-size:12px">${slideLabel(slide, idx)}</strong>
+                <strong style="font-size:calc(12px * var(--text-scale))">${slideLabel(slide, idx)}</strong>
                 <input class="input" data-slide-head="${idx}" ${editingLocked ? "disabled" : ""} value="${escapeHtml(slide.headline)}" placeholder="Short bold headline" />
                 <input class="input" data-slide-body="${idx}" ${editingLocked ? "disabled" : ""} value="${escapeHtml(slide.body)}" placeholder="One short sentence (optional)" />
               </div>`).join("")}
@@ -172,7 +172,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
             <article class="card" style="display:flex;flex-direction:column;gap:10px">
               <div class="row" style="justify-content:space-between;align-items:center">
                 <strong>${escapeHtml(state.activePreviewTitle || "Photo Slides")}</strong>
-                <span class="muted mono" style="font-size:12px">${escapeHtml(state.activePreviewPath)}</span>
+                <span class="muted mono" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(state.activePreviewPath)}</span>
               </div>
               <iframe id="slides-preview-frame" sandbox="allow-scripts allow-modals" style="width:100%;height:560px;border:1px solid var(--border);border-radius:12px;background:#091110"></iframe>
               <div class="row" style="gap:6px">
@@ -186,7 +186,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
           ` : '<div class="image-empty"><p>Your swipeable photo slides will appear here.</p><p class="muted">Pick a few photos on the left, say what they are about, and click Build Photo Slides.</p></div>'}
 
           ${state.decks.length ? `
-            <h3 style="margin:16px 0 8px;font-size:14px">Saved in this folder</h3>
+            <h3 style="margin:16px 0 8px;font-size:calc(14px * var(--text-scale))">Saved in this folder</h3>
             <div class="video-scene-list">
               ${state.decks.map((deck) => `
                 <article class="video-scene-card">
@@ -194,7 +194,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
                     <strong>${escapeHtml(deck.title)}</strong>
                     <span class="capability-badge">${deck.slide_count} slides</span>
                   </div>
-                  <span class="muted mono" style="font-size:12px">${escapeHtml(deck.html_path)}</span>
+                  <span class="muted mono" style="font-size:calc(12px * var(--text-scale))">${escapeHtml(deck.html_path)}</span>
                   <div class="row" style="gap:8px">
                     <button type="button" class="btn btn-sm" data-open-deck="${escapeHtml(deck.html_path)}">Preview</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-edit-deck="${escapeHtml(deck.id)}" ${editingLocked ? "disabled" : ""}>Load into editor</button>
