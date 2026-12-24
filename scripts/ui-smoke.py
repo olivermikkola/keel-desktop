@@ -20,7 +20,7 @@ let files = [], fileContent = {};
 let dlQueue = {paused:false,active_model_id:null,items:[]};
 const dlQueueSnap = () => ({paused:dlQueue.paused,active_model_id:dlQueue.active_model_id,items:dlQueue.items.map(i=>({...i}))});
 const emit = (event,payload) => (listeners[event] || []).forEach(fn => fn({payload}));
-window.__test = {calls:[], emit};
+window.__test = {calls:[], emit, voice:{available:true,installed:false,bytes:822000000}};
 // As in the app window: a promise that fails, which `if (!confirm())` takes for a yes.
 window.confirm = () => Promise.reject(new Error('window.confirm is blocked in the app; use confirmAction'));
 window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []).push(fn); }},core:{invoke:async (cmd,args={}) => {
@@ -284,6 +284,12 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'start_image_job': {
  const job={id:crypto.randomUUID(),request:args.request,workspace_path:args.workspacePath,status:'running',artifact_path:null,created_at:Date.now()/1000};jobs.unshift(job);result=job;
  setTimeout(()=>{job.status='succeeded';job.artifact_path='assets/keel-test.png';files.push(job.artifact_path);emit('keel://image-job',job);},250);break;}
+ case 'voice_status': result=window.__test.voice; break;
+ case 'install_voice':
+  result=await new Promise((done,fail)=>{window.__test.voiceDownload={done:(installed)=>{window.__test.voice.installed=installed;done({...window.__test.voice});},fail};});break;
+ case 'cancel_voice_download': window.__test.voiceDownload.done(false); break;
+ case 'remove_voice': window.__test.voice.installed=false; result={...window.__test.voice}; break;
+ case 'speak_reply': result='data:audio/wav;base64,'+btoa('RIFF\x2c\x0c\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x08\x0c\0\0'+'\0'.repeat(3080)); break;
  case 'list_audio_packs': result=window.__audioPacks || (window.__audioPacks=[
   {id:'stt-demo-fixture',capability:'stt',display_name:'Speech to text · Demo fixture (checksummed)',min_vram_mib:0,runner_kind:'audio_stt',download_url:'https://example.test/demo-stt.weights',sha256:'b3bbdb816ceaf3dccff5669d4e6fe361cdd92ccac7fc027e1015e204262d883e',file_name:'demo-stt.weights',bytes:43,installed:false,runner_path:null},
   {id:'stt-whisper-tiny-q5',capability:'stt',display_name:'Speech to text · Whisper tiny q5_1',min_vram_mib:512,runner_kind:'audio_stt',download_url:'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin',sha256:'818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7',file_name:'ggml-tiny-q5_1.bin',bytes:32152673,installed:false,runner_path:null},
@@ -1060,6 +1066,58 @@ async def cancel_a_discover_download(browser, port):
     await page.close()
 
 
+async def one_button_voice(browser, port):
+    page = await new_page(browser, port)
+    # The microphone leads to the one button, not to a list of programs.
+    await page.locator('#mic-btn').click()
+    card = page.locator('#voice-card')
+    install = card.get_by_role('button', name='Set up Voice (', exact=False)
+    await install.wait_for()
+    assert 'not sent anywhere' in await card.inner_text()
+    assert await page.locator('#audio-packs-list').is_hidden()
+    await page.screenshot(path=str(OUTPUT / 'voice-setup.png'))
+    await install.click()
+    await page.evaluate("window.__test.emit('keel://download-progress', {model_id:'voice', downloaded_bytes:400000000, total_bytes:800000000, done:false})")
+    await card.get_by_text('(50%)', exact=False).wait_for()
+    await page.wait_for_function("(() => { const bar=document.getElementById('dl-bar-voice'); return Math.abs(bar.offsetWidth / bar.parentElement.offsetWidth - 0.5) < 0.02; })()")
+    await page.screenshot(path=str(OUTPUT / 'voice-downloading.png'))
+    # Closing Settings does not lose the download or its progress.
+    await page.locator('#modal-close-btn').click()
+    await page.locator('#mic-btn').click()
+    await card.get_by_text('(50%)', exact=False).wait_for()
+    await card.locator('#voice-cancel').click()
+    await install.wait_for()
+    await install.click()
+    await card.get_by_text('Starting…').wait_for()
+    await page.evaluate("window.__test.voiceDownload.fail('error sending request')")
+    await page.get_by_text('Keel couldn’t reach the internet'.replace('’', "'"), exact=False).wait_for()
+    await install.click()
+    await card.get_by_text('Starting…').wait_for()
+    await page.evaluate("window.__test.voiceDownload.done(true)")
+    await card.get_by_text('Ready.', exact=False).wait_for()
+    await page.screenshot(path=str(OUTPUT / 'voice-ready.png'))
+    finnish = card.locator('[data-voice-sample=fi]')
+    await finnish.click()
+    await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='speak_reply'&&c.args.text.startsWith('Hei!'))")
+    await finnish.get_by_text('Hear Finnish', exact=True).wait_for()
+    # With Voice ready the microphone records instead of opening Settings.
+    await page.locator('#modal-close-btn').click()
+    assert not await page.locator('#mic-btn').evaluate("(el) => el.classList.contains('needs-setup')")
+    await page.evaluate("document.querySelector('#open-customize-btn').click()")
+    await page.locator('[data-settings-tab="voice"]').click()
+    remove = card.locator('#voice-remove')
+    await remove.click()
+    assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='remove_voice')"), 'removed without asking'
+    await remove.click()
+    await install.wait_for()
+    # A computer Keel has no voice programs for says so.
+    await page.evaluate("window.__test.voice.available = false")
+    await page.locator('#modal-close-btn').click()
+    await page.locator('#mic-btn').click()
+    await card.get_by_text('not ready for this kind of computer', exact=False).wait_for()
+    assert not page.errors, page.errors
+    await page.close()
+
 async def acp_code_mode(browser, port):
     """Code mode on Keel Code (CLI) over ACP: Code settings from the engine
     pill (tool set), then a live turn with a thought, a tool call, a GUI
@@ -1182,6 +1240,7 @@ async def main(port):
         await page.locator('#open-customize-btn').click()
         # Downloaded weights need a runner. Registering one enables the native contract.
         await page.locator('[data-settings-tab="voice"]').click()
+        await page.get_by_text('Use your own voice programs', exact=True).click()
         whisper = page.locator('[data-audio-pack="stt-whisper-tiny-q5"]')
         await whisper.locator('[data-audio-download]').click()
         await whisper.locator('[data-audio-remove]').wait_for()
@@ -1604,6 +1663,7 @@ async def main(port):
         await screens_during_a_reply(browser, port)
         await typed_text_stays(browser, port)
         await cancel_a_discover_download(browser, port)
+        await one_button_voice(browser, port)
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
         await keyboard_and_small_window(browser, port)

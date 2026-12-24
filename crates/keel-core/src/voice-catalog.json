@@ -1,0 +1,42 @@
+{
+  "programs": {
+    "linux-x86_64": {
+      "name": "keel-speech-linux-x86_64.tar.gz",
+      "url": "https://github.com/olivermikkola/keel-desktop/releases/download/speech-1/keel-speech-linux-x86_64.tar.gz",
+      "sha256": "686b0e97d65cbaa8c7aa4b2502cd477e0149f3f9758eb384645dd3c7d2e040b1",
+      "bytes": 25867671
+    }
+  },
+  "models": [
+    {
+      "name": "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+      "url": "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079/ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+      "sha256": "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e",
+      "bytes": 668757119
+    },
+    {
+      "name": "fi_FI-harri-medium.onnx.json",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx.json",
+      "sha256": "716ad6fd8cadcdf2f926e76d6f5ce757a93a3fe55e78077319006ea27e60777f",
+      "bytes": 6079
+    },
+    {
+      "name": "fi_FI-harri-medium.onnx",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx",
+      "sha256": "315cd970fc5e3dbae98998cbe9926527196c0a3ebdc7e02e21bd9e7325fd085b",
+      "bytes": 63221984
+    },
+    {
+      "name": "en_US-joe-medium.onnx.json",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/en_US-joe-medium.onnx.json",
+      "sha256": "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56",
+      "bytes": 6284
+    },
+    {
+      "name": "en_US-joe-medium.onnx",
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/en_US-joe-medium.onnx",
+      "sha256": "abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2",
+      "bytes": 63221984
+    }
+  ]
+}

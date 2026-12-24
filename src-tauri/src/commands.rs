@@ -37,6 +37,7 @@ use keel_core::sessions::{
 use keel_core::tools::{
     apply_staged_edit, list_workspace_files, validate_workspace_root, StagedEditStatus,
 };
+use keel_core::voice_setup::{self, VoiceCatalog, VoiceStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,7 @@ pub struct AppState {
     pub setup_pause: Mutex<Option<watch::Sender<bool>>>,
     /// Cancels the running download from Discover or a pasted link.
     pub link_download_cancel: Mutex<Option<watch::Sender<bool>>>,
+    pub voice_download_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub active_cli_stop: Mutex<Option<watch::Sender<bool>>>,
     pub document_check: crate::document_check::DocumentCheckControl,
     pub(crate) placement_cache: Mutex<Option<PlacementCache>>,
@@ -4030,6 +4032,60 @@ pub async fn run_audio_tts(
     run_audio_tts_prepared(&state, text, output_path).await
 }
 
+#[tauri::command]
+pub async fn voice_status(state: State<'_, AppState>) -> Result<VoiceStatus, String> {
+    Ok(voice_setup::status(
+        &state.data_dir,
+        &VoiceCatalog::bundled(),
+    ))
+}
+
+/// Downloads the programs and models for Voice. Cancelling is not an error:
+/// the returned status then says Voice is not installed.
+#[tauri::command]
+pub async fn install_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<VoiceStatus, String> {
+    let _download = state
+        .download_lock
+        .try_lock()
+        .map_err(|_| "Another download is running")?;
+    let (cancel, cancelled) = watch::channel(false);
+    *state.voice_download_cancel.lock().await = Some(cancel);
+    let catalog = VoiceCatalog::bundled();
+    let result = voice_setup::install(&state.data_dir, &catalog, cancelled, |progress| {
+        let _ = app.emit("keel://download-progress", progress);
+    })
+    .await;
+    *state.voice_download_cancel.lock().await = None;
+    match result {
+        Err(error) if !error.is::<DownloadPaused>() => Err(error.to_string()),
+        _ => Ok(voice_setup::status(&state.data_dir, &catalog)),
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_voice_download(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(cancel) = state.voice_download_cancel.lock().await.as_ref() {
+        let _ = cancel.send(true);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_voice(state: State<'_, AppState>) -> Result<VoiceStatus, String> {
+    let _download = state
+        .download_lock
+        .try_lock()
+        .map_err(|_| "Wait for the current download to finish before removing Voice")?;
+    voice_setup::remove(&state.data_dir).map_err(|error| error.to_string())?;
+    Ok(voice_setup::status(
+        &state.data_dir,
+        &VoiceCatalog::bundled(),
+    ))
+}
+
 /// Transcribe a microphone clip recorded in the composer.
 ///
 /// The frontend encodes 16 kHz mono PCM WAV; `keel_core::voice` re-validates it
@@ -4048,14 +4104,24 @@ pub async fn transcribe_voice(
         .map_err(|_| "Voice clip could not be decoded.".to_string())?;
     let path = keel_core::voice::save_voice_clip(&state.data_dir, &bytes)
         .map_err(|error| error.to_string())?;
-    let transcript = run_audio_stt_prepared(&state, path.to_string_lossy().into_owned()).await;
+    let (data_dir, clip) = (state.data_dir.clone(), path.clone());
+    let built_in = tokio::task::spawn_blocking(move || {
+        voice_setup::listen(&data_dir, &VoiceCatalog::bundled(), &clip)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let transcript = match built_in {
+        Some(heard) => heard.map_err(|error| error.to_string()),
+        // Voice is not set up: use the programs the user chose themselves.
+        None => run_audio_stt_prepared(&state, path.to_string_lossy().into_owned()).await,
+    };
     let _ = std::fs::remove_file(&path);
     transcript
 }
 
-/// Speak one reply with the local TTS runner and return a bounded data URL the
-/// webview can play. The WAV stays under `{data_dir}/audio-try/` like every
-/// other speech artifact.
+/// Speak one reply and return a bounded data URL the webview can play. The WAV
+/// of a program the user chose stays under `{data_dir}/audio-try/`; the one
+/// from Keel's own voice is deleted.
 #[tauri::command]
 pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<String, String> {
     let speech = keel_core::voice::speech_text(&text).map_err(|error| error.to_string())?;
@@ -4063,6 +4129,18 @@ pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<Str
         .data_dir
         .join("audio-try")
         .join(format!("read-aloud-{}.wav", uuid::Uuid::new_v4()));
+    let (data_dir, words, wav) = (state.data_dir.clone(), speech.clone(), output.clone());
+    let built_in = tokio::task::spawn_blocking(move || {
+        let spoken = voice_setup::speak(&data_dir, &VoiceCatalog::bundled(), &words, &wav)?;
+        let audio = spoken.and_then(|()| keel_core::voice::wav_data_url(&wav));
+        let _ = std::fs::remove_file(&wav);
+        Some(audio)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some(audio) = built_in {
+        return audio.map_err(|error| error.to_string());
+    }
     let path =
         run_audio_tts_prepared(&state, speech, Some(output.to_string_lossy().into_owned())).await?;
     keel_core::voice::wav_data_url(std::path::Path::new(&path)).map_err(|error| error.to_string())
@@ -4503,6 +4581,7 @@ mod audio_prepare_pack_vram_wiring {
             download_queue: Arc::new(DownloadQueueController::default()),
             setup_pause: Mutex::new(None),
             link_download_cancel: Mutex::new(None),
+            voice_download_cancel: Mutex::new(None),
             active_cli_stop: Mutex::new(None),
             document_check: Default::default(),
             placement_cache: Mutex::new(None),

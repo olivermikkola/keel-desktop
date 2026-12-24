@@ -1982,6 +1982,7 @@ let voiceTranscribing = false;
 let readAloudAudio = null;
 let readAloudMessageId = null;
 let readAloudButton = null;
+let readAloudLabel = "";
 
 // null means "not known yet"; only a confirmed missing pack changes the click.
 let voiceSttReady = null;
@@ -1989,9 +1990,9 @@ let voiceTtsReady = null;
 
 async function refreshSpeechAvailability() {
   try {
-    const packs = await invoke("list_audio_packs");
-    voiceSttReady = speechReady(packs, "stt");
-    voiceTtsReady = speechReady(packs, "tts");
+    const [voice, packs] = await Promise.all([invoke("voice_status"), invoke("list_audio_packs")]);
+    voiceSttReady = voice.installed || speechReady(packs, "stt");
+    voiceTtsReady = voice.installed || speechReady(packs, "tts");
   } catch {
     voiceSttReady = null;
     voiceTtsReady = null;
@@ -2009,12 +2010,94 @@ function paintMicAvailability() {
 function openSpeechSetup() {
   openCustomizeModal({ section: "voice" });
   requestAnimationFrame(() => {
-    const card = document.getElementById("audio-settings-card");
+    const card = document.getElementById("voice-card");
     if (!card) return;
     card.classList.add("highlight");
     card.scrollIntoView({ block: "center", behavior: "smooth" });
     setTimeout(() => card.classList.remove("highlight"), 2400);
   });
+}
+
+const VOICE_SAMPLES = {
+  fi: "Hei! Minä olen Keel. Luen vastaukset ääneen tällä tietokoneella.",
+  en: "Hello! I am Keel. I read answers aloud on this computer.",
+};
+
+/** The one-button Voice card. It may be redrawn while its download runs. */
+async function renderVoiceCard() {
+  const slot = () => document.getElementById("voice-card-body");
+  if (!slot()) return;
+  let status;
+  try {
+    status = await invoke("voice_status");
+  } catch (error) {
+    if (slot()) slot().textContent = friendlyRuntimeError(error);
+    return;
+  }
+  if (!slot()) return;
+  const size = formatBytes(status.bytes);
+  if (!status.available) {
+    slot().innerHTML = `<p class="muted">Voice is not ready for this kind of computer yet. You can use your own programs below.</p>`;
+  } else if (appState.voiceInstalling) {
+    const last = appState.downloadProgress.voice;
+    const pct = last?.total_bytes ? Math.round((last.downloaded_bytes / last.total_bytes) * 100) : 0;
+    slot().innerHTML = `
+      <div class="row" style="gap:10px;align-items:center">
+        <span class="grow" role="status">Setting up Voice · <span id="dl-prog-voice" class="muted">${last ? `${formatBytes(last.downloaded_bytes)} (${pct}%)` : "Starting…"}</span></span>
+        <button type="button" class="btn btn-sm btn-ghost" id="voice-cancel">Cancel</button>
+      </div>
+      <div class="model-dl-track"><div id="dl-bar-voice" class="model-dl-fill" style="width:${pct}%"></div></div>`;
+    slot().querySelector("#voice-cancel").onclick = async (event) => {
+      event.target.disabled = true;
+      await invoke("cancel_voice_download").catch((error) => showToast(friendlyRuntimeError(error)));
+    };
+  } else if (status.installed) {
+    slot().innerHTML = `
+      <p>Ready. Click the microphone next to the message box to speak, or <strong>Read aloud</strong> under an answer to listen.</p>
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm btn-ghost" data-voice-sample="fi">Hear Finnish</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-voice-sample="en">Hear English</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="voice-remove">Remove</button>
+      </div>`;
+    slot().querySelectorAll("[data-voice-sample]").forEach((button) => {
+      const language = button.dataset.voiceSample;
+      const label = button.textContent;
+      button.onclick = async () => {
+        await toggleReadAloud({ id: `voice-sample-${language}`, content: VOICE_SAMPLES[language] }, button, label);
+      };
+    });
+    const remove = slot().querySelector("#voice-remove");
+    remove.onclick = () => onSecondClick(remove, `Click again to delete ${size}`, async () => {
+      try {
+        stopReadAloud();
+        await invoke("remove_voice");
+      } catch (error) {
+        showToast(friendlyRuntimeError(error));
+      }
+      await refreshSpeechAvailability();
+      await renderVoiceCard();
+    });
+  } else {
+    slot().innerHTML = `<button type="button" class="btn btn-primary" id="voice-install">Set up Voice (${size})</button>`;
+    slot().querySelector("#voice-install").onclick = installVoice;
+  }
+}
+
+async function installVoice() {
+  if (appState.voiceInstalling) return;
+  appState.voiceInstalling = true;
+  delete appState.downloadProgress.voice;
+  renderVoiceCard();
+  try {
+    const status = await invoke("install_voice");
+    showToast(status.installed ? "Voice is ready." : "Stopped. Setting up Voice again continues where it left off.");
+  } catch (error) {
+    showToast(friendlyRuntimeError(error));
+  } finally {
+    appState.voiceInstalling = false;
+    await refreshSpeechAvailability();
+    await renderVoiceCard();
+  }
 }
 
 function setMicState(state) {
@@ -2099,14 +2182,14 @@ function stopReadAloud(restoreLabel = true) {
     readAloudAudio = null;
   }
   if (readAloudButton && restoreLabel) {
-    readAloudButton.textContent = "Read aloud";
+    readAloudButton.textContent = readAloudLabel;
     readAloudButton.disabled = false;
   }
   readAloudMessageId = null;
   readAloudButton = null;
 }
 
-async function toggleReadAloud(message, button) {
+async function toggleReadAloud(message, button, label = "Read aloud") {
   if (!message) return;
   if (voiceTtsReady === false) {
     openSpeechSetup();
@@ -2119,6 +2202,7 @@ async function toggleReadAloud(message, button) {
   stopReadAloud();
   readAloudMessageId = message.id;
   readAloudButton = button;
+  readAloudLabel = label;
   button.textContent = "Speaking…";
   button.disabled = true;
   try {
@@ -2134,7 +2218,7 @@ async function toggleReadAloud(message, button) {
   } catch (error) {
     stopReadAloud();
     showToast(
-      voiceSetupHint(error) || "Could not read this aloud. Set up a voice pack in Settings → Voice.",
+      voiceSetupHint(error) || friendlyRuntimeError(error),
     );
   }
 }
@@ -4127,12 +4211,23 @@ function openCustomizeModal({ section = "general" } = {}) {
     };
     renderPacksList();
 
-    const audioCard = document.createElement("div");
-    audioCard.className = "card";
+    const voiceCard = document.createElement("div");
+    voiceCard.className = "card";
+    voiceCard.id = "voice-card";
+    voiceCard.innerHTML = `
+      <strong>Talk to Keel, and have it read aloud</strong>
+      <p class="muted">Works in Finnish and English. Everything happens on this computer: your voice is not sent anywhere.</p>
+      <div id="voice-card-body"><p class="muted">Loading…</p></div>
+      <p class="muted">Listening uses Parakeet TDT 0.6B v3 by NVIDIA (CC BY 4.0, converted to a smaller format). Reading aloud uses Piper and its voices Harri and Joe.</p>
+    `;
+    panels.voice.appendChild(voiceCard);
+
+    const audioCard = document.createElement("details");
+    audioCard.className = "advanced-drawer";
     audioCard.id = "audio-settings-card";
     audioCard.innerHTML = `
-      <strong>Talk to Keel, and have it read aloud</strong>
-      <p class="muted">Each voice needs two things on this computer: the voice model, and the program that runs it (Whisper for listening, Piper for speaking).</p>
+      <summary class="import-gguf-toggle">Use your own voice programs</summary>
+      <p class="muted">For Whisper, Piper or another program you installed yourself. Keel uses these only when Voice above is not set up.</p>
       <div id="audio-packs-list"><p class="muted">Loading…</p></div>
       <details class="advanced-drawer">
       <summary class="import-gguf-toggle">Test voice, and saved recordings</summary>
@@ -4259,6 +4354,7 @@ function openCustomizeModal({ section = "general" } = {}) {
         }
       });
     });
+    renderVoiceCard();
     renderAudioArtifacts();
     wireAudioTryControls();
     const renderAudioPacks = async () => {
