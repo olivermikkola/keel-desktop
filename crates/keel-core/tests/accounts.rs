@@ -76,6 +76,7 @@ async fn an_obedient_model_cannot_send_anything_out() {
                 max_steps: 3,
                 api_key: None,
                 accounts: AccountAccess::new(&root, &[Account::Github, Account::Gmail]),
+                allow_commands: true,
             },
             &mut HashSet::from(["web_search", "read_url", "run_shell"].map(String::from)),
             |event| shown.push(event),

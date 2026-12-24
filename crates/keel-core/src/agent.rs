@@ -398,6 +398,8 @@ pub struct TurnParams {
     /// Accounts this turn may read. Any account seals the turn: see
     /// [`crate::accounts`].
     pub accounts: AccountAccess,
+    /// False when nobody at this computer sent the request: a paired phone.
+    pub allow_commands: bool,
 }
 
 pub struct TurnOutcome {
@@ -522,7 +524,8 @@ where
     };
     // Built-in `run_shell` invokes an unconfined OS shell, so never enable it on
     // macOS where command execution is reserved for the Seatbelt-confined Keel CLI.
-    let allow_shell = cfg!(not(target_os = "macos"))
+    let allow_shell = params.allow_commands
+        && cfg!(not(target_os = "macos"))
         && crate::harnesses::code_execution_boundary().can_run_commands;
     let has_workspace = validated_ws.is_some();
     let base_allowed: Vec<&str> = if params.app_preset == AppPreset::Chat {
@@ -1835,6 +1838,7 @@ mod tests {
             max_steps: 1,
             api_key: None,
             accounts: Default::default(),
+            allow_commands: true,
         };
         let mut allowed = HashSet::new();
         let err = run_agent_turn(
@@ -1985,6 +1989,7 @@ mod tests {
                     max_steps: 1,
                     api_key: None,
                     accounts: Default::default(),
+                    allow_commands: true,
                 },
                 &mut HashSet::new(),
                 |_| {},
@@ -2093,6 +2098,7 @@ mod tests {
                 max_steps: 1,
                 api_key: None,
                 accounts: Default::default(),
+                allow_commands: true,
             },
             &mut HashSet::new(),
             |_| {},
@@ -2142,6 +2148,7 @@ mod tests {
                     max_steps: 1,
                     api_key: None,
                     accounts: Default::default(),
+                    allow_commands: true,
                 },
                 &mut HashSet::new(),
                 |_| {},
@@ -2186,6 +2193,7 @@ mod tests {
                 max_steps: 1,
                 api_key: None,
                 accounts: Default::default(),
+                allow_commands: true,
             },
             &mut HashSet::new(),
             |_| {},

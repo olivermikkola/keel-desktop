@@ -2213,6 +2213,7 @@ pub async fn send_message(
             max_steps: 20,
             api_key: external_api_key,
             accounts: keel_core::accounts::AccountAccess::new(&state.data_dir, &session.accounts),
+            allow_commands: true,
         };
 
         let mut recorder =

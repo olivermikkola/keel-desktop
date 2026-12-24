@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
                         max_steps: 6,
                         api_key: None,
                         accounts: Default::default(),
+                        allow_commands: true,
                     },
                     &mut HashSet::new(),
                     |event| {

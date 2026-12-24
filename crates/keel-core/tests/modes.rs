@@ -43,6 +43,7 @@ async fn chat_cannot_execute_hallucinated_tools_even_with_a_workspace() {
             max_steps: 2,
             api_key: None,
             accounts: Default::default(),
+            allow_commands: true,
         },
         &mut HashSet::new(),
         |_| {},
@@ -102,6 +103,7 @@ async fn chat_web_search_requires_approval_and_work_exposes_it() {
             max_steps: 2,
             api_key: None,
             accounts: Default::default(),
+            allow_commands: true,
         },
         &mut HashSet::new(),
         |event| {
@@ -161,6 +163,7 @@ async fn work_stages_real_edits_without_writing_and_has_no_shell() {
             max_steps: 2,
             api_key: None,
             accounts: Default::default(),
+            allow_commands: true,
         },
         &mut HashSet::new(),
         |_| {},
@@ -218,6 +221,7 @@ async fn repeated_sql_reminder_keeps_the_tool_result_and_a_single_initial_system
             max_steps: 4,
             api_key: None,
             accounts: Default::default(),
+            allow_commands: true,
         },
         &mut HashSet::new(),
         |_| {},
@@ -286,6 +290,7 @@ async fn edits_to_one_file_build_on_the_waiting_draft() {
         max_steps: 5,
         api_key: None,
         accounts: Default::default(),
+        allow_commands: true,
     };
 
     let (endpoint, server) = support::server(vec![
