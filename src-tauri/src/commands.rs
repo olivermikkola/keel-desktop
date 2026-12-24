@@ -4135,6 +4135,12 @@ pub async fn remove_search_key(
     get_search_service(state).await
 }
 
+/// Jobs and phone chats that would stop when the model does.
+#[tauri::command]
+pub async fn running_work(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.keelbot.running_work().await)
+}
+
 #[tauri::command]
 pub async fn list_host_schedules(
     state: State<'_, AppState>,

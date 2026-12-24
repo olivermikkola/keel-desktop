@@ -654,6 +654,7 @@ fn main() {
             commands::get_search_service,
             commands::save_search_key,
             commands::remove_search_key,
+            commands::running_work,
             commands::list_host_schedules,
             commands::save_host_schedule,
             commands::set_host_schedule_enabled,
