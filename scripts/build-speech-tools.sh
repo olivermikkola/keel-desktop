@@ -62,7 +62,7 @@ cp "$espeak/COPYING" "$out/licenses/espeak-ng-GPL-3.0.txt"
 jtalk="$work/piper-build/open_jtalk/src/openjtalk_external"
 find "$jtalk" -maxdepth 2 -iname 'COPYING*' -exec cp {} "$out/licenses/open_jtalk-BSD.txt" \;
 find "$work/piper/libpiper/lib" -maxdepth 2 -name LICENSE -exec cp {} "$out/licenses/onnxruntime-MIT.txt" \;
-find "$work/piper/libpiper/lib" -maxdepth 2 -name ThirdPartyNotices.txt -exec cp {} "$out/licenses/onnxruntime-parts.txt" ;
+find "$work/piper/libpiper/lib" -maxdepth 2 -name ThirdPartyNotices.txt -exec cp {} "$out/licenses/onnxruntime-parts.txt" \;
 cat > "$out/README.txt" <<TXT
 Two programs that Keel Desktop starts for Voice. Built unchanged by
 scripts/build-speech-tools.sh in https://github.com/olivermikkola/keel-desktop
