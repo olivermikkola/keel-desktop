@@ -279,6 +279,15 @@ pub struct TurnOutcome {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub tokens_per_sec: f64,
+    /// Why the turn ended before the model was done, if it did.
+    pub unfinished: Option<Unfinished>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub reason: String,
+    /// Starting over could go better, for example once the network is back.
+    pub retry_helps: bool,
 }
 
 /// Runs a multi-step local tool-calling agent turn over an OpenAI-compatible SSE endpoint.
@@ -317,6 +326,9 @@ where
     .await?;
     outcome.content = without_risky_links(&outcome.content);
     outcome.thinking = outcome.thinking.as_deref().map(without_risky_links);
+    if let Some(end) = &mut outcome.unfinished {
+        end.reason = without_risky_links(&end.reason);
+    }
     Ok(outcome)
 }
 
@@ -461,6 +473,8 @@ where
         .saturating_sub(tool_schema_tokens)
         .max(1024);
     let steps = params.max_steps.max(1);
+    let mut out_of_steps = true;
+    let mut unfinished = None;
 
     for _step in 0..steps {
         let (compacted, did_compact) = compact_messages(messages, budget, 6);
@@ -521,6 +535,7 @@ where
             } else {
                 mark_if_cut(visible_text, resp.cut_off)
             };
+            out_of_steps = false;
             break;
         }
 
@@ -653,6 +668,13 @@ where
             });
 
             if breaker.is_tripped() {
+                let last_problem = tool_logs
+                    .last()
+                    .and_then(|log| log.result.as_deref())
+                    .and_then(|result| result.lines().next())
+                    .unwrap_or_default()
+                    .trim_start_matches("Error: ")
+                    .to_string();
                 final_content =
                     "Stopped after repeated tool failures. Check the tool output above."
                         .to_string();
@@ -676,9 +698,21 @@ where
                     prompt_tokens: total_prompt_tokens,
                     completion_tokens: total_completion_tokens,
                     tokens_per_sec: tps,
+                    unfinished: Some(Unfinished {
+                        reason: format!(
+                            "It stopped because several steps in a row did not work. The last problem: {last_problem}"
+                        ),
+                        retry_helps: true,
+                    }),
                 });
             }
         }
+    }
+    if out_of_steps {
+        unfinished = Some(Unfinished {
+            reason: format!("It used all its {steps} steps, so the work may be unfinished."),
+            retry_helps: false,
+        });
     }
 
     // If the model exhausted its tool steps without writing a final answer, run one
@@ -686,7 +720,11 @@ where
     if final_content.trim().is_empty() && !tool_logs.is_empty() {
         messages.push(ChatTurnMessage::text(
             "user",
-            "You have reached the tool step limit for this turn. Using the information you already gathered above, write your complete, well-structured answer now without calling any more tools.",
+            if out_of_steps {
+                "You have reached the tool step limit for this turn, so you cannot call any more tools. Write your answer now from the information you already gathered above. If part of the task is not done, say plainly what is done and what is still missing."
+            } else {
+                "Using the information you already gathered above, write your complete, well-structured answer now without calling any more tools."
+            },
         ));
         let (compacted, did_compact) = compact_messages(messages, budget, 6);
         messages = compacted;
@@ -701,7 +739,7 @@ where
                 .context_size
                 .saturating_sub(est_prompt)
                 .clamp(512, 4096);
-            if let Ok(resp) = stream_completion(
+            let closing = stream_completion(
                 client,
                 &endpoint,
                 &params.model_name,
@@ -713,8 +751,14 @@ where
                 params.api_key.as_deref(),
                 &mut emit,
             )
-            .await
-            {
+            .await;
+            if let Err(error) = &closing {
+                unfinished = Some(Unfinished {
+                    reason: format!("The final answer could not be written. {error}"),
+                    retry_helps: true,
+                });
+            }
+            if let Ok(resp) = closing {
                 total_prompt_tokens += resp.prompt_tokens;
                 total_completion_tokens += resp.completion_tokens;
                 if resp.prompt_tokens > 0 || resp.completion_tokens > 0 {
@@ -734,7 +778,15 @@ where
     }
 
     if final_content.trim().is_empty() {
-        final_content = "I reached the step limit for this turn. The tool results and any proposed edits are available above; tell me which step to continue.".into();
+        final_content = match &unfinished {
+            Some(end) => format!("There is no answer. {} The steps and any proposed edits above are kept. Write \u{201c}continue\u{201d} to go on.", end.reason),
+            None => "The model did not write an answer. The steps and any proposed edits above are kept. Write \u{201c}continue\u{201d} to go on.".into(),
+        };
+    } else if out_of_steps {
+        final_content = format!(
+            "{}\n\n*Keel stopped after {steps} steps, so this may be unfinished. Write \u{201c}continue\u{201d} to go on.*",
+            close_code_block(&final_content)
+        );
     }
     let secs = worked_secs();
     let tps = total_completion_tokens as f64 / secs;
@@ -758,6 +810,7 @@ where
         prompt_tokens: total_prompt_tokens,
         completion_tokens: total_completion_tokens,
         tokens_per_sec: tps,
+        unfinished,
     })
 }
 
@@ -1424,6 +1477,16 @@ where
     })
 }
 
+/// Closes an open code block, or a note after the text would end up inside it.
+fn close_code_block(text: &str) -> String {
+    let text = text.trim_end();
+    let fences = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    format!("{text}{}", if fences % 2 == 1 { "\n```" } else { "" })
+}
+
 /// Tells the person that a reply is incomplete; without this it just stops mid-sentence.
 fn mark_if_cut(text: String, cut_off: bool) -> String {
     if !cut_off {
@@ -1431,16 +1494,8 @@ fn mark_if_cut(text: String, cut_off: bool) -> String {
     } else if text.trim().is_empty() {
         "The model used all its space thinking and wrote no answer. Ask for a smaller step, or turn Thinking off.".into()
     } else {
-        let text = text.trim_end();
-        // Close an open code block, or the note would end up inside it.
-        let open_fence = text
-            .lines()
-            .filter(|l| l.trim_start().starts_with("```"))
-            .count()
-            % 2
-            == 1;
-        let close = if open_fence { "\n```" } else { "" };
-        format!("{text}{close}\n\n*This reply hit the length limit and stops here. Write \u{201c}continue\u{201d} to get the rest.*")
+        let text = close_code_block(&text);
+        format!("{text}\n\n*This reply hit the length limit and stops here. Write \u{201c}continue\u{201d} to get the rest.*")
     }
 }
 

@@ -463,6 +463,52 @@ pub fn start_scheduler(runtime: Arc<MobileHostRuntime>) -> SchedulerHandle {
     SchedulerHandle(task.abort_handle())
 }
 
+fn save_turn_edit(data_dir: &Path, thread_id: &str, edit: &StagedEdit) -> Result<()> {
+    let mut session = load_session(data_dir, thread_id)?;
+    crate::tools::upsert_staged_edit(&mut session.staged_edits, edit.clone());
+    session.updated_at = now_epoch();
+    save_session(data_dir, &session)
+}
+
+/// Keeps what a turn wrote and did before it failed or was stopped.
+fn save_partial_reply(
+    data_dir: &Path,
+    thread_id: &str,
+    reply: crate::recording::ReplyDraft,
+    status: &str,
+    reason: &str,
+) -> Result<()> {
+    if reply.is_empty() {
+        return Ok(());
+    }
+    let mut session = load_session(data_dir, thread_id)?;
+    session.messages.push(reply.end(status, reason));
+    session.updated_at = now_epoch();
+    save_session(data_dir, &session)
+}
+
+/// Every look at the web or an account failed, for example because the network
+/// was not back yet after sleep. A "no" from the user or an empty search is an
+/// answer, not a failure.
+fn nothing_worked(logs: &[crate::sessions::UiToolLog]) -> Option<crate::agent::Unfinished> {
+    let mut last = None;
+    for log in logs.iter().filter(|log| log.name != "todo_write") {
+        let problem = log
+            .result
+            .as_deref()
+            .filter(|_| log.is_error)?
+            .strip_prefix("Error: ")?;
+        if problem.starts_with("User denied") || problem.contains("No search results found") {
+            return None;
+        }
+        last = problem.lines().next();
+    }
+    last.map(|problem| crate::agent::Unfinished {
+        reason: format!("Nothing it tried to read could be reached. The last problem: {problem}"),
+        retry_helps: true,
+    })
+}
+
 fn run_summary(content: &str) -> Option<String> {
     let text = content.trim();
     if text.is_empty() {
@@ -530,6 +576,8 @@ struct ThreadRunState {
     schedule_run_id: Option<String>,
     /// Whether the current turn has used a tool.
     used_tool: bool,
+    /// The reply as far as it has come, kept when the turn fails or is stopped.
+    reply: crate::recording::ReplyDraft,
     /// The question in the current job run that nobody answered in time.
     unanswered: Option<String>,
     turn_id: Option<String>,
@@ -559,6 +607,7 @@ impl ThreadRunState {
             abort: None,
             schedule_run_id: None,
             used_tool: false,
+            reply: Default::default(),
             unanswered: None,
             turn_id: None,
             turn_start_seq: None,
@@ -1714,7 +1763,8 @@ impl MobileHostRuntime {
             let already_asked = schedule_run_id.is_some()
                 && session
                     .messages
-                    .last()
+                    .iter()
+                    .rfind(|m| m.status != "failed")
                     .is_some_and(|last| last.role == "user" && last.content == clean_prompt);
             if !already_asked {
                 session.messages.push(UiMessage {
@@ -1738,6 +1788,7 @@ impl MobileHostRuntime {
             state.phase = starting_phase.clone();
             state.schedule_run_id.clone_from(&schedule_run_id);
             state.used_tool = false;
+            state.reply = Default::default();
             state.unanswered = None;
             let seq = state.emit(
                 "status",
@@ -1762,17 +1813,17 @@ impl MobileHostRuntime {
         };
 
         let waiting_edits = session.staged_edits.clone();
-        let mut history: Vec<ChatTurnMessage> = session
+        let messages = session
             .messages
             .iter()
-            .filter(|m| m.role == "user" || m.role == "assistant")
-            .map(|m| ChatTurnMessage::text(&m.role, &m.content))
-            .collect();
-        if schedule_run_id.is_some() {
+            .filter(|m| m.role == "user" || m.role == "assistant");
+        let mut history: Vec<ChatTurnMessage> = if schedule_run_id.is_some() {
             // Every run starts fresh. Earlier runs would fill the context after
             // a few weeks, and a small model repeats yesterday's answer.
-            history.drain(..history.len().saturating_sub(1));
-        }
+            vec![ChatTurnMessage::text("user", &clean_prompt)]
+        } else {
+            messages.filter_map(crate::context::turn_message).collect()
+        };
         crate::context::push_edit_note(&session, &mut history);
 
         let accounts = AccountAccess::new(&self.data_dir, &session.accounts);
@@ -1864,12 +1915,22 @@ impl MobileHostRuntime {
                             &mut allowed,
                             move |ev| {
                                 let mut guard = emit_host.lock_turns();
+                                // Saved at once, also when the turn was stopped
+                                // meanwhile: the file may already be changed.
+                                if let AgentEvent::StagedEditAdded { edit } = &ev {
+                                    if let Err(error) =
+                                        save_turn_edit(&emit_host.data_dir, &emit_tid, edit)
+                                    {
+                                        eprintln!("Could not save a proposed change: {error}");
+                                    }
+                                }
                                 let Some(st) = guard
                                     .get_mut(&emit_tid)
                                     .filter(|state| state.turn_id.as_ref() == Some(&emit_turn_id))
                                 else {
                                     return;
                                 };
+                                st.reply.record(&ev);
                                 match ev {
                                     AgentEvent::ContentDelta { text } => {
                                         st.emit("text", json!({ "text": text }));
@@ -2030,9 +2091,17 @@ impl MobileHostRuntime {
                 else {
                     return;
                 };
+                let reply = std::mem::take(&mut st.reply);
+                let mut unfinished = None;
                 let (result, stats, summary) = match outcome {
                     Ok(out) => {
                         let summary = run_summary(&out.content);
+                        unfinished = out.unfinished.or_else(|| {
+                            // The model may still write a cheerful answer about it.
+                            (is_job && !has_folder)
+                                .then(|| nothing_worked(&out.tool_logs))
+                                .flatten()
+                        });
                         let stats = json!({
                             "prompt_tokens": out.prompt_tokens,
                             "completion_tokens": out.completion_tokens,
@@ -2048,15 +2117,29 @@ impl MobileHostRuntime {
                                 attachments: Vec::new(),
                                 status: "complete".to_string(),
                             });
+                            // Saved already, and perhaps reviewed since.
                             for edit in out.staged_edits {
-                                crate::tools::upsert_staged_edit(&mut fresh.staged_edits, edit);
+                                if !fresh.staged_edits.iter().any(|saved| saved.id == edit.id) {
+                                    fresh.staged_edits.push(edit);
+                                }
                             }
                             fresh.updated_at = now_epoch();
                             save_session(&host.data_dir, &fresh)
                         });
                         (saved, Some(stats), summary)
                     }
-                    Err(error) => (Err(error), None, None),
+                    Err(error) => {
+                        if let Err(problem) = save_partial_reply(
+                            &host.data_dir,
+                            &tid,
+                            reply,
+                            "failed",
+                            &error.to_string(),
+                        ) {
+                            eprintln!("Could not save an unfinished reply: {problem}");
+                        }
+                        (Err(error), None, None)
+                    }
                 };
                 let (status, error) = match result {
                     Ok(()) => (ScheduleRunStatus::Done, None),
@@ -2083,6 +2166,14 @@ impl MobileHostRuntime {
                 // then clear the active turn.
                 st.turn_id = None;
                 st.turn_start_seq = None;
+                let retry_helps = unfinished.as_ref().is_none_or(|end| end.retry_helps);
+                // The chat got its answer, but the job did not do its work.
+                let (status, error) = match unfinished {
+                    Some(end) if status == ScheduleRunStatus::Done => {
+                        (ScheduleRunStatus::Error, Some(end.reason))
+                    }
+                    _ => (status, error),
+                };
                 RunEnd {
                     status,
                     error,
@@ -2090,7 +2181,7 @@ impl MobileHostRuntime {
                     watch_hash,
                     unanswered: st.unanswered.take(),
                     // Without a folder a job only reads, so it can start over.
-                    may_retry: may_retry && !(has_folder && st.used_tool),
+                    may_retry: may_retry && retry_helps && !(has_folder && st.used_tool),
                 }
             };
             if let Some(run_id) = schedule_run_id {
@@ -2145,6 +2236,16 @@ impl MobileHostRuntime {
             };
             abort.abort();
             let active_turn = st.turn_id.take();
+            let reply = std::mem::take(&mut st.reply);
+            if let Err(error) = save_partial_reply(
+                &self.data_dir,
+                thread_id,
+                reply,
+                "stopped",
+                crate::context::REPLY_STOPPED,
+            ) {
+                eprintln!("Could not save a stopped reply: {error}");
+            }
             st.pending_approvals.clear();
             st.status = "idle".to_string();
             st.phase = None;
@@ -2191,6 +2292,8 @@ impl MobileHostRuntime {
         edit_id: &str,
         action: &str,
     ) -> Result<StagedEditStatus> {
+        // A running turn saves its changes in the same file.
+        let _turns = self.lock_turns();
         let mut session = load_session(&self.data_dir, thread_id)?;
         let ws = session.active_workspace();
         let edit = session
@@ -4128,6 +4231,162 @@ mod tests {
         assert_eq!(ended.runs[0].attempts, 2);
         assert_eq!(ended.retry_at, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_fails_or_is_stopped_keeps_its_drafts_and_steps() {
+        for stop in [false, true] {
+            let dir = temp_dir("job_keeps");
+            let folder = dir.join("work");
+            std::fs::create_dir_all(&folder).unwrap();
+            let draft = calls(
+                "create_file",
+                json!({ "path": "report.md", "content": "Half a day of work" }),
+            );
+            let then = if stop {
+                // Waits for an answer, so there is time to stop it.
+                calls("run_shell", json!({ "command": "echo hi" }))
+            } else {
+                None
+            };
+            let (host, _) = job_host(&dir, vec![draft, then]).await;
+            let made = host
+                .create_schedule(job(json!({
+                    "name": "a", "prompt": "Write the report", "app_preset": "code",
+                    "workspace_path": folder, "daily_at": "08:05"
+                })))
+                .await
+                .unwrap();
+            let chat = host.trigger_schedule(&made.id, false).await.unwrap();
+            if stop {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while host.schedule_overview().await[0]
+                        .pending_approvals
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Already there for the user to see while the job goes on.
+                assert_eq!(host.schedule_overview().await[0].pending_edits, 1);
+                assert!(host.stop_schedule_run(&made.id).await);
+            }
+            let ended = wait_until_done(&host, 1).await;
+            let expected = if stop {
+                ScheduleRunStatus::Stopped
+            } else {
+                ScheduleRunStatus::Error
+            };
+            assert_eq!(ended.runs[0].status, expected);
+            let saved = load_session(&dir, &chat).unwrap();
+            assert_eq!(saved.staged_edits.len(), 1);
+            assert_eq!(saved.staged_edits[0].status, StagedEditStatus::Pending);
+            let reply = saved.messages.last().unwrap();
+            assert_eq!(reply.role, "assistant");
+            assert_eq!(reply.status, if stop { "stopped" } else { "failed" });
+            assert_eq!(reply.tool_calls[0].name, "create_file");
+            assert_eq!(
+                reply.tool_calls[0].edit_id.as_deref(),
+                Some(saved.staged_edits[0].id.as_str())
+            );
+            host.resolve_staged_edit(&chat, &saved.staged_edits[0].id, "apply")
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(folder.join("report.md")).unwrap(),
+                "Half a day of work"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_did_not_get_done_never_says_done() {
+        let run = |script: Vec<Option<Value>>, extra: Value| async move {
+            let dir = temp_dir("job_honest");
+            let (host, _) = job_host(&dir, script).await;
+            let mut input = json!({ "name": "a", "prompt": "b", "next_run_at": 1 });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            host.create_schedule(job(input)).await.unwrap();
+            host.run_due_schedules_once().await;
+            let ended = wait_until_done(&host, 1).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            (
+                ended.runs[0].status,
+                ended.runs[0].error.clone().unwrap_or_default(),
+                ended.runs[0].summary.clone().unwrap_or_default(),
+                ended.retry_at.is_some(),
+            )
+        };
+        let folder = temp_dir("job_honest_folder");
+        let work = json!({ "app_preset": "general", "workspace_path": folder });
+
+        // Uses every step, then writes a cheerful answer.
+        let mut script: Vec<_> = (0..16)
+            .map(|n| {
+                calls(
+                    "todo_write",
+                    json!({ "todos": [{ "description": format!("step {n}"), "status": "pending" }] }),
+                )
+            })
+            .collect();
+        script.push(says("All done!"));
+        let (status, error, summary, again) = run(script, work.clone()).await;
+        assert_eq!(status, ScheduleRunStatus::Error);
+        assert!(error.contains("all its 16 steps"), "{error}");
+        assert!(summary.contains("All done!"), "{summary}");
+        assert!(summary.contains("may be unfinished"), "{summary}");
+        assert!(!again, "it would only run out of steps again");
+
+        // The page cannot be read (a private address is refused before any
+        // network is used), but the model talks as if it went well.
+        let page = || calls("read_url", json!({ "url": "http://10.0.0.1/" }));
+        let web = json!({ "allow_web": true });
+        let (status, error, _, again) = run(vec![page(), says("Here is the news.")], web).await;
+        assert_eq!(status, ScheduleRunStatus::Error);
+        assert!(error.contains("could be reached"), "{error}");
+        assert!(again);
+
+        // Something that failed in a folder on the way is part of normal work.
+        let missing = calls("read_file", json!({ "path": "none.txt" }));
+        let (status, _, _, _) = run(
+            vec![missing.clone(), says("There is no such file.")],
+            work.clone(),
+        )
+        .await;
+        assert_eq!(status, ScheduleRunStatus::Done);
+        // But not over and over again.
+        let (status, error, _, _) = run(vec![missing], work).await;
+        assert_eq!(status, ScheduleRunStatus::Error);
+        assert!(error.contains("did not work"), "{error}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_no_or_an_empty_search_is_not_a_failed_job() {
+        let log = |result: &str, is_error| crate::sessions::UiToolLog {
+            name: "web_search".into(),
+            arguments: json!({}),
+            result: Some(result.into()),
+            is_error,
+            edit_id: None,
+        };
+        let offline = log("Error: Could not reach the page\nmore", true);
+        let end = nothing_worked(&[offline.clone(), offline.clone()]).unwrap();
+        assert!(end.retry_helps && end.reason.ends_with("Could not reach the page"));
+        for fine in [
+            log("1. A result", false),
+            log("Error: User denied web search for `x`", true),
+            log("Error: No search results found for that query.", true),
+        ] {
+            assert!(nothing_worked(&[offline.clone(), fine]).is_none());
+        }
+        assert!(nothing_worked(&[]).is_none());
     }
 
     #[tokio::test]

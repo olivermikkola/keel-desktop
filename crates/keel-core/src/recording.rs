@@ -18,44 +18,67 @@ pub fn push_paragraph_break(content: &mut String) {
     });
 }
 
-pub struct TurnRecorder {
-    data: PathBuf,
-    pub session: ChatSession,
-    last_save: Instant,
+fn empty_reply() -> UiMessage {
+    UiMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: "assistant".into(),
+        content: String::new(),
+        thinking: None,
+        tool_calls: vec![],
+        attachments: vec![],
+        status: "streaming".into(),
+    }
+}
+
+/// Where new text goes in a reply.
+#[derive(Default)]
+struct ReplyFlow {
     /// A tool step ran since the last text: the next text starts a new
     /// paragraph instead of running into the previous sentence.
     after_tool: bool,
     thought_after_tool: bool,
 }
-impl TurnRecorder {
-    pub fn new(data: &Path, mut session: ChatSession) -> anyhow::Result<Self> {
-        session.messages.push(UiMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: "assistant".into(),
-            content: String::new(),
-            thinking: None,
-            tool_calls: vec![],
-            attachments: vec![],
-            status: "streaming".into(),
-        });
-        crate::sessions::save_session(data, &session)?;
-        Ok(Self {
-            data: data.to_path_buf(),
-            session,
-            last_save: Instant::now(),
-            after_tool: false,
-            thought_after_tool: false,
-        })
+
+/// A reply that is still being written.
+pub struct ReplyDraft {
+    message: UiMessage,
+    flow: ReplyFlow,
+}
+
+impl Default for ReplyDraft {
+    fn default() -> Self {
+        Self {
+            message: empty_reply(),
+            flow: ReplyFlow::default(),
+        }
     }
-    pub fn record(&mut self, event: &AgentEvent) -> anyhow::Result<()> {
-        let message = self.session.messages.last_mut().expect("draft message");
-        let durable = match event {
+}
+
+impl ReplyDraft {
+    pub fn record(&mut self, event: &AgentEvent) {
+        self.flow.record(&mut self.message, event);
+    }
+
+    /// Whether anything happened that is worth keeping.
+    pub fn is_empty(&self) -> bool {
+        self.message.content.trim().is_empty() && self.message.tool_calls.is_empty()
+    }
+
+    /// The unfinished reply with the reason at its end.
+    pub fn end(mut self, status: &str, reason: &str) -> UiMessage {
+        end_message(&mut self.message, status, reason);
+        self.message
+    }
+}
+
+impl ReplyFlow {
+    fn record(&mut self, message: &mut UiMessage, event: &AgentEvent) {
+        match event {
             AgentEvent::ContentDelta { text } => {
                 if std::mem::take(&mut self.after_tool) {
                     push_paragraph_break(&mut message.content);
                 }
                 message.content.push_str(text);
-                false
             }
             AgentEvent::ThinkingDelta { text } => {
                 let thought = message.thinking.get_or_insert_default();
@@ -63,7 +86,6 @@ impl TurnRecorder {
                     push_paragraph_break(thought);
                 }
                 thought.push_str(text);
-                false
             }
             AgentEvent::ToolCallStart { name, arguments } => {
                 self.after_tool = true;
@@ -75,7 +97,6 @@ impl TurnRecorder {
                     is_error: false,
                     edit_id: None,
                 });
-                false
             }
             AgentEvent::ToolCallResult {
                 name,
@@ -93,11 +114,6 @@ impl TurnRecorder {
                     tool.is_error = *is_error;
                     tool.edit_id = edit_id.clone();
                 }
-                true
-            }
-            AgentEvent::StagedEditAdded { edit } => {
-                crate::tools::upsert_staged_edit(&mut self.session.staged_edits, edit.clone());
-                true
             }
             AgentEvent::TurnFinished {
                 content, thinking, ..
@@ -105,11 +121,50 @@ impl TurnRecorder {
                 message.content = content.clone();
                 message.thinking = thinking.clone();
                 message.status = "complete".into();
-                true
             }
-            AgentEvent::ApprovalRequired { .. } => true,
-            _ => false,
-        };
+            _ => {}
+        }
+    }
+}
+
+fn end_message(message: &mut UiMessage, status: &str, reason: &str) {
+    message.status = status.into();
+    if !message.content.is_empty() {
+        message.content.push_str("\n\n");
+    }
+    message.content.push_str(reason);
+}
+
+pub struct TurnRecorder {
+    data: PathBuf,
+    pub session: ChatSession,
+    last_save: Instant,
+    flow: ReplyFlow,
+}
+impl TurnRecorder {
+    pub fn new(data: &Path, mut session: ChatSession) -> anyhow::Result<Self> {
+        session.messages.push(empty_reply());
+        crate::sessions::save_session(data, &session)?;
+        Ok(Self {
+            data: data.to_path_buf(),
+            session,
+            last_save: Instant::now(),
+            flow: ReplyFlow::default(),
+        })
+    }
+    pub fn record(&mut self, event: &AgentEvent) -> anyhow::Result<()> {
+        let message = self.session.messages.last_mut().expect("draft message");
+        self.flow.record(message, event);
+        if let AgentEvent::StagedEditAdded { edit } = event {
+            crate::tools::upsert_staged_edit(&mut self.session.staged_edits, edit.clone());
+        }
+        let durable = matches!(
+            event,
+            AgentEvent::ToolCallResult { .. }
+                | AgentEvent::StagedEditAdded { .. }
+                | AgentEvent::TurnFinished { .. }
+                | AgentEvent::ApprovalRequired { .. }
+        );
         if durable || self.last_save.elapsed() >= Duration::from_millis(250) {
             crate::sessions::save_session(&self.data, &self.session)?;
             self.last_save = Instant::now();
@@ -118,11 +173,7 @@ impl TurnRecorder {
     }
     pub fn fail(&mut self, reason: &str) -> anyhow::Result<()> {
         if let Some(message) = self.session.messages.last_mut() {
-            message.status = "failed".into();
-            if !message.content.is_empty() {
-                message.content.push_str("\n\n");
-            }
-            message.content.push_str(reason);
+            end_message(message, "failed", reason);
         }
         crate::sessions::save_session(&self.data, &self.session)
     }

@@ -55,8 +55,10 @@ pub fn history(
 }
 
 /// Like [`history`], optionally attaching image data URLs for multimodal Chat turns.
+pub(crate) const REPLY_STOPPED: &str =
+    "Reply stopped. Your partial answer and proposed edits have been kept.";
 const INTERRUPTION_FOOTERS: &[&str] = &[
-    "Reply stopped. Your partial answer and proposed edits have been kept.",
+    REPLY_STOPPED,
     "This reply was interrupted. You can try again.",
     "Keel closed before this reply finished. The partial answer and proposed edits have been kept.",
 ];
@@ -70,6 +72,19 @@ fn partial_assistant_content(content: &str) -> Option<String> {
             }
             return None;
         }
+    }
+    None
+}
+
+/// A saved message as the model sees it. Of a reply that failed it sees only the
+/// part that was written, never the error text.
+pub(crate) fn turn_message(m: &crate::sessions::UiMessage) -> Option<ChatTurnMessage> {
+    if m.status != "failed" {
+        return Some(ChatTurnMessage::text(m.role.clone(), m.content.clone()));
+    }
+    if m.role == "assistant" {
+        return partial_assistant_content(&m.content)
+            .map(|partial| ChatTurnMessage::text(m.role.clone(), partial));
     }
     None
 }
@@ -97,20 +112,8 @@ pub fn history_with_vision(
             }
         }
     }
-    let mut result: Vec<ChatTurnMessage> = session
-        .messages
-        .iter()
-        .filter_map(|m| {
-            if m.status != "failed" {
-                return Some(ChatTurnMessage::text(m.role.clone(), m.content.clone()));
-            }
-            if m.role == "assistant" {
-                return partial_assistant_content(&m.content)
-                    .map(|partial| ChatTurnMessage::text(m.role.clone(), partial));
-            }
-            None
-        })
-        .collect();
+    let mut result: Vec<ChatTurnMessage> =
+        session.messages.iter().filter_map(turn_message).collect();
     if let Some(last_user) = result.iter_mut().rev().find(|m| m.role == "user") {
         let context = document_context(&documents, query, source_budget);
         if !context.is_empty() {
