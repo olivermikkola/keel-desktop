@@ -12,6 +12,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> cargo test"
 cargo test --workspace
 
+echo "==> ui syntax"
+for file in ui/*.js; do node --check "$file"; done
+
 echo "==> ui unit tests"
 node --test ui/tests/*.test.mjs
 

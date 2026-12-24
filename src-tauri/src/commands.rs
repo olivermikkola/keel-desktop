@@ -82,6 +82,8 @@ pub struct AppState {
     pub download_lock: Mutex<()>,
     pub download_queue: Arc<DownloadQueueController>,
     pub setup_pause: Mutex<Option<watch::Sender<bool>>>,
+    /// Cancels the running download from Discover or a pasted link.
+    pub link_download_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub active_cli_stop: Mutex<Option<watch::Sender<bool>>>,
     pub document_check: crate::document_check::DocumentCheckControl,
     pub(crate) placement_cache: Mutex<Option<PlacementCache>>,
@@ -1710,6 +1712,56 @@ pub async fn pick_audio_file(app: AppHandle) -> Result<Option<String>, String> {
     .map_err(|error| error.to_string())?
 }
 
+/// Nothing can check such a file later, so a cancelled download is not kept to continue from.
+async fn download_from_link(
+    url: &str,
+    folder: &Path,
+    mut cancelled: watch::Receiver<bool>,
+    on_progress: impl FnMut(keel_core::models::DownloadProgress),
+) -> anyhow::Result<()> {
+    let mut also_cancelled = cancelled.clone();
+    let (_repo, _rev, file_name, resolve_url) = tokio::select! {
+        biased;
+        Ok(_) = also_cancelled.wait_for(|stop| *stop) => anyhow::bail!("Download cancelled."),
+        found = resolve_huggingface_input(url) => found?,
+    };
+    keel_core::models::ensure_non_catalog_filename(&file_name)?;
+    fetch_or_clean_up(
+        &resolve_url,
+        &folder.join(&file_name),
+        &mut cancelled,
+        on_progress,
+    )
+    .await
+}
+
+async fn fetch_or_clean_up(
+    url: &str,
+    dest: &Path,
+    cancelled: &mut watch::Receiver<bool>,
+    on_progress: impl FnMut(keel_core::models::DownloadProgress),
+) -> anyhow::Result<()> {
+    let file_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let id = format!("local:{file_name}");
+    let result = download_with_pause(url, dest, None, &id, Some(cancelled), on_progress).await;
+    match result {
+        Err(error) if error.is::<DownloadPaused>() => {
+            let _ = std::fs::remove_file(keel_core::models::partial_download_path(dest));
+            anyhow::bail!("Download cancelled.")
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+/// True when there was a download from Discover or a link to cancel.
+#[tauri::command]
+pub async fn cancel_huggingface_download(state: State<'_, AppState>) -> Result<bool, String> {
+    let slot = state.link_download_cancel.lock().await;
+    Ok(slot
+        .as_ref()
+        .is_some_and(|cancel| cancel.send(true).is_ok()))
+}
+
 #[tauri::command]
 pub async fn download_huggingface_gguf(
     app: AppHandle,
@@ -1720,18 +1772,14 @@ pub async fn download_huggingface_gguf(
         .download_lock
         .try_lock()
         .map_err(|_| "Another download is running")?;
-    let (_repo, _rev, file_name, resolve_url) = resolve_huggingface_input(&url)
-        .await
-        .map_err(|e| e.to_string())?;
-    keel_core::models::ensure_non_catalog_filename(&file_name).map_err(|e| e.to_string())?;
-    let dest = models_dir(&state.data_dir).join(&file_name);
-    let id = format!("local:{file_name}");
-
-    download_gguf(&resolve_url, &dest, None, &id, |prog| {
+    let (cancel, cancelled) = watch::channel(false);
+    *state.link_download_cancel.lock().await = Some(cancel);
+    let result = download_from_link(&url, &models_dir(&state.data_dir), cancelled, |prog| {
         let _ = app.emit("keel://download-progress", prog);
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    *state.link_download_cancel.lock().await = None;
+    result.map_err(|e| e.to_string())?;
 
     let cfg = state.config.lock().await;
     Ok(list_models(&state.data_dir, &cfg.custom_model_paths))
@@ -4405,6 +4453,7 @@ mod audio_prepare_pack_vram_wiring {
             download_lock: Mutex::new(()),
             download_queue: Arc::new(DownloadQueueController::default()),
             setup_pause: Mutex::new(None),
+            link_download_cancel: Mutex::new(None),
             active_cli_stop: Mutex::new(None),
             document_check: Default::default(),
             placement_cache: Mutex::new(None),
@@ -4653,5 +4702,45 @@ mod new_chat_folder {
         );
         assert_eq!(super::existing_folder(path("deleted"), &recent[..1]), None);
         std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cancel_link_download {
+    use std::io::{Read, Write};
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn cancelling_stops_the_download_and_leaves_nothing_on_disk() {
+        let dir = std::env::temp_dir().join(format!("keel-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.gguf", server.local_addr().unwrap());
+        // Sends a little and then keeps the connection open without sending more.
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 2048]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nGGUF");
+            let _ = wait.recv();
+        });
+        let (cancel, mut cancelled) = watch::channel(false);
+        let dest = dir.join("model.gguf");
+        let part = keel_core::models::partial_download_path(&dest);
+        let watched = part.clone();
+        tokio::spawn(async move {
+            while !watched.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancel.send(true).unwrap();
+        });
+        let error = super::fetch_or_clean_up(&url, &dest, &mut cancelled, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Download cancelled.");
+        assert!(!part.exists() && !dest.exists());
+        drop(finish);
+        sender.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

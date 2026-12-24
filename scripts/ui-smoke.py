@@ -36,7 +36,9 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'open_models_folder': result=null;break;
  case 'check_app_update': result=window.__test.fakeUpdate ? {current_version:'0.7.2',available:true,version:'0.8.0',notes:'In-app update test',release_url:'https://github.com/olivermikkola/keel-desktop/releases/tag/v0.8.0',can_install_in_place:true} : {current_version:'0.7.2',available:false,version:null,notes:null,release_url:'https://github.com/olivermikkola/keel-desktop/releases/latest',can_install_in_place:true};break;
  case 'install_app_update': await new Promise((resolve,reject)=>{window.__test.cancelPassword=()=>reject("The password prompt was cancelled, so the update wasn't installed.");});break;
- case 'discover_models_cmd': result=[{id:'hf:prism-ml/Ternary-Bonsai-2.5-27B-GGUF',repo_id:'prism-ml/Ternary-Bonsai-2.5-27B-GGUF',name:'Ternary-Bonsai-2.5-27B',author:'prism-ml',likes:420,downloads:12000,trending_score:98.5,file_name:'Ternary-Bonsai-2.5-27B-Q2_0.gguf',resolve_url:'https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-Q2_0.gguf',repo_url:'https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF',bytes:7670000000,quantization:'Q2_0',architecture:'qwen3',context_size:32768}];break;
+ case 'download_huggingface_gguf': return new Promise((resolve,reject)=>{window.__test.stopLinkDownload=()=>reject('Download cancelled.');});
+ case 'cancel_huggingface_download': window.__test.stopLinkDownload();result=true;break;
+ case 'discover_models_cmd': result=[{id:'hf:example/Small',repo_id:'example/Small',name:'Small',author:'example',likes:3,file_name:'Small-Q4_K_M.gguf',resolve_url:'https://huggingface.co/example/Small/resolve/main/Small-Q4_K_M.gguf',bytes:1000000000,quantization:'Q4_K_M'},{id:'hf:prism-ml/Ternary-Bonsai-2.5-27B-GGUF',repo_id:'prism-ml/Ternary-Bonsai-2.5-27B-GGUF',name:'Ternary-Bonsai-2.5-27B',author:'prism-ml',likes:420,downloads:12000,trending_score:98.5,file_name:'Ternary-Bonsai-2.5-27B-Q2_0.gguf',resolve_url:'https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-Q2_0.gguf',repo_url:'https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF',bytes:7670000000,quantization:'Q2_0',architecture:'qwen3',context_size:32768}];break;
  case 'scan_user_models_folder': result={folder:'/test/Models',added_ids:[],models:[]};break;
  case 'import_local_gguf': result=null;break;
  case 'import_documents_from_paths': {
@@ -949,6 +951,29 @@ async def typed_text_stays(browser, port):
     await page.close()
 
 
+async def cancel_a_discover_download(browser, port):
+    page = await new_page(browser, port)
+    await page.locator('[data-view=models]').click()
+    await page.locator('[data-mfilter="discover"]').click()
+    buttons = page.locator('[data-discover-dl]')
+    await buttons.nth(1).click()
+    assert await buttons.all_inner_texts() == ['Download', 'Downloading…']
+    await page.evaluate("""() => window.__test.emit('keel://download-progress',
+        {model_id:'local:Ternary-Bonsai-2.5-27B-Q2_0.gguf', downloaded_bytes:2e9, total_bytes:8e9, done:false})""")
+    await page.locator('#link-download').get_by_text('(25%)').wait_for()
+    # Still there, with its progress, on another tab of Models.
+    await page.locator('[data-mfilter="all"]').click()
+    await page.locator('#link-download').get_by_text('(25%)').wait_for()
+    await page.screenshot(path=str(OUTPUT / 'discover-download.png'))
+    await page.locator('#link-download-cancel').click()
+    await page.get_by_text('Download cancelled.', exact=True).wait_for()
+    assert await page.locator('#link-download').count() == 0
+    await page.locator('[data-mfilter="discover"]').click()
+    assert await buttons.nth(1).is_enabled()
+    assert not page.errors, page.errors
+    await page.close()
+
+
 async def acp_code_mode(browser, port):
     """Code mode on Keel Code (CLI) over ACP: Code settings from the engine
     pill (tool set), then a live turn with a thought, a tool call, a GUI
@@ -1485,6 +1510,7 @@ async def main(port):
         await home_activity(browser, port)
         await screens_during_a_reply(browser, port)
         await typed_text_stays(browser, port)
+        await cancel_a_discover_download(browser, port)
         await keelbot_jobs(browser, port)
         await keelbot_schedules(browser, port)
         await github_account(browser, port)

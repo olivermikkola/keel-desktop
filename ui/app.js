@@ -98,6 +98,8 @@ const appState = {
   streamingTools: [],
   streamingSubagents: [],
   downloadProgress: {},
+  /** The download from Discover or a pasted link: { url, name, progress, cancelled }. */
+  linkDownload: null,
   downloadQueue: { active_model_id: null, paused: false, items: [] },
   busyModelId: null,
   busyModelAction: null,
@@ -777,11 +779,12 @@ async function init() {
         fill.style.width = `${p.done ? 100 : pct}%`;
       }
       if (p.model_id?.startsWith("local:")) {
-        const hfProg = document.getElementById("ws-hf-progress");
-        if (hfProg) {
-          hfProg.textContent = p.done
+        const line = document.getElementById("link-download-progress");
+        if (line && appState.linkDownload) {
+          appState.linkDownload.progress = p.done
             ? "Downloaded"
-            : `Downloading: ${formatBytes(p.downloaded_bytes)}${pct ? ` (${pct}%)` : ""}`;
+            : `${formatBytes(p.downloaded_bytes)}${pct ? ` (${pct}%)` : ""}`;
+          line.textContent = appState.linkDownload.progress;
         }
       }
     });
@@ -2784,6 +2787,20 @@ async function loadDiscoverModels(query = appState.discoverQuery) {
   }
 }
 
+async function cancelLinkDownload() {
+  const download = appState.linkDownload;
+  if (!download) return;
+  download.cancelled = true;
+  download.progress = "Cancelling…";
+  renderModelsWorkspace();
+  try {
+    await invoke("cancel_huggingface_download");
+  } catch (err) {
+    download.cancelled = false;
+    showToast(friendlyRuntimeError(err));
+  }
+}
+
 async function downloadHuggingFaceModel(url, label = "model") {
   if (appState.busyModelId) return;
   const trimmed = (url || "").trim();
@@ -2793,13 +2810,14 @@ async function downloadHuggingFaceModel(url, label = "model") {
   }
   appState.busyModelId = "hf-custom";
   appState.busyModelAction = "downloading";
+  const download = { url: trimmed, name: label, progress: "Starting…", cancelled: false };
+  appState.linkDownload = download;
   renderModelsWorkspace();
-  const progEl = document.getElementById("ws-hf-progress");
-  if (progEl) progEl.textContent = `Resolving ${label}…`;
   try {
     const beforeIds = new Set((appState.bootstrap?.models || []).map((m) => m.id));
     await invoke("download_huggingface_gguf", { url: trimmed });
     if (document.getElementById("ws-hf-url")?.value.trim() === trimmed) forgetTyped(els.viewModels, ["ws-hf-url"]);
+    appState.linkDownload = null;
     await refreshBootstrap();
     const added = (appState.bootstrap?.models || []).find((m) => !beforeIds.has(m.id));
     if (added) {
@@ -2822,8 +2840,9 @@ async function downloadHuggingFaceModel(url, label = "model") {
       showToast("Model downloaded. Click Use to start it.");
     }
   } catch (err) {
-    showToast(friendlyRuntimeError(err));
+    showToast(download.cancelled ? "Download cancelled." : friendlyRuntimeError(err));
   } finally {
+    appState.linkDownload = null;
     appState.busyModelId = null;
     appState.busyModelAction = null;
     renderAll();
@@ -2884,6 +2903,18 @@ function renderModelsWorkspace() {
               `;
             })
             .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
+  const linkDownload = appState.linkDownload;
+  const linkDownloadHtml = linkDownload
+    ? `
+      <div class="card" id="link-download">
+        <div class="row" style="justify-content:space-between;font-size:12.5px;gap:8px">
+          <span class="grow">Downloading <strong>${escapeHtml(linkDownload.name)}</strong> · <span id="link-download-progress" class="muted">${escapeHtml(linkDownload.progress)}</span></span>
+          <button id="link-download-cancel" type="button" class="btn btn-ghost btn-sm" ${linkDownload.cancelled ? "disabled" : ""}>Cancel</button>
         </div>
       </div>
     `
@@ -3028,7 +3059,7 @@ function renderModelsWorkspace() {
               ${
                 already
                   ? `<span class="model-badge live">Installed</span>`
-                  : `<button class="pill-action-get" data-discover-dl="${escapeHtml(item.resolve_url)}" data-discover-name="${escapeHtml(item.name)}" ${anyBusy ? "disabled" : ""}>${appState.busyModelId === "hf-custom" ? "Downloading…" : "Download"}</button>`
+                  : `<button class="pill-action-get" data-discover-dl="${escapeHtml(item.resolve_url)}" data-discover-name="${escapeHtml(item.name)}" ${anyBusy ? "disabled" : ""}>${linkDownload?.url === item.resolve_url ? "Downloading…" : "Download"}</button>`
               }
             </div>
           `;
@@ -3066,6 +3097,7 @@ function renderModelsWorkspace() {
         <button id="models-open-folder" type="button" class="btn btn-ghost btn-sm">Open folder</button>
         <button id="models-open-arena" type="button" class="btn btn-ghost btn-sm" title="Compare saved Keel Arena test runs">Compare test runs</button>
       </div>
+      ${linkDownloadHtml}
       ${queueCardHtml}
       <div class="models-search-bar">
         ${
@@ -3117,9 +3149,8 @@ function renderModelsWorkspace() {
         </div>
         <div class="row" style="margin-top:8px">
           <input id="ws-hf-url" data-keep class="input grow" placeholder="Paste a Hugging Face link (e.g. prism-ml/Ternary-Bonsai-2.5-27B-GGUF)" />
-          <button id="ws-hf-dl" class="btn btn-sm" ${anyBusy ? "disabled" : ""}>${appState.busyModelId === "hf-custom" ? "Downloading…" : "Download"}</button>
+          <button id="ws-hf-dl" class="btn btn-sm" ${anyBusy ? "disabled" : ""}>Download</button>
         </div>
-        <p id="ws-hf-progress" class="muted" style="margin:0;min-height:14px;font-size:12px"></p>
       </details>
 
       <details class="card" id="models-external">
@@ -3307,6 +3338,7 @@ function renderModelsWorkspace() {
   els.viewModels.querySelectorAll("[data-queue-up]").forEach((btn) => {
     btn.onclick = () => prioritizeQueuedDownload(btn.getAttribute("data-queue-up"));
   });
+  document.getElementById("link-download-cancel")?.addEventListener("click", cancelLinkDownload);
   document.getElementById("dl-queue-toggle-pause")?.addEventListener("click", () => {
     toggleDownloadQueuePaused();
   });
@@ -3347,7 +3379,7 @@ function renderModelsWorkspace() {
 
   document.getElementById("ws-hf-dl").onclick = async () => {
     const url = document.getElementById("ws-hf-url").value.trim();
-    await downloadHuggingFaceModel(url, "model");
+    await downloadHuggingFaceModel(url, url.split(/[?#]/)[0].split("/").pop());
   };
   document.getElementById("ws-scan-models").onclick = async () => {
     try {
