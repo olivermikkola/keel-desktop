@@ -73,7 +73,34 @@ impl ChatTurnMessage {
     }
 }
 
-/// Rough token estimate (~4 characters per token, conservative for small local contexts).
+/// Rough number of tokens in a text. Most text is about four bytes per token,
+/// but models read numbers digit by digit, so a table costs far more.
+pub fn text_tokens(text: &str) -> usize {
+    text.chars().map(quarter_tokens).sum::<usize>() / 4
+}
+
+fn quarter_tokens(c: char) -> usize {
+    match c {
+        '0'..='9' => 4,
+        '\n' => 2,
+        c if c.is_ascii_punctuation() => 2,
+        c => c.len_utf8(),
+    }
+}
+
+/// The longest start of `text` that has about `tokens` tokens.
+fn start_within(text: &str, tokens: usize) -> &str {
+    let mut left = tokens * 4;
+    for (at, c) in text.char_indices() {
+        match left.checked_sub(quarter_tokens(c)) {
+            Some(rest) => left = rest,
+            None => return &text[..at],
+        }
+    }
+    text
+}
+
+/// Rough token estimate for a conversation.
 pub fn estimate_tokens(messages: &[ChatTurnMessage]) -> usize {
     messages
         .iter()
@@ -81,12 +108,12 @@ pub fn estimate_tokens(messages: &[ChatTurnMessage]) -> usize {
             let tc = m
                 .tool_calls
                 .as_ref()
-                .map(|v| v.to_string().len())
+                .map(|v| text_tokens(&v.to_string()))
                 .unwrap_or(0);
-            let reasoning = m.reasoning_content.as_ref().map(|r| r.len()).unwrap_or(0);
+            let reasoning = m.reasoning_content.as_deref().map_or(0, text_tokens);
             // Budget roughly for vision tokens when image parts are attached.
             let images = m.image_urls.len() * 768;
-            (m.content.len() + tc + reasoning) / 4 + 8 + images
+            text_tokens(&m.content) + tc + reasoning + 8 + images
         })
         .sum()
 }
@@ -272,17 +299,11 @@ pub fn compact_messages(
                 .filter(|&i| out[i].role == "tool")
                 .collect();
             let tool_count = recent_tools.len().max(1);
-            let each = (budget_tokens.saturating_sub(other_cost + tool_count * 40) * 4
-                / tool_count)
-                .clamp(256, 12_000);
+            let each = (budget_tokens.saturating_sub(other_cost + tool_count * 40) / tool_count)
+                .clamp(64, 3_000);
             for idx in recent_tools {
-                // The budget counts bytes, and ä is two of them.
-                if out[idx].content.len() > each {
-                    let mut end = each;
-                    while !out[idx].content.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let head = &out[idx].content[..end];
+                let head = start_within(&out[idx].content, each);
+                if head.len() < out[idx].content.len() {
                     out[idx].content = format!(
                         "{head}\n[Tool output shortened to fit context. Read a smaller line range or query fewer rows for details.]"
                     );
@@ -298,12 +319,11 @@ pub fn compact_messages(
         let separator = "\n\nMessage at this point in the conversation:\n";
         let mut room = budget_tokens
             .saturating_sub(estimate_tokens(&out))
-            .saturating_mul(4)
-            .saturating_sub(intro.len() + separator.len() + 4);
+            .saturating_sub(text_tokens(intro) + text_tokens(separator) + 4);
         let excerpts: Vec<_> = summary_lines
             .iter()
             .take_while(|line| {
-                let needed = line.len() + 1;
+                let needed = text_tokens(line) + 1;
                 if needed > room {
                     return false;
                 }
@@ -396,7 +416,7 @@ mod tests {
             },
             ChatTurnMessage {
                 role: "tool".into(),
-                content: "NEWEST_FILE_CONTENT_12345".repeat(20),
+                content: "NEWEST FILE CONTENT ABCDE".repeat(20),
                 reasoning_content: None,
                 tool_call_id: Some("c2".into()),
                 tool_calls: None,
@@ -435,6 +455,19 @@ mod tests {
         });
         let (compacted2, _) = compact_messages(msgs, 600, 6);
         assert_eq!(compacted2[3].content, stub_before);
+    }
+
+    #[test]
+    fn a_table_costs_more_than_prose_of_the_same_length() {
+        let prose = "The driver will call you half an hour before the delivery. ".repeat(20);
+        let table = "10003,2026-01-23,58,2404.31,721.84\n".repeat(34);
+        assert!((prose.len() / 4).abs_diff(text_tokens(&prose)) < 20);
+        // Real models need about one token for each of its 1.1 bytes.
+        assert!(text_tokens(&table) * 10 > table.len() * 7);
+
+        assert_eq!(start_within("1234", 2), "12");
+        assert_eq!(start_within("ääää", 1), "ää");
+        assert_eq!(start_within("abc", 9), "abc");
     }
 
     fn read_step(n: usize, chars: usize) -> [ChatTurnMessage; 2] {
