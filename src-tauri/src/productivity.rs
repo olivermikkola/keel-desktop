@@ -109,6 +109,10 @@ pub async fn delete_project(
     // Threads and their files remain accessible outside the project.
     for summary in sessions::list_sessions(&state.data_dir) {
         if summary.project_id.as_deref() == Some(&id) {
+            let _chat = state
+                .keelbot
+                .hold_chat(&summary.id)
+                .map_err(|e| e.to_string())?;
             let mut session =
                 sessions::load_session(&state.data_dir, &summary.id).map_err(|e| e.to_string())?;
             session.project_id = None;
@@ -198,6 +202,7 @@ pub async fn update_thread(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish")?;
+    let _chat = state.keelbot.hold_chat(&id).map_err(|e| e.to_string())?;
     if title.trim().is_empty() || title.chars().count() > 120 {
         return Err("Use a title of 1–120 characters".into());
     }

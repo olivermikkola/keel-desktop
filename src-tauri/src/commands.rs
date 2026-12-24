@@ -322,6 +322,7 @@ pub async fn set_workspace_folder(
     let canon = validate_workspace_root(Path::new(&path)).map_err(|e| e.to_string())?;
     let canon_str = canon.to_string_lossy().to_string();
     if let Some(id) = session_id {
+        let _chat = state.keelbot.hold_chat(&id).map_err(|e| e.to_string())?;
         let mut session = load_session(&state.data_dir, &id).map_err(|error| error.to_string())?;
         if session.workspace_path.as_deref() != Some(&canon_str) {
             if !session.messages.is_empty() || !session.staged_edits.is_empty() {
@@ -514,7 +515,7 @@ pub async fn load_session_cmd(
     let mut session = load_session(&state.data_dir, &id).map_err(|e| e.to_string())?;
     // Show turns a terminal added to this thread's Keel journal. Skip while a
     // reply is running so the live draft is never overwritten.
-    if let Ok(_guard) = state.turn_lock.try_lock() {
+    if let (Ok(_guard), Ok(_chat)) = (state.turn_lock.try_lock(), state.keelbot.hold_chat(&id)) {
         if keel_core::harnesses::sync_keel_journal(&mut session).unwrap_or(0) > 0 {
             save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
         }
@@ -531,6 +532,7 @@ pub async fn delete_session_cmd(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state.keelbot.hold_chat(&id).map_err(|e| e.to_string())?;
     delete_session(&state.data_dir, &id).map_err(|e| e.to_string())?;
     Ok(list_sessions(&state.data_dir))
 }
@@ -1899,6 +1901,10 @@ pub async fn send_message(
         .turn_lock
         .try_lock()
         .map_err(|_| "A reply is already running. Stop it or wait for it to finish.")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&input.session_id)
+        .map_err(|e| e.to_string())?;
     let mut session =
         load_session(&state.data_dir, &input.session_id).map_err(|e| e.to_string())?;
     if let Some(path) = input
@@ -2611,6 +2617,10 @@ pub async fn apply_staged_edit_cmd(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let root = session
         .active_workspace()
@@ -2664,6 +2674,10 @@ pub async fn clear_chat_allowances(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     session.remember_allowances(&Default::default());
     let prefix = format!("{session_id}:");
@@ -2686,6 +2700,10 @@ pub async fn undo_staged_edit_cmd(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let root = session
         .active_workspace()
@@ -2712,6 +2730,10 @@ pub async fn discard_staged_edit_cmd(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let edit = session
         .staged_edits
@@ -2733,6 +2755,10 @@ pub async fn apply_all_staged_edits(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before changing this thread")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let root = session
         .active_workspace()
@@ -3548,6 +3574,10 @@ pub async fn create_code_worktree(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before creating an isolated checkout")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     if session.app_preset != AppPreset::Code {
         return Err("Isolated checkouts are available in Code mode".to_string());
@@ -3603,6 +3633,10 @@ pub async fn run_code_test(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before running tests")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let checkout = session
         .code_checkout
@@ -3628,6 +3662,10 @@ pub async fn apply_code_worktree(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before applying changes")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let checkout = session
         .code_checkout
@@ -3653,6 +3691,10 @@ pub async fn undo_code_worktree(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before undoing changes")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     let checkout = session
         .code_checkout
@@ -3681,6 +3723,10 @@ pub async fn remove_code_worktree(
         .turn_lock
         .try_lock()
         .map_err(|_| "Wait for the current reply to finish before removing checkout")?;
+    let _chat = state
+        .keelbot
+        .hold_chat(&session_id)
+        .map_err(|e| e.to_string())?;
     let mut session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
     if let Some(checkout) = session.code_checkout.take() {
         tokio::task::spawn_blocking(move || checkout.remove())

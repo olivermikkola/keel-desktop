@@ -441,6 +441,21 @@ impl RunEnd {
     }
 }
 
+/// Keeps jobs and phones out of a chat while the app itself changes it. Both
+/// save the whole chat, so the last one would erase what the other wrote.
+pub struct ChatHold {
+    host: Arc<MobileHostRuntime>,
+    thread_id: String,
+}
+
+impl Drop for ChatHold {
+    fn drop(&mut self) {
+        if let Some(state) = self.host.lock_turns().get_mut(&self.thread_id) {
+            state.held = false;
+        }
+    }
+}
+
 /// Runs due jobs until dropped.
 pub struct SchedulerHandle(AbortHandle);
 
@@ -574,6 +589,8 @@ struct ThreadRunState {
     always_allowed: HashSet<String>,
     abort: Option<AbortHandle>,
     schedule_run_id: Option<String>,
+    /// Something else is writing in this chat: see [`ChatHold`].
+    held: bool,
     /// Whether the current turn has used a tool.
     used_tool: bool,
     /// The reply as far as it has come, kept when the turn fails or is stopped.
@@ -606,6 +623,7 @@ impl ThreadRunState {
             always_allowed: HashSet::new(),
             abort: None,
             schedule_run_id: None,
+            held: false,
             used_tool: false,
             reply: Default::default(),
             unanswered: None,
@@ -1667,6 +1685,9 @@ impl MobileHostRuntime {
             if state.turn_id.is_some() {
                 bail!("This thread is already running a turn");
             }
+            if state.held {
+                bail!("This chat is being used on the computer right now. Try again when that is done.");
+            }
             let mut session = load_session(&self.data_dir, thread_id)?;
             if session.workspace_path.is_none() && default_folder.is_some() {
                 // Chats made before phone chats got a folder (or when ~/Keel
@@ -2148,6 +2169,25 @@ impl MobileHostRuntime {
         }
     }
 
+    /// Takes a chat for a change by the app, unless a job or a phone uses it.
+    pub fn hold_chat(self: &Arc<Self>, thread_id: &str) -> Result<ChatHold> {
+        let mut turns = self.lock_turns();
+        let state = turns
+            .entry(thread_id.to_string())
+            .or_insert_with(ThreadRunState::new);
+        if state.turn_id.is_some() {
+            bail!("Keelbot or your phone is working in this chat. Wait until it is done, or stop it first.");
+        }
+        if state.held {
+            bail!("Something else is still changing this chat. Try again in a moment.");
+        }
+        state.held = true;
+        Ok(ChatHold {
+            host: Arc::clone(self),
+            thread_id: thread_id.to_string(),
+        })
+    }
+
     pub async fn cancel_thread(&self, thread_id: &str) -> bool {
         let schedule_run_id = {
             let mut guard = self.lock_turns();
@@ -2223,7 +2263,12 @@ impl MobileHostRuntime {
         action: &str,
     ) -> Result<StagedEditStatus> {
         // A running turn saves its changes in the same file.
-        let _turns = self.lock_turns();
+        let turns = self.lock_turns();
+        if turns.get(thread_id).is_some_and(|state| state.held) {
+            bail!(
+                "This chat is being used on the computer right now. Try again when that is done."
+            );
+        }
         let mut session = load_session(&self.data_dir, thread_id)?;
         let ws = session.active_workspace();
         let edit = session
@@ -4582,6 +4627,32 @@ mod tests {
                 .unwrap();
             assert_eq!(answer.await.unwrap(), expected, "{tool}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_chat_has_one_writer_at_a_time() {
+        let dir = temp_dir("job_one_writer");
+        let ask = calls("web_search", json!({ "query": "news" }));
+        let (host, _) = job_host(&dir, vec![ask, says("No news.")]).await;
+        let made = host
+            .create_schedule(job(
+                json!({ "name": "a", "prompt": "b", "daily_at": "08:05" }),
+            ))
+            .await
+            .unwrap();
+        let chat = host.trigger_schedule(&made.id, false).await.unwrap();
+        let refused = host.hold_chat(&chat).err().unwrap().to_string();
+        assert!(refused.contains("Keelbot"), "{refused}");
+        assert!(host.hold_chat("another-chat").is_ok());
+        assert!(host.stop_schedule_run(&made.id).await);
+
+        let hold = host.hold_chat(&chat).unwrap();
+        assert!(host.hold_chat(&chat).is_err());
+        let refused = host.trigger_schedule(&made.id, false).await.unwrap_err();
+        assert!(refused.to_string().contains("on the computer"), "{refused}");
+        drop(hold);
+        host.trigger_schedule(&made.id, false).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
