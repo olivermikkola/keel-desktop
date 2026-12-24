@@ -1,0 +1,71 @@
+# Builds the two programs Voice downloads. A pull request only builds and tries
+# them. Run by hand on main, it also publishes them as a pre-release, so that
+# "latest" stays the app's own release.
+name: Speech tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New release tag, for example speech-1
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/speech-tools.yml
+      - scripts/build-speech-tools.sh
+      - scripts/check-speech-tools.sh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Speech tools (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, platform: linux-x86_64 }
+          - { os: windows-latest, platform: windows-x86_64 }
+          - { os: macos-latest, platform: macos-aarch64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: scripts/build-speech-tools.sh speech ${{ matrix.platform }}
+      - name: Unpack the archive elsewhere and try it
+        run: |
+          mkdir -p check
+          tar xzf speech/keel-speech-${{ matrix.platform }}.tar.gz -C check
+          rm -rf speech/keel-speech
+          scripts/check-speech-tools.sh check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keel-speech-${{ matrix.platform }}
+          path: speech/keel-speech-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          sha256sum files/*.tar.gz
+          gh release create "$TAG" files/*.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Speech tools ($TAG)" \
+            --notes "Piper 1.9.2 (GPL-3.0) and parakeet-cli from whisper.cpp (MIT), built unchanged. Keel Desktop downloads these for Voice; there is nothing to install by hand. The source code of Piper and the parts built into it is in keel-speech-source.tar.gz."
