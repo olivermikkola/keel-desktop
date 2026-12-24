@@ -659,7 +659,33 @@ pub fn search_sessions(
         .collect()
 }
 
+/// The sentences and lines of a message. "e.g. this" stays together, because
+/// a new sentence starts with a capital letter or a number.
+fn sentences(text: &str) -> Vec<Vec<&str>> {
+    let mut all = Vec::new();
+    for line in text.lines() {
+        let mut words: Vec<&str> = Vec::new();
+        for word in line.split_whitespace() {
+            let ended = words.last().is_some_and(|w| w.ends_with(['.', '!', '?']));
+            if ended && word.starts_with(|c: char| c.is_uppercase() || c.is_numeric()) {
+                all.push(std::mem::take(&mut words));
+            }
+            // "a a yellow yacht" is a slip of the finger.
+            if words.last().is_none_or(|w| !w.eq_ignore_ascii_case(word)) {
+                words.push(word);
+            }
+        }
+        all.push(words);
+    }
+    all.retain(|words| words.iter().any(|w| w.contains(char::is_alphanumeric)));
+    all
+}
+
+/// A chat's name, from its first message: the first sentence that says what it
+/// is about, without "Hi" and "Could you please".
 pub fn tidy_chat_title(raw: &str, limit: usize) -> String {
+    /// Fewer words than this, such as "The test", need the next sentence too.
+    const ENOUGH_WORDS: usize = 3;
     const OPENERS: &[&[&str]] = &[
         &["i", "want", "you", "to"],
         &["i'd", "like", "you", "to"],
@@ -672,9 +698,18 @@ pub fn tidy_chat_title(raw: &str, limit: usize) -> String {
         &["hey"],
         &["hi"],
         &["hello"],
+        &["voisitko"],
+        &["voitko"],
+        &["hei"],
+        &["moi"],
+        &["terve"],
+    ];
+    const GREETINGS: &[&str] = &[
+        "hi", "hey", "hello", "thanks", "hei", "moi", "terve", "kiitos", "keel",
     ];
     const TRAILING_FILLERS: &[&str] = &[
-        "a", "an", "and", "the", "of", "to", "for", "in", "on", "with", "my", "or",
+        "a", "an", "and", "the", "of", "to", "for", "in", "on", "with", "my", "or", "ja", "tai",
+        "että", "sekä",
     ];
 
     fn bare(word: &str) -> String {
@@ -682,39 +717,40 @@ pub fn tidy_chat_title(raw: &str, limit: usize) -> String {
             .to_lowercase()
     }
 
-    let first_line = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    if first_line.is_empty() || limit == 0 {
+    if limit == 0 {
         return String::new();
     }
-
-    let mut words: Vec<&str> = Vec::new();
-    for word in first_line.split_whitespace() {
-        if let Some(prev) = words.last() {
-            if prev.eq_ignore_ascii_case(word) {
-                continue;
-            }
-        }
-        words.push(word);
+    let mut all = sentences(raw);
+    let greeting = |words: &Vec<&str>| words.iter().all(|w| GREETINGS.contains(&bare(w).as_str()));
+    if !all.iter().all(greeting) {
+        all.retain(|words| !greeting(words));
     }
-
-    loop {
-        let mut stripped = false;
-        for opener in OPENERS {
-            if opener.len() < words.len()
-                && words.iter().zip(opener.iter()).all(|(w, o)| bare(w) == *o)
-            {
-                words.drain(..opener.len());
-                stripped = true;
-                break;
-            }
+    let mut short = String::new();
+    let mut words: Vec<&str> = Vec::new();
+    for mut sentence in all {
+        while let Some(opener) = OPENERS.iter().find(|opener| {
+            opener.len() < sentence.len()
+                && sentence
+                    .iter()
+                    .zip(opener.iter())
+                    .all(|(w, o)| bare(w) == *o)
+        }) {
+            sentence.drain(..opener.len());
         }
-        if !stripped {
+        if words.is_empty() {
+            words = sentence;
+        } else {
+            let start = words.join(" ");
+            short = format!("{}:", start.trim_end_matches(['.', '!', '?', ':', ',']));
+            words = sentence;
             break;
         }
+        if words.len() >= ENOUGH_WORDS {
+            break;
+        }
+    }
+    if !short.is_empty() {
+        words.insert(0, &short);
     }
 
     let full = words.join(" ");
@@ -1102,5 +1138,28 @@ mod tests {
             "Fix login timeout"
         );
         assert_eq!(tidy_chat_title("   ", 48), "");
+        for (message, name) in [
+            (
+                "The test\n\nfails on login since Monday",
+                "The test: fails on login since Monday",
+            ),
+            (
+                "Hi! Thanks. Read the bills in this folder. Then add them up.",
+                "Read the bills in this folder",
+            ),
+            (
+                "Hei Keel! Voisitko kirjoittaa kirjeen vuokranantajalle?",
+                "Kirjoittaa kirjeen vuokranantajalle",
+            ),
+            (
+                "Compare v1.2 and v1.3, e.g. the speed",
+                "Compare v1.2 and v1.3, e.g. the speed",
+            ),
+            ("Fix it", "Fix it"),
+            ("Hello", "Hello"),
+            ("---\nWhat is 5 + 5? 10 or 11?", "What is 5 + 5"),
+        ] {
+            assert_eq!(tidy_chat_title(message, 56), name);
+        }
     }
 }
