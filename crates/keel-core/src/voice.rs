@@ -116,9 +116,10 @@ pub fn save_voice_clip(data_dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Shorten a reply for text-to-speech without cutting a word in half.
+/// Turn a reply into what a voice should say: no code blocks, no Markdown
+/// marks, shortened without cutting a word in half.
 pub fn speech_text(text: &str) -> Result<String> {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = without_markdown(text);
     if collapsed.is_empty() {
         bail!("There is no text to read aloud.");
     }
@@ -139,6 +140,98 @@ pub fn speech_text(text: &str) -> Result<String> {
         out = collapsed.chars().take(MAX_SPEECH_CHARS).collect();
     }
     Ok(out)
+}
+
+fn without_markdown(text: &str) -> String {
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut in_code = false;
+    let mut new_block = true;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_code = !in_code;
+            new_block = true;
+            continue;
+        }
+        let ruler = line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | '=' | '*' | '_' | ' '));
+        if in_code || ruler {
+            new_block = true;
+            continue;
+        }
+        let unquoted = line.trim_start_matches(['>', ' ']);
+        let item = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|mark| unquoted.strip_prefix(mark));
+        let heading = unquoted.starts_with('#');
+        let table = unquoted.starts_with('|');
+        let numbered = unquoted
+            .split_once([' ', '\t'])
+            .is_some_and(|(n, _)| n.ends_with('.') && n[..n.len() - 1].parse::<u32>().is_ok());
+        let body = item.unwrap_or(unquoted).trim_start_matches('#');
+        let body = if table {
+            body.trim_matches(['|', ' ']).replace('|', ", ")
+        } else {
+            body.to_string()
+        };
+        let starts = new_block || item.is_some() || heading || table || numbered;
+        lines.push((starts, plain_words(&body)));
+        new_block = heading || table;
+    }
+    let mut out = String::new();
+    for (starts, line) in lines.iter().filter(|(_, line)| !line.is_empty()) {
+        // A pause where the screen shows a new line, bullet or paragraph.
+        if *starts && out.ends_with(char::is_alphanumeric) {
+            out.push('.');
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// One line without links, emphasis, backticks and emoji.
+fn plain_words(line: &str) -> String {
+    let mut text = String::new();
+    let mut rest = line;
+    // `[words](address)` is read as its words.
+    while let Some(middle) = rest.find("](") {
+        let Some(end) = rest[middle..].find(')') else {
+            break;
+        };
+        match rest[..middle].rfind('[') {
+            Some(start) => {
+                text.push_str(rest[..start].trim_end_matches('!'));
+                text.push_str(&rest[start + 1..middle]);
+            }
+            None => text.push_str(&rest[..middle]),
+        }
+        rest = &rest[middle + end + 1..];
+    }
+    text.push_str(rest);
+    text.split_whitespace()
+        .map(|word| {
+            // Only the site is worth hearing from a web address.
+            let word = match word.split_once("://") {
+                Some((_, address)) => address.split('/').next().unwrap_or(address),
+                None => word,
+            };
+            if word == "*" {
+                return word.to_string();
+            }
+            word.replace("__", "")
+                .replace("~~", "")
+                .chars()
+                .filter(|c| {
+                    !matches!(c, '*' | '`' | '\u{200d}' | '\u{fe0f}' | '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
+                })
+                .collect()
+        })
+        .filter(|word: &String| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Read a local WAV as a data URL so the webview can play it without exposing
@@ -252,6 +345,16 @@ mod tests {
         assert!(out.chars().count() <= MAX_SPEECH_CHARS);
         assert!(!out.ends_with(' '));
         assert!(out.ends_with("word"));
+    }
+
+    #[test]
+    fn speech_text_leaves_out_what_is_only_for_the_eyes() {
+        let reply = "## Yhteenveto 🎉\n\nKokous on **tiistaina** kello `9.30`.\nTuo\nkuitit.\n\n- Hae [lasku](https://example.com/a)\n- Katso https://moesystems.fi/keel/x\n1. Laske 2 * 3\n\n```sh\nrm -rf build\n```\n\n| Kuu | Summa |\n|---|---|\n| Loka | 68 |\n";
+        assert_eq!(
+            speech_text(reply).unwrap(),
+            "Yhteenveto. Kokous on tiistaina kello 9.30. Tuo kuitit. Hae lasku. Katso moesystems.fi. 1. Laske 2 * 3. Kuu , Summa. Loka , 68"
+        );
+        assert!(speech_text("```\nonly code\n```").is_err());
     }
 
     #[test]

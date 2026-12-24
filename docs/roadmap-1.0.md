@@ -42,7 +42,6 @@ Fixes that came out of this round:
 | Area | Problem |
 | --- | --- |
 | **Make Pictures** | Asks for a local address or a program and a model file. Nothing can be installed from the app. Models that come in several files cannot be used at all. |
-| **Voice** | Keel downloads the voice model, but the user must find the program that runs it (Whisper, Piper). The one speech-to-text model on offer is the smallest, and the one voice is English. |
 | **Code with a local model** | Depends on the model. The same small bug: Bonsai 2.5 27B read code for 50 minutes and changed nothing; Qwen4 35B did the edits in 9 minutes. But its fix did not work, and it said it did after five lucky test runs. |
 | **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
 | **Short Videos** | Needs FFmpeg, which the user must install. |
@@ -64,7 +63,7 @@ Voice, Short Videos, making a picture, Xbox, the `.rpm` package, and the Windows
 
 This changes today's rule that such programs [stay user-managed](ai-hub.md). It is the biggest gap between what the Apps page promises and what happens. Keel already does it for the AI engine: it downloads a fixed version, checks it, and starts it. Use the same way for:
 
-- **Voice first**, because it is smaller: whisper.cpp and Piper programs, a better speech-to-text model, and a Finnish voice.
+- **Voice:** done. One button downloads Parakeet and Piper with a Finnish and an English voice.
 - **Pictures:** stable-diffusion.cpp and one recommended model for each memory size. Support models in several files (`--diffusion-model`, `--vae`, text encoder). Free the chat model from the graphics chip while a picture is made.
 - **Short Videos:** the same for FFmpeg.
 - Check the licence of every model and program before it is offered.
