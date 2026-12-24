@@ -101,6 +101,18 @@ const NATIVE_SMOKE_SCRIPT: &str = r#"
                 && result.answers.length === 0
                 && result.error.startsWith('No text was extracted');
 
+            // A webview without its sound parts stops completely when it plays
+            // something, and this script then never reports back.
+            const { encodePcm16Wav, wavToBase64 } = await import('./voice.js');
+            const clip = new Audio(`data:audio/wav;base64,${wavToBase64(encodePcm16Wav(new Float32Array(8000)))}`);
+            payload.sound = await new Promise((resolve) => {
+                clip.oncanplaythrough = () => resolve(true);
+                clip.onerror = () => resolve(false);
+                setTimeout(() => resolve(false), 8000);
+            });
+            clip.play().catch(() => {}); // a build machine may have no speaker
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+
             const { renderViewer } = await import('./viewers.js');
             const preview = document.createElement('div');
             document.body.append(preview);
@@ -488,8 +500,8 @@ fn main() {
                 let exit_handle = app.handle().clone();
                 app.listen("keel://native-smoke-result", move |event| {
                     let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap_or_default();
-                    let passed = payload["ready"] == true && payload["composer"] == true && payload["preset"] == "chat" && payload["unreadablePhoto"] == true && payload["isolatedPreview"] == true;
-                    if passed { println!("PASS: native Tauri startup, no-text photo handling, and interactive preview with an isolated parent and blocked network."); }
+                    let passed = payload["ready"] == true && payload["composer"] == true && payload["preset"] == "chat" && payload["unreadablePhoto"] == true && payload["isolatedPreview"] == true && payload["sound"] == true;
+                    if passed { println!("PASS: native Tauri startup, no-text photo handling, sound, and interactive preview with an isolated parent and blocked network."); }
                     else { eprintln!("Native frontend startup failed: {payload}"); }
                     exit_handle.exit(if passed {0} else {1});
                 });

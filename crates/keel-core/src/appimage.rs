@@ -29,6 +29,16 @@ use std::sync::OnceLock;
 /// an AppImage launcher changed it. Unset means there is nothing to undo.
 static USER_LIBRARY_PATH: OnceLock<Option<OsString>> = OnceLock::new();
 
+/// Point to the AppImage's own GStreamer, which the webview needs to record and
+/// play sound. A program from the system must not load those plugins.
+const SOUND_VARIABLES: [&str; 5] = [
+    "GST_REGISTRY_REUSE_PLUGIN_SCANNER",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "GST_PLUGIN_PATH_1_0",
+    "GST_PLUGIN_SCANNER_1_0",
+    "GST_PTP_HELPER_1_0",
+];
+
 /// `LD_LIBRARY_PATH` as the user had it, without the AppImage's entries.
 pub fn user_library_path() -> Option<OsString> {
     match USER_LIBRARY_PATH.get() {
@@ -47,6 +57,11 @@ pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
         Some(None) => command.env_remove("LD_LIBRARY_PATH"),
         None => &mut command,
     };
+    if USER_LIBRARY_PATH.get().is_some() {
+        for key in SOUND_VARIABLES {
+            command.env_remove(key);
+        }
+    }
     command
 }
 
