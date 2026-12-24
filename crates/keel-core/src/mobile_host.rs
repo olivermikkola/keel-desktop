@@ -1851,6 +1851,7 @@ impl MobileHostRuntime {
                             max_steps: 16,
                             api_key,
                             accounts,
+                            allow_commands: is_job,
                         },
                         &mut allowed,
                         move |ev| {
@@ -2229,6 +2230,26 @@ impl MobileHostRuntime {
         true
     }
 
+    /// An answer sent over the phone connection. All phones share one key, so a
+    /// yes to a command only counts at this computer.
+    async fn resolve_phone_approval(
+        &self,
+        thread_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        let is_command = self
+            .lock_turns()
+            .get(thread_id)
+            .and_then(|state| state.pending_approvals.get(approval_id))
+            .is_some_and(|pending| pending.info.tool == "run_shell");
+        if is_command && decision != ApprovalDecision::Deny {
+            bail!("Commands can only be allowed on the computer. Answer this in Keel Desktop.");
+        }
+        self.resolve_approval(thread_id, approval_id, decision)
+            .await
+    }
+
     pub async fn resolve_approval(
         &self,
         thread_id: &str,
@@ -2243,7 +2264,7 @@ impl MobileHostRuntime {
             .pending_approvals
             .remove(approval_id)
             .context("Approval request not found or already resolved")?;
-        // Every command needs its own yes: a phone can be lost or shared.
+        // Every command needs its own yes.
         let decision = match decision {
             ApprovalDecision::AllowAlways if pending.info.tool == "run_shell" => {
                 ApprovalDecision::AllowOnce
@@ -3302,7 +3323,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 Some("allow_always" | "always") => ApprovalDecision::AllowAlways,
                 _ => ApprovalDecision::Deny,
             };
-            match rt.resolve_approval(thread_id, aid, decision).await {
+            match rt.resolve_phone_approval(thread_id, aid, decision).await {
                 Ok(()) => {
                     write_json_response(&mut write_half, 200, "OK", &json!({ "resolved": true }))
                         .await?;
@@ -4596,6 +4617,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commands_are_offered_to_jobs_but_not_to_a_phone() {
+        let dir = temp_dir("phone_commands");
+        let folder = dir.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (base_url, seen) = recording_model("Done.").await;
+        let host = MobileHostRuntime::new(
+            dir.clone(),
+            Arc::new(Mutex::new(DesktopConfig::default())),
+            Arc::new(Mutex::new(RuntimeManager::default())),
+            "test-host".to_string(),
+            String::new(),
+            Some(EndpointOverride {
+                base_url,
+                model_name: "test".to_string(),
+                model_id: None,
+                api_key: None,
+            }),
+            None,
+        );
+        let prompt = "Run the tests and fix the code";
+        let made = host
+            .create_schedule(job(json!({
+                "name": "a", "prompt": prompt, "app_preset": "code",
+                "workspace_path": folder, "daily_at": "08:05"
+            })))
+            .await
+            .unwrap();
+        let chat = host.trigger_schedule(&made.id, false).await.unwrap();
+        wait_until_done(&host, 1).await;
+        host.start_thread_turn(&chat, prompt.to_string(), false)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        while seen.lock().unwrap().len() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let offered = |turn: usize, name: &str| {
+            seen.lock().unwrap()[turn]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
+        };
+        assert_eq!(offered(0, "run_shell"), cfg!(not(target_os = "macos")));
+        assert!(!offered(1, "run_shell"));
+        assert!(offered(1, "read_file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn always_never_covers_the_next_command() {
         let dir = temp_dir("command_always");
         let (host, _) = job_host(&dir, vec![says("Hi.")]).await;
@@ -4620,6 +4692,14 @@ mod tests {
                 .or_insert_with(ThreadRunState::new)
                 .pending_approvals
                 .insert("q".to_string(), PendingHostApproval { info, responder });
+            if tool == "run_shell" {
+                // A phone cannot say yes, and the question stays open.
+                let refused = host
+                    .resolve_phone_approval(&chat, "q", ApprovalDecision::AllowOnce)
+                    .await
+                    .unwrap_err();
+                assert!(refused.to_string().contains("on the computer"), "{refused}");
+            }
             host.resolve_approval(&chat, "q", ApprovalDecision::AllowAlways)
                 .await
                 .unwrap();

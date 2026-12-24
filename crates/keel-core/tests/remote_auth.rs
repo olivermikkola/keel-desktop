@@ -70,6 +70,7 @@ async fn chat_completions_sends_authorization_bearer_when_key_set() {
             max_steps: 1,
             api_key: Some("sk-chat-fixture".into()),
             accounts: Default::default(),
+            allow_commands: true,
         },
         &mut HashSet::new(),
         |_| {},
