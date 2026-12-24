@@ -293,9 +293,13 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  const job={id:crypto.randomUUID(),request:args.request,workspace_path:args.workspacePath,status:'running',artifact_path:null,created_at:Date.now()/1000};jobs.unshift(job);result=job;
  setTimeout(()=>{job.status='succeeded';job.artifact_path='assets/keel-test.png';files.push(job.artifact_path);emit('keel://image-job',job);},250);break;}
  case 'voice_status': result=window.__test.voice; break;
+ case 'pictures_status': result={...(window.__test.pictures ||= {available:true,installed:false,bytes:5256092039})}; break;
+ case 'install_pictures':
+  result=await new Promise((done)=>{window.__test.picturesDownload=(installed)=>{window.__test.pictures.installed=installed;done({...window.__test.pictures});};});break;
+ case 'remove_pictures': window.__test.pictures.installed=false; result={...window.__test.pictures}; break;
  case 'install_voice':
   result=await new Promise((done,fail)=>{window.__test.voiceDownload={done:(installed)=>{window.__test.voice.installed=installed;done({...window.__test.voice});},fail};});break;
- case 'cancel_voice_download': window.__test.voiceDownload.done(false); break;
+ case 'cancel_tool_download': window.__test.picturesDownload ? window.__test.picturesDownload(false) : window.__test.voiceDownload.done(false); break;
  case 'remove_voice': window.__test.voice.installed=false; result={...window.__test.voice}; break;
  case 'speak_reply': result='data:audio/wav;base64,'+btoa('RIFF\x2c\x0c\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x08\x0c\0\0'+'\0'.repeat(3080)); break;
  case 'list_audio_packs': result=window.__audioPacks || (window.__audioPacks=[
@@ -1457,12 +1461,36 @@ async def main(port):
             assert jargon not in apps_hub_text, (jargon, apps_hub_text)
         assert await page.locator('#app-workspace').count() == 0
         await page.locator('#tool-images-open').click()
+        # One button sets pictures up; cancelling keeps the offer.
+        await page.get_by_role('button', name='Set up pictures (4.9 GB)').click()
+        await page.evaluate("window.__test.emit('keel://download-progress',{model_id:'pictures',downloaded_bytes:2628046019,total_bytes:5256092039,done:false})")
+        await page.locator('#dl-prog-pictures').get_by_text('50%', exact=False).wait_for()
+        await page.screenshot(path=str(OUTPUT / 'pictures-downloading.png'))
+        await page.locator('#pictures-cancel').click()
+        await page.locator('#pictures-install').click()
+        await page.locator('#pictures-cancel').wait_for()
+        await page.evaluate("window.__test.picturesDownload(true)")
+        await page.locator('#pictures-install').wait_for(state='detached')
+        await page.locator('#image-keel-size').select_option('1344x768')
+        assert await page.locator('#image-steps').count() == 0
+        await page.locator('#image-prompt').fill('A red bicycle')
+        await page.locator('#image-generate').click()
+        await page.get_by_text('Finished', exact=True).wait_for()
+        drawn = await page.evaluate("window.__test.calls.findLast(c=>c.cmd==='start_image_job').args.request")
+        assert (drawn['backend'], drawn['width'], drawn['height']) == ('keel', 1344, 768), drawn
+        # A step changes one line and leaves the text being written alone.
+        await page.evaluate("window.__test.emit('keel://image-job', {id:document.querySelector('[data-job]').dataset.job,status:'running',progress:[2,4],request:{backend:'keel'}})")
+        await page.screenshot(path=str(OUTPUT / 'pictures-ready.png'))
+        # A picture program of one's own still works.
+        await page.locator('.advanced-disclosure summary').first.click()
+        await page.locator('#image-backend').select_option('server')
+        await page.locator('.advanced-disclosure').first.evaluate('(el) => { el.open = true; }')
         await page.locator('#image-connect').click()
         await page.get_by_text('Image server connected. Choose a checkpoint and output folder.',exact=True).wait_for()
         await page.locator('#image-prompt').fill('A lakeside cabin')
         await page.evaluate('window.__test.includeSlidePhotos = true')
         await page.locator('#image-generate').click()
-        await page.get_by_text('Finished',exact=True).wait_for()
+        await page.wait_for_function("[...document.querySelectorAll('.image-job .capability-badge')].filter(b=>b.textContent==='Finished').length===2")
         await page.wait_for_function("document.querySelector('.generated-image')?.naturalWidth > 0")
         await page.locator('#view-tools').evaluate('(el) => { el.scrollTop = 0; }')
         await page.screenshot(path=str(OUTPUT / 'tools.png'))

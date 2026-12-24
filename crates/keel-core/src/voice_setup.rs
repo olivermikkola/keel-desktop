@@ -4,62 +4,34 @@
 //! aloud. `scripts/build-speech-tools.sh` builds both. They run as separate
 //! programs on this computer, and nothing is uploaded.
 
-use crate::models::DownloadProgress;
-use crate::setup::{require_download_space, unpack_runtime, RuntimeAsset};
+use crate::tool_setup::{exe, Tool, ToolCatalog};
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::sync::watch;
 
-/// What progress events for this download are called.
-pub const DOWNLOAD_ID: &str = "voice";
 const LISTEN_MODEL: &str = "ggml-parakeet-tdt-0.6b-v3-q8_0.bin";
 const FINNISH_VOICE: &str = "fi_FI-harri-medium.onnx";
 const ENGLISH_VOICE: &str = "en_US-joe-medium.onnx";
-/// Room for the unpacked programs.
-const UNPACKED_BYTES: u64 = 100 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct VoiceCatalog {
-    programs: BTreeMap<String, RuntimeAsset>,
-    models: Vec<RuntimeAsset>,
-}
-
-impl VoiceCatalog {
-    pub fn bundled() -> Self {
-        serde_json::from_str(include_str!("voice-catalog.json")).expect("bundled voice catalog")
-    }
-
-    fn program(&self) -> Option<&RuntimeAsset> {
-        let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-        self.programs.get(&platform)
+pub fn voice() -> Tool {
+    Tool {
+        id: "voice",
+        title: "Voice",
+        catalog: catalog(),
+        unpacked_bytes: 100 * 1024 * 1024,
+        check: |home| {
+            let found = programs(home, PathBuf::new());
+            if !found.listen.is_file() || !found.speak.is_file() {
+                bail!("The Voice download was incomplete. Try again.");
+            }
+            Ok(())
+        },
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VoiceStatus {
-    /// False when there are no programs for this kind of computer.
-    pub available: bool,
-    pub installed: bool,
-    /// The whole download, for the button.
-    pub bytes: u64,
-}
-
-fn root(data: &Path) -> PathBuf {
-    data.join("voice")
-}
-
-/// The programs live in a folder named after their checksum, so a new version
-/// of Keel never runs the old ones.
-fn programs(data: &Path, asset: &RuntimeAsset) -> PathBuf {
-    root(data).join(format!("programs-{}", &asset.sha256[..12]))
-}
-
-fn exe(path: PathBuf) -> PathBuf {
-    path.with_extension(std::env::consts::EXE_EXTENSION)
+fn catalog() -> ToolCatalog {
+    serde_json::from_str(include_str!("voice-catalog.json")).expect("bundled voice catalog")
 }
 
 struct Installed {
@@ -69,113 +41,19 @@ struct Installed {
     models: PathBuf,
 }
 
-fn installed(data: &Path, catalog: &VoiceCatalog) -> Option<Installed> {
-    let base = programs(data, catalog.program()?).join("keel-speech");
-    let models = root(data).join("models");
-    // Downloads get their final name only after the checksum matched.
-    let complete = catalog
-        .models
-        .iter()
-        .all(|m| models.join(&m.name).is_file());
-    let found = Installed {
+fn programs(home: &Path, models: PathBuf) -> Installed {
+    let base = home.join("keel-speech");
+    Installed {
         listen: exe(base.join("listen").join("parakeet-cli")),
         speak: exe(base.join("piper").join("bin").join("piper_exe")),
         pronunciation: base.join("piper").join("share").join("espeak-ng-data"),
         models,
-    };
-    (complete && found.listen.is_file() && found.speak.is_file()).then_some(found)
-}
-
-pub fn status(data: &Path, catalog: &VoiceCatalog) -> VoiceStatus {
-    let program = catalog.program();
-    VoiceStatus {
-        available: program.is_some(),
-        installed: installed(data, catalog).is_some(),
-        bytes: program.map_or(0, |p| p.bytes) + catalog.models.iter().map(|m| m.bytes).sum::<u64>(),
     }
 }
 
-/// Downloads what is missing. A cancelled or lost download continues next time.
-pub async fn install<F>(
-    data: &Path,
-    catalog: &VoiceCatalog,
-    mut cancel: watch::Receiver<bool>,
-    mut progress: F,
-) -> Result<()>
-where
-    F: FnMut(DownloadProgress),
-{
-    let program = catalog
-        .program()
-        .context("Voice is not available for this kind of computer yet.")?;
-    let total = status(data, catalog).bytes;
-    let root = root(data);
-    let models = root.join("models");
-    std::fs::create_dir_all(&models)?;
-    let home = programs(data, program);
-    let archive = root.join(&program.name);
-
-    let mut jobs = Vec::new();
-    if !home.is_dir() {
-        jobs.push((program, archive.clone()));
-    }
-    for model in &catalog.models {
-        let file = models.join(&model.name);
-        if !file.is_file() {
-            jobs.push((model, file));
-        }
-    }
-    let missing: u64 = jobs.iter().map(|(asset, _)| asset.bytes).sum();
-    require_download_space(&archive, missing, UNPACKED_BYTES)?;
-    let mut before = total - missing;
-    for (asset, file) in jobs {
-        crate::models::download_with_pause(
-            &asset.url,
-            &file,
-            Some(&asset.sha256),
-            DOWNLOAD_ID,
-            Some(&mut cancel),
-            |step| {
-                progress(DownloadProgress {
-                    model_id: DOWNLOAD_ID.into(),
-                    downloaded_bytes: before + step.downloaded_bytes,
-                    total_bytes: Some(total),
-                    done: false,
-                    error: step.error,
-                })
-            },
-        )
-        .await?;
-        before += asset.bytes;
-        if file == archive {
-            unpack(&archive, &home)?;
-        }
-    }
-    if installed(data, catalog).is_none() {
-        bail!("The voice download was incomplete. Try again.");
-    }
-    Ok(())
-}
-
-fn unpack(archive: &Path, home: &Path) -> Result<()> {
-    let temporary = home.with_extension("unpacking");
-    let _ = std::fs::remove_dir_all(&temporary);
-    std::fs::create_dir_all(&temporary)?;
-    if let Err(error) = unpack_runtime(archive, &temporary) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(error);
-    }
-    std::fs::rename(&temporary, home)?;
-    let _ = std::fs::remove_file(archive);
-    Ok(())
-}
-
-/// Deletes the programs and models Keel downloaded for Voice.
-pub fn remove(data: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(root(data)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+fn installed(data: &Path) -> Option<Installed> {
+    let voice = voice();
+    Some(programs(&voice.installed(data)?, voice.models(data)))
 }
 
 fn threads() -> String {
@@ -219,8 +97,8 @@ fn run(program: &Path, args: &[&std::ffi::OsStr], input: &str) -> Result<String>
 }
 
 /// Writes down what is said in a WAV file. `None` when Voice is not set up.
-pub fn listen(data: &Path, catalog: &VoiceCatalog, audio: &Path) -> Option<Result<String>> {
-    let voice = installed(data, catalog)?;
+pub fn listen(data: &Path, audio: &Path) -> Option<Result<String>> {
+    let voice = installed(data)?;
     let model = voice.models.join(LISTEN_MODEL);
     let threads = threads();
     Some(run(
@@ -239,8 +117,8 @@ pub fn listen(data: &Path, catalog: &VoiceCatalog, audio: &Path) -> Option<Resul
 }
 
 /// Reads `text` aloud into a WAV file. `None` when Voice is not set up.
-pub fn speak(data: &Path, catalog: &VoiceCatalog, text: &str, output: &Path) -> Option<Result<()>> {
-    let voice = installed(data, catalog)?;
+pub fn speak(data: &Path, text: &str, output: &Path) -> Option<Result<()>> {
+    let voice = installed(data)?;
     let model = voice.models.join(if is_finnish(text) {
         FINNISH_VOICE
     } else {
@@ -335,13 +213,8 @@ mod tests {
 
     #[test]
     fn every_download_is_pinned() {
-        let catalog = VoiceCatalog::bundled();
-        for asset in catalog.programs.values().chain(&catalog.models) {
-            assert!(asset.url.starts_with("https://"), "{}", asset.name);
-            assert!(!asset.url.contains("/main/"), "{}", asset.name);
-            assert_eq!(asset.sha256.len(), 64, "{}", asset.name);
-            assert!(asset.bytes > 0, "{}", asset.name);
-        }
+        let catalog = catalog();
+        crate::tool_setup::assert_pinned(&catalog);
         for name in [LISTEN_MODEL, FINNISH_VOICE, ENGLISH_VOICE] {
             assert!(catalog.models.iter().any(|m| m.name == name), "{name}");
         }

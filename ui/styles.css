@@ -2102,6 +2102,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .image-controls label { font-size: calc(12px * var(--text-scale)); color: var(--muted); }
 .image-controls .row { margin: 0; }
 .image-controls .input { min-width: 0; width: 100%; box-sizing: border-box; }
+.picture-setup { margin: 12px 0; padding: 12px; border: 1px solid var(--border-strong); border-radius: 12px; }
+.picture-setup p { margin: 0 0 10px; }
 .image-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .image-options label { display: flex; flex-direction: column; gap: 6px; }
 .image-results > h2 { margin: 4px 0 16px; }

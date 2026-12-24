@@ -186,6 +186,9 @@ const images = createImageWorkspace({
   openPreset: (presetId) => createNewSession(presetId),
   openSettings: () => openCustomizeModal({ section: "voice" }),
   notice: showToast,
+  formatBytes,
+  getDownload: (id) => appState.downloadProgress[id],
+  onSecondClick,
 });
 
 const arena = createArenaCompare({
@@ -631,9 +634,11 @@ async function init() {
     });
     await events.listen("keel://runtime-context", async () => {
       await refreshBootstrap();
+      renderSidebar();
+      renderHeader();
       renderContextMeter();
     });
-    await events.listen("keel://image-job", () => images.onJob());
+    await events.listen("keel://image-job", (ev) => images.onJob(ev.payload));
     await events.listen("keel://video-job", () => images.onVideoJob());
     await events.listen("keel://document-check-progress", (ev) => images.onDocumentCheckProgress(ev.payload));
     await events.listen("keel://agent-event", (ev) => handleAgentEvent(ev.payload));
@@ -2050,7 +2055,7 @@ async function renderVoiceCard() {
       <div class="model-dl-track"><div id="dl-bar-voice" class="model-dl-fill" style="width:${pct}%"></div></div>`;
     slot().querySelector("#voice-cancel").onclick = async (event) => {
       event.target.disabled = true;
-      await invoke("cancel_voice_download").catch((error) => showToast(friendlyRuntimeError(error)));
+      await invoke("cancel_tool_download").catch((error) => showToast(friendlyRuntimeError(error)));
     };
   } else if (status.installed) {
     slot().innerHTML = `

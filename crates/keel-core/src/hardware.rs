@@ -742,6 +742,13 @@ pub fn parse_amd_npu_from_lspci(lspci: &str) -> bool {
     })
 }
 
+/// Ordinary memory that programs can still take.
+pub fn available_memory_mib() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    system.available_memory() / (1024 * 1024)
+}
+
 pub fn detect_machine() -> Machine {
     let (mut physical, mut logical) =
         parse_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());

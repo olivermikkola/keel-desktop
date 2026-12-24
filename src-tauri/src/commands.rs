@@ -27,6 +27,7 @@ use keel_core::models::{
     resolve_huggingface_input, scan_local_ggufs_in_dir, CatalogModel, DiscoveredModel,
     DownloadPaused,
 };
+use keel_core::picture_setup::{self, pictures};
 use keel_core::runtime::{
     check_runner_starts, find_llama_server, runner_build_number, ModelLaunch, RuntimeManager,
     RuntimeStatus,
@@ -35,10 +36,11 @@ use keel_core::sessions::{
     delete_session, list_sessions, load_session, save_config, save_session, ChatSession,
     DesktopConfig, SessionSummary, UiMessage,
 };
+use keel_core::tool_setup::{Tool, ToolStatus};
 use keel_core::tools::{
     apply_staged_edit, list_workspace_files, validate_workspace_root, StagedEditStatus,
 };
-use keel_core::voice_setup::{self, VoiceCatalog, VoiceStatus};
+use keel_core::voice_setup::{self, voice};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -86,7 +88,8 @@ pub struct AppState {
     pub setup_pause: Mutex<Option<watch::Sender<bool>>>,
     /// Cancels the running download from Discover or a pasted link.
     pub link_download_cancel: Mutex<Option<watch::Sender<bool>>>,
-    pub voice_download_cancel: Mutex<Option<watch::Sender<bool>>>,
+    /// Cancels the running download of Voice or Pictures.
+    pub tool_download_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub active_cli_stop: Mutex<Option<watch::Sender<bool>>>,
     pub document_check: crate::document_check::DocumentCheckControl,
     pub(crate) placement_cache: Mutex<Option<PlacementCache>>,
@@ -814,6 +817,15 @@ async fn auto_start_local_model(
             return Err("Your downloaded model looks damaged. Open Models and click Repair to download a clean copy.".to_string());
         }
         return Err("Your AI isn't set up yet. Click Set up my AI to get started.".to_string());
+    }
+
+    // Starting next to a picture on a small computer would fail, and then a
+    // lighter model would take this one's place for good.
+    let wanted_mib = candidates[0].bytes / (1024 * 1024) + picture_setup::NEEDED_MIB;
+    while state.images.is_drawing().await
+        && keel_core::hardware::available_memory_mib() < wanted_mib
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 
     let engine = prepare_launch_engine(app, state).await?;
@@ -3107,9 +3119,13 @@ pub async fn start_image_job(
     workspace_path: String,
     mut request: keel_core::images::ImageRequest,
 ) -> Result<keel_core::images::ImageJob, String> {
+    if request.backend == keel_core::images::ImageBackendKind::Keel {
+        make_room_for_picture(&app, &state).await?;
+    }
     {
         let cfg = state.config.lock().await;
         match request.backend {
+            keel_core::images::ImageBackendKind::Keel => {}
             keel_core::images::ImageBackendKind::Server => {
                 request.endpoint = cfg
                     .image_endpoint
@@ -4033,58 +4049,116 @@ pub async fn run_audio_tts(
     run_audio_tts_prepared(&state, text, output_path).await
 }
 
-#[tauri::command]
-pub async fn voice_status(state: State<'_, AppState>) -> Result<VoiceStatus, String> {
-    Ok(voice_setup::status(
-        &state.data_dir,
-        &VoiceCatalog::bundled(),
-    ))
-}
-
-/// Downloads the programs and models for Voice. Cancelling is not an error:
-/// the returned status then says Voice is not installed.
-#[tauri::command]
-pub async fn install_voice(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<VoiceStatus, String> {
+/// Downloads one of Keel's own tools. Cancelling is not an error: the returned
+/// status then says it is not installed.
+async fn install_tool(app: &AppHandle, state: &AppState, tool: Tool) -> Result<ToolStatus, String> {
     let _download = state
         .download_lock
         .try_lock()
         .map_err(|_| "Another download is running")?;
     let (cancel, cancelled) = watch::channel(false);
-    *state.voice_download_cancel.lock().await = Some(cancel);
-    let catalog = VoiceCatalog::bundled();
-    let result = voice_setup::install(&state.data_dir, &catalog, cancelled, |progress| {
-        let _ = app.emit("keel://download-progress", progress);
-    })
-    .await;
-    *state.voice_download_cancel.lock().await = None;
+    *state.tool_download_cancel.lock().await = Some(cancel);
+    let result = tool
+        .install(&state.data_dir, cancelled, |progress| {
+            let _ = app.emit("keel://download-progress", progress);
+        })
+        .await;
+    *state.tool_download_cancel.lock().await = None;
     match result {
         Err(error) if !error.is::<DownloadPaused>() => Err(error.to_string()),
-        _ => Ok(voice_setup::status(&state.data_dir, &catalog)),
+        _ => Ok(tool.status(&state.data_dir)),
     }
 }
 
+fn remove_tool(state: &AppState, tool: Tool) -> Result<ToolStatus, String> {
+    let _download = state.download_lock.try_lock().map_err(|_| {
+        format!(
+            "Wait for the current download to finish before removing {}",
+            tool.title
+        )
+    })?;
+    tool.remove(&state.data_dir)
+        .map_err(|error| error.to_string())?;
+    Ok(tool.status(&state.data_dir))
+}
+
 #[tauri::command]
-pub async fn cancel_voice_download(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(cancel) = state.voice_download_cancel.lock().await.as_ref() {
+pub async fn cancel_tool_download(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(cancel) = state.tool_download_cancel.lock().await.as_ref() {
         let _ = cancel.send(true);
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn remove_voice(state: State<'_, AppState>) -> Result<VoiceStatus, String> {
-    let _download = state
-        .download_lock
-        .try_lock()
-        .map_err(|_| "Wait for the current download to finish before removing Voice")?;
-    voice_setup::remove(&state.data_dir).map_err(|error| error.to_string())?;
-    Ok(voice_setup::status(
-        &state.data_dir,
-        &VoiceCatalog::bundled(),
-    ))
+pub async fn voice_status(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    Ok(voice().status(&state.data_dir))
+}
+
+#[tauri::command]
+pub async fn install_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ToolStatus, String> {
+    install_tool(&app, &state, voice()).await
+}
+
+#[tauri::command]
+pub async fn remove_voice(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    remove_tool(&state, voice())
+}
+
+#[tauri::command]
+pub async fn pictures_status(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    Ok(pictures().status(&state.data_dir))
+}
+
+#[tauri::command]
+pub async fn install_pictures(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ToolStatus, String> {
+    install_tool(&app, &state, pictures()).await
+}
+
+#[tauri::command]
+pub async fn remove_pictures(state: State<'_, AppState>) -> Result<ToolStatus, String> {
+    let running = keel_core::images::ImageJobStatus::Running;
+    if state
+        .images
+        .list()
+        .await
+        .iter()
+        .any(|j| j.status == running)
+    {
+        return Err("Wait for the picture to finish first".into());
+    }
+    remove_tool(&state, pictures())
+}
+
+/// A picture and the chat model may not fit in memory together. The chat model
+/// starts again by itself with the next message.
+async fn make_room_for_picture(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    if state.runtime.lock().await.loaded_launch().is_none() {
+        return Ok(());
+    }
+    let inventory = fresh_vram_inventory(state);
+    let memory_mib = keel_core::hardware::available_memory_mib();
+    let graphics_short =
+        inventory.kind == "discrete" && !inventory.has_free(picture_setup::NEEDED_MIB);
+    if memory_mib >= picture_setup::NEEDED_MIB && !graphics_short {
+        return Ok(());
+    }
+    let busy = "Keel is answering, and there is not enough memory to draw at the same time. Try again when the answer is ready.";
+    let _turn = state.turn_lock.try_lock().map_err(|_| busy)?;
+    if state.keelbot.activity_counts().await.0 > 0 {
+        return Err(busy.into());
+    }
+    state.runtime.lock().await.stop().await;
+    *state.placement_cache.lock().await = None;
+    // The screen must know, or the next message goes to a model that is gone.
+    let _ = app.emit("keel://runtime-context", ());
+    Ok(())
 }
 
 /// Transcribe a microphone clip recorded in the composer.
@@ -4106,11 +4180,9 @@ pub async fn transcribe_voice(
     let path = keel_core::voice::save_voice_clip(&state.data_dir, &bytes)
         .map_err(|error| error.to_string())?;
     let (data_dir, clip) = (state.data_dir.clone(), path.clone());
-    let built_in = tokio::task::spawn_blocking(move || {
-        voice_setup::listen(&data_dir, &VoiceCatalog::bundled(), &clip)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+    let built_in = tokio::task::spawn_blocking(move || voice_setup::listen(&data_dir, &clip))
+        .await
+        .map_err(|error| error.to_string())?;
     let transcript = match built_in {
         Some(heard) => heard.map_err(|error| error.to_string()),
         // Voice is not set up: use the programs the user chose themselves.
@@ -4132,7 +4204,7 @@ pub async fn speak_reply(state: State<'_, AppState>, text: String) -> Result<Str
         .join(format!("read-aloud-{}.wav", uuid::Uuid::new_v4()));
     let (data_dir, words, wav) = (state.data_dir.clone(), speech.clone(), output.clone());
     let built_in = tokio::task::spawn_blocking(move || {
-        let spoken = voice_setup::speak(&data_dir, &VoiceCatalog::bundled(), &words, &wav)?;
+        let spoken = voice_setup::speak(&data_dir, &words, &wav)?;
         let audio = spoken.and_then(|()| keel_core::voice::wav_data_url(&wav));
         let _ = std::fs::remove_file(&wav);
         Some(audio)
@@ -4612,7 +4684,7 @@ mod audio_prepare_pack_vram_wiring {
             download_queue: Arc::new(DownloadQueueController::default()),
             setup_pause: Mutex::new(None),
             link_download_cancel: Mutex::new(None),
-            voice_download_cancel: Mutex::new(None),
+            tool_download_cancel: Mutex::new(None),
             active_cli_stop: Mutex::new(None),
             document_check: Default::default(),
             placement_cache: Mutex::new(None),
