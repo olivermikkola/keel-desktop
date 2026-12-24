@@ -79,6 +79,7 @@ const TOOL_VERBS = {
 
 // Steps that take no file or command: the whole label.
 const TOOL_PHRASES = {
+  todo_write: "Update the plan",
   vfs_status: "Check waiting file changes",
   vfs_diff: "Look at waiting file changes",
   vfs_commit: "Save waiting file changes",
@@ -105,6 +106,32 @@ function readRange(args) {
 /** A search that worked but found nothing must not look like a success. */
 export function foundNothing(name, result) {
   return ["grep", "search_files", "glob"].includes(name) && /^no matches\b/i.test(String(result || "").trim());
+}
+
+/** "40 s", "2 min 5 s". Nothing for the first seconds, when it would only flicker. */
+function timeUsed(seconds) {
+  const n = Math.floor(Number(seconds) || 0);
+  if (n < 5) return "";
+  return n < 60 ? `${n} s` : `${Math.floor(n / 60)} min ${n % 60} s`;
+}
+
+/**
+ * One line that says how far a running job is: the part of the model's own plan
+ * it works on, how many steps are done, and the time used.
+ */
+export function runProgress({ tools = [], plan = [], seconds = 0 } = {}) {
+  const steps = tools.filter((tool) => tool.name !== "todo_write");
+  const done = steps.filter((tool) => tool.result !== null).length;
+  const open = plan.findIndex((part) => part.status === "in_progress");
+  const now = open >= 0 ? open : plan.findIndex((part) => part.status !== "completed");
+  let what = "Getting your AI ready…";
+  if (now >= 0) what = `Part ${now + 1} of ${plan.length}: ${plan[now].description}`;
+  else if (plan.length) what = "Finishing…";
+  else if (steps.some((tool) => tool.result === null)) what = "Working…";
+  else if (tools.length) what = "Thinking about the next step…";
+  return [what, done && `${done} step${done === 1 ? "" : "s"} done`, timeUsed(seconds)]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /** Plain words for a tool step: "Search updated_at in ui", "Look in this folder". */

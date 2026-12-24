@@ -722,7 +722,12 @@ where
 
             let repeated_nudge = repeat_guard.record(&tc.name, &tc.arguments);
 
-            let exec = if let Some(ref parse_err) = tc.parse_error {
+            let exec = if tc.parse_error.is_some() && resp.cut_off {
+                Err(anyhow::anyhow!(
+                    "The model ran out of room in the middle of the `{}` step, so nothing was done. It has to be done in smaller parts, for example a shorter file first and the rest added after it.",
+                    tc.name
+                ))
+            } else if let Some(ref parse_err) = tc.parse_error {
                 Err(anyhow::anyhow!(
                     "Invalid JSON arguments for tool `{}` ({parse_err}). Retry with a valid JSON object.",
                     tc.name
@@ -1646,7 +1651,9 @@ where
                 return None;
             }
             let trimmed_args = pc.arguments.trim();
-            let (args, parse_error) = if trimmed_args.is_empty() {
+            let (args, parse_error) = if trimmed_args.is_empty() && cut_off {
+                (json!({}), Some("cut off".to_string()))
+            } else if trimmed_args.is_empty() {
                 (json!({}), None)
             } else {
                 match serde_json::from_str::<Value>(trimmed_args) {
@@ -2002,6 +2009,52 @@ mod tests {
             server.await.unwrap();
             assert!(outcome.content.starts_with(expected), "{}", outcome.content);
             assert_eq!(outcome.content == "Done.", expected == "Done.");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_that_was_cut_off_says_so_and_does_nothing() {
+        for arguments in ["", r#"{\"path\":\"a.md\",\"content\":\"Dear"#] {
+            let reply = format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"1\",\"function\":{{\"name\":\"create_file\",\"arguments\":\"{arguments}\"}}}}]}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n");
+            let (port, server) = answer_once(Box::leak(reply.into_boxed_str())).await;
+            let folder = std::env::temp_dir().join(format!("keel_cut_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut results = Vec::new();
+            // The only answer the server has is spent, so the next step fails.
+            let _ = run_agent_turn(
+                TurnParams {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model_name: "small".into(),
+                    context_size: 32768,
+                    app_preset: AppPreset::General,
+                    custom_instructions: String::new(),
+                    workspace_root: Some(folder.clone()),
+                    auto_apply_edits: true,
+                    enable_thinking: false,
+                    history: vec![ChatTurnMessage::text("user", "Write a long letter")],
+                    waiting_edits: vec![],
+                    mcp_config: McpConfigFile::default(),
+                    mcp_tools: vec![],
+                    max_steps: 1,
+                    api_key: None,
+                    accounts: Default::default(),
+                    allow_commands: false,
+                },
+                &mut HashSet::new(),
+                |event| {
+                    if let AgentEvent::ToolCallResult { result, .. } = event {
+                        results.push(result);
+                    }
+                },
+                |_, _, _, _| async { ApprovalDecision::Deny },
+            )
+            .await;
+            server.await.unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].contains("ran out of room"), "{}", results[0]);
+            assert!(!results[0].contains("JSON"), "{}", results[0]);
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+            std::fs::remove_dir_all(folder).unwrap();
         }
     }
 

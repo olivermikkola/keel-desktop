@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { modeForPreset, promptBlockReason, isRuntimeLive, foundNothing, toolStepLabel, topbarControls } from "../modes.js";
+import { modeForPreset, promptBlockReason, isRuntimeLive, foundNothing, runProgress, toolStepLabel, topbarControls } from "../modes.js";
 import { CAPABILITIES } from "../images.js";
 
 test("restores legacy and specialized work sessions to their correct modes", () => {
@@ -82,4 +82,16 @@ test("a search with no hits is not shown as a success", () => {
   assert.ok(!foundNothing("grep", "a.rs:1: no matches here"));
   assert.ok(!foundNothing("read_file", "no matches"));
   assert.ok(!foundNothing("grep", null));
+});
+
+test("a running job says which part it is on, what is done and the time used", () => {
+  const read = { name: "read_file", result: "text" };
+  const open = { name: "read_file", result: null };
+  assert.equal(runProgress(), "Getting your AI ready…");
+  assert.equal(runProgress({ tools: [read, open], seconds: 65 }), "Working… · 1 step done · 1 min 5 s");
+  assert.equal(runProgress({ tools: [read, read], seconds: 40 }), "Thinking about the next step… · 2 steps done · 40 s");
+  const plan = ["completed", "in_progress", "pending"].map((status, n) => ({ description: `Bill ${n + 1}`, status }));
+  assert.equal(runProgress({ tools: [{ name: "todo_write", result: "ok" }, read], plan, seconds: 3 }), "Part 2 of 3: Bill 2 · 1 step done");
+  assert.equal(runProgress({ plan: [{ description: "Bill 1", status: "completed" }] }), "Finishing…");
+  assert.equal(toolStepLabel("todo_write", { todos: [] }).verb, "Update the plan");
 });

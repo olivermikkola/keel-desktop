@@ -22,7 +22,7 @@ import {
   wavToBase64,
 } from "./voice.js";
 import { assistantStatus, billingNote, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
-import { MODES, codeProfileOptions, foundNothing, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, toolStepLabel, topbarControls } from "./modes.js";
+import { MODES, codeProfileOptions, foundNothing, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, runProgress, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
   ACCENT_MODES,
@@ -97,6 +97,7 @@ const appState = {
   streamingText: "",
   streamingThinking: "",
   streamingTools: [],
+  streamingPlan: [],
   streamingSubagents: [],
   downloadProgress: {},
   /** The download from Discover or a pasted link: { url, name, progress, cancelled }. */
@@ -1897,8 +1898,18 @@ let streamingStartedAt = 0;
 /** The line under a running reply that has no words yet. */
 function waitingLine() {
   if (els.approvalSlot.querySelector(".approval-card")) return "Waiting for your answer below…";
-  return appState.streamingTools.length ? "Working…" : "Getting your AI ready…";
+  return runProgress({
+    tools: appState.streamingTools,
+    plan: appState.streamingPlan,
+    seconds: streamingStartedAt ? (Date.now() - streamingStartedAt) / 1000 : 0,
+  });
 }
+
+/** The time moves even while a slow step sends nothing. */
+setInterval(() => {
+  const line = appState.streaming && document.getElementById("run-progress");
+  if (line) line.textContent = waitingLine();
+}, 1000);
 
 function renderStreamingInnerHtml() {
   const subagents = appState.streamingSubagents || [];
@@ -1918,11 +1929,15 @@ function renderStreamingInnerHtml() {
   const thinkingHtml = appState.streamingThinking
     ? `<details class="thinking-box" data-details-id="live-thought"><summary>${thinkingSummary}</summary><pre class="mono">${escapeHtml(appState.streamingThinking)}</pre></details>`
     : "";
+  // Once steps have run, the line stays below the text until the reply is finished.
+  const progress = !appState.streamingText || appState.streamingTools.length
+    ? `<p class="muted" id="run-progress">${escapeHtml(waitingLine())}</p>`
+    : "";
   const bodyContent = appState.streamingText
-    ? renderMarkdown(appState.streamingText)
-    : appState.streamingThinking
+    ? renderMarkdown(appState.streamingText) + progress
+    : appState.streamingThinking && !appState.streamingTools.length
       ? `<p class="muted">Reasoning locally…</p>`
-      : `<p class="muted">${waitingLine()}</p>`;
+      : progress;
   return `${thinkingHtml}${subagentHtml}${toolsHtml}<div class="bubble markdown-body">${bodyContent}</div>`;
 }
 
@@ -2298,6 +2313,8 @@ function handleAgentEvent(ev) {
       is_error: false,
       edit_id: null,
     });
+  } else if (ev.type === "plan_updated") {
+    appState.streamingPlan = ev.steps || [];
   } else if (ev.type === "staged_edit_added") {
     if (appState.session) {
       upsertStagedEdit(appState.session.staged_edits, ev.edit);
@@ -2436,6 +2453,7 @@ async function sendPrompt(text = null) {
   appState.thoughtAfterTool = false;
   appState.streamingThinking = "";
   appState.streamingTools = [];
+  appState.streamingPlan = [];
   appState.streamingSubagents = [];
   els.sendBtn.classList.add("hidden");
   els.stopBtn.classList.remove("hidden");
