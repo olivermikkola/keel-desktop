@@ -402,6 +402,12 @@ pub struct TurnParams {
     pub allow_commands: bool,
 }
 
+/// Built-in `run_shell` invokes an unconfined OS shell, so never enable it on
+/// macOS where command execution is reserved for the Seatbelt-confined Keel CLI.
+pub fn commands_available() -> bool {
+    cfg!(not(target_os = "macos")) && crate::harnesses::code_execution_boundary().can_run_commands
+}
+
 pub struct TurnOutcome {
     pub content: String,
     pub thinking: Option<String>,
@@ -522,11 +528,7 @@ where
     } else {
         mcp_tools_to_openai_schemas(&params.mcp_tools)
     };
-    // Built-in `run_shell` invokes an unconfined OS shell, so never enable it on
-    // macOS where command execution is reserved for the Seatbelt-confined Keel CLI.
-    let allow_shell = params.allow_commands
-        && cfg!(not(target_os = "macos"))
-        && crate::harnesses::code_execution_boundary().can_run_commands;
+    let allow_shell = params.allow_commands && commands_available();
     let has_workspace = validated_ws.is_some();
     let base_allowed: Vec<&str> = if params.app_preset == AppPreset::Chat {
         params.app_preset.allowed_tools().to_vec()

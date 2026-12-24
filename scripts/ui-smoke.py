@@ -28,6 +28,14 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  let result;
  switch(cmd) {
  case 'get_bootstrap_state': if (window.__test.acpCli && !cfg.code_profile) cfg={...cfg,harness_mode:'keel-cli',code_profile:'full'}; result={version:'0.7.2',config:cfg, runtime,models:[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'},{id:'broken-9b',name:'Damaged 9B',installed:false,damaged:true,damage_reason:'This model file is incomplete or damaged.',quantization:'Q2_0',bytes:2556640128,detail:'Balanced model',tier:'balanced'},...(window.__test.includeQueueModels ? [{id:'q-alpha',name:'Alpha 2B',installed:false,damaged:false,quantization:'Q4',bytes:1200000000,detail:'Compact model',tier:'fast'},{id:'q-beta',name:'Beta 4B',installed:false,damaged:false,quantization:'Q4',bytes:2400000000,detail:'Everyday model',tier:'balanced'},{id:'q-gamma',name:'Gamma 9B',installed:false,damaged:false,quantization:'Q2_0',bytes:3600000000,detail:'Stronger model',tier:'balanced'}] : [])].filter(m=>m.id!=='broken-9b'||window.__test.includeDamaged),download_queue:dlQueueSnap(),sessions:sessions.map(s=>({message_count:s.messages.length,...s,latest_reply_status:s.messages.filter(m=>m.role==='assistant').at(-1)?.status || null,pending_edits:s.staged_edits.filter(e=>e.status==='pending').length})),projects,presets,harnesses:[{id:'keel',name:'Keel Harness',available:true},{id:'keel-cli',name:'Keel Code (CLI)',available:!!window.__test.acpCli}],code_execution:window.__test.codeExecution || {can_run_commands:true,sandbox:'landlock',notice:null},mcp_servers:window.__test.mcpServers || [],ocr_available:true,system_ram_gb:16};break;
+ case 'get_mobile_host_status': { const p=window.__test.phones ||= [
+   {id:'old',name:'Phones paired earlier',added_at:null,last_seen:null,may_run_commands:false,shared:true}];
+  result={running:true,port:11488,host_name:'test',urls:['https://192.168.1.42:11488'],fingerprint:'',pairing_uri:'keelpair://v1?t='+p.length,qr_svg:'<svg width="180" height="180" data-code="'+p.length+'"><rect width="180" height="180" fill="#ddd"/></svg>',active_turns:0,pending_approvals:0,schedule_count:0,error:null,phones:p,commands_available:true,firewall:{}};break; }
+ case 'list_phones': result=window.__test.phones || [];break;
+ case 'rename_phone': window.__test.phones.find(p=>p.id===args.id).name=args.name;result=null;break;
+ case 'set_phone_commands': window.__test.phones.find(p=>p.id===args.id).may_run_commands=args.allowed;result=null;break;
+ case 'remove_phone': window.__test.phones=window.__test.phones.filter(p=>p.id!==args.id);result=null;break;
+ case 'new_phone_code': result=null;break;
  case 'refresh_mcp_servers': result=window.__test.mcpServers || [];break;
  case 'remove_mcp_server': result=window.__test.mcpServers=window.__test.mcpServers.filter(s=>s.name!==args.name);break;
  case 'toggle_mcp_server': result=[];break;
@@ -1268,6 +1276,24 @@ async def main(port):
         assert not await page.evaluate("window.__test.calls.some(c=>c.cmd==='clear_audio_artifacts')"), 'deleted without asking'
         await page.locator('#audio-artifacts-clear').get_by_text('Click again to delete all').click()
         await page.wait_for_function("window.__test.calls.some(c=>c.cmd==='clear_audio_artifacts')")
+        # Every phone has its own key: a new one appears by itself, can be trusted and removed.
+        await page.locator('[data-settings-tab="devices"]').click()
+        await page.locator('[data-phone="old"]').get_by_text('share one old code', exact=False).wait_for()
+        assert await page.locator('[data-phone-commands]').count() == 0, 'old shared code offered commands'
+        await page.evaluate("window.__test.phones.push({id:'new',name:'Phone 1',added_at:Date.now()/1000,last_seen:Date.now()/1000,may_run_commands:false,shared:false})")
+        await page.locator('[data-phone="new"]').wait_for()
+        await page.locator('svg[data-code="2"]').wait_for()
+        assert not await page.locator('[data-phone-commands="new"]').is_checked()
+        await page.locator('[data-phone-name="new"]').fill('My iPhone')
+        await page.locator('[data-phone-name="new"]').press('Tab')
+        await page.wait_for_function("window.__test.phones[1].name==='My iPhone'")
+        await page.locator('[data-phone-commands="new"]').click()
+        await page.wait_for_function("window.__test.phones[1].may_run_commands===true")
+        await page.screenshot(path=str(OUTPUT / 'phones.png'))
+        await page.locator('[data-phone-remove="old"]').click()
+        assert await page.evaluate("window.__test.phones.length") == 2, 'removed without asking'
+        await page.locator('[data-phone-remove="old"]').get_by_text('Click again to remove').click()
+        await page.locator('[data-phone="old"]').wait_for(state='detached')
         # App updates check in Settings surfaces the 1-click Update & restart banner.
         await page.locator('[data-settings-tab="general"]').click()
         await page.evaluate("window.__test.fakeUpdate = true")

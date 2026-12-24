@@ -58,6 +58,7 @@ import {
   isLinkedModel,
   shortPath,
 } from "./state.js";
+import { bindPhones, phonesHtml } from "./phones.js";
 import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, renderWorkbook, inlineWorkspaceImages, isWorkbook } from "./viewers.js";
 import { forgetTyped, hasTypedText, redrawKeepingText } from "./typed.js";
 import { createWelcome } from "./welcome.js";
@@ -4782,6 +4783,8 @@ function openCustomizeModal({ section = "general" } = {}) {
     mobileHostCard.className = "card";
     mobileHostCard.innerHTML = `<strong>Connect Keel Mobile</strong><p class="muted">Loading pairing status…</p>`;
     panels.devices.appendChild(mobileHostCard);
+    const phoneIds = (phones) => phones.map((phone) => phone.id).join();
+    let shownPhones = "";
     const renderMobileHostCard = async () => {
       try {
         const st = await invoke("get_mobile_host_status");
@@ -4806,7 +4809,7 @@ function openCustomizeModal({ section = "general" } = {}) {
             ? `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:10px 0">
                 <div style="background:#fff;padding:10px;border-radius:12px;line-height:0;box-shadow:0 1px 4px rgba(0,0,0,0.12)">${st.qr_svg}</div>
                 <div style="flex:1;min-width:190px;font-size:calc(12.5px * var(--text-scale))">
-                  <p style="margin:0 0 6px">Open <strong>Keel Mobile → Connections → Pair a computer</strong> and scan this QR code.</p>
+                  <p style="margin:0 0 6px">Open <strong>Keel Mobile → Connections → Pair a computer</strong> and scan this QR code. Each code pairs one phone; the next one appears by itself.</p>
                   <p class="muted" style="margin:0 0 6px">Your phone stays free to run its own tiny model while this computer handles heavy or scheduled work in the background.</p>
                   <div style="margin:6px 0">${urlsHtml}</div>
                   <div class="muted">Active tasks: ${st.active_turns || 0} · Waiting approval: ${st.pending_approvals || 0} · 24/7 schedules: ${st.schedule_count || 0}</div>
@@ -4823,11 +4826,15 @@ function openCustomizeModal({ section = "general" } = {}) {
             st.running
               ? `<div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
                   <button id="copy-mobile-pair-btn" type="button" class="btn btn-sm">Copy pairing link</button>
-                  <button id="rotate-mobile-pair-btn" type="button" class="btn btn-ghost btn-sm">Reset pairing code</button>
+                  <button id="rotate-mobile-pair-btn" type="button" class="btn btn-ghost btn-sm">New QR code</button>
                 </div>`
               : ""
           }
+          ${st.error ? `<p role="alert">${escapeHtml(st.error)}</p>` : ""}
+          ${phonesHtml(st.phones || [], st.commands_available)}
         `;
+        shownPhones = phoneIds(st.phones || []);
+        bindPhones(mobileHostCard, { invoke, toast: showToast, refresh: renderMobileHostCard });
         mobileHostCard.querySelector("#toggle-mobile-host-btn").onclick = async (ev) => {
           ev.target.disabled = true;
           try {
@@ -4871,9 +4878,9 @@ function openCustomizeModal({ section = "general" } = {}) {
           rotateBtn.onclick = async () => {
             rotateBtn.disabled = true;
             try {
-              await invoke("rotate_mobile_host_token");
+              await invoke("new_phone_code");
               await renderMobileHostCard();
-              showToast("Generated a new pairing code. Previous phones will need to scan again.");
+              showToast("The old QR code no longer works. Paired phones stay connected.");
             } catch (err) {
               showToast(friendlyRuntimeError(err));
               rotateBtn.disabled = false;
@@ -4885,6 +4892,15 @@ function openCustomizeModal({ section = "general" } = {}) {
       }
     };
     renderMobileHostCard();
+    // A phone that just scanned the code shows up here, with a fresh code for the next one.
+    const watchPhones = setInterval(async () => {
+      if (!mobileHostCard.isConnected || els.modalBackdrop.classList.contains("hidden")) {
+        clearInterval(watchPhones);
+        return;
+      }
+      const phones = await invoke("list_phones").catch(() => null);
+      if (phones && phoneIds(phones) !== shownPhones) await renderMobileHostCard();
+    }, 2000);
 
     const consoleHostCard = document.createElement("div");
     consoleHostCard.className = "card";

@@ -104,7 +104,26 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         println!("Press Ctrl+C to stop.");
-        tokio::signal::ctrl_c().await?;
+        // Each code pairs one phone, so show the next one when it is used.
+        let mut shown = status.pairing_uri;
+        let mut look = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                stopped = tokio::signal::ctrl_c() => {
+                    stopped?;
+                    break;
+                }
+                _ = look.tick() => {}
+            }
+            let next = handle.pairing_uri().ok();
+            if next.is_some() && next != shown {
+                println!("\nA phone was paired. To pair another one, scan this code:\n");
+                if let Some(Ok(qr)) = next.as_deref().map(render_qr_terminal) {
+                    println!("{qr}");
+                }
+                shown = next;
+            }
+        }
         handle.stop();
         return Ok(());
     }
