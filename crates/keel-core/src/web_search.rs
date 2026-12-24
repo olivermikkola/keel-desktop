@@ -45,6 +45,7 @@ fn read_url_http_client() -> Result<&'static reqwest::Client> {
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(PublicOnly))
         .user_agent(USER_AGENT)
         .build()?;
     Ok(CLIENT.get_or_init(|| built))
@@ -54,39 +55,103 @@ fn is_private_or_local_host(host: &str) -> bool {
     let h = host
         .trim()
         .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if h.is_empty()
-        || h == "localhost"
-        || h == "0.0.0.0"
-        || h == "::1"
-        || h == "::"
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-        || h.ends_with(".localhost")
-    {
-        return true;
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return !is_public_ip(ip);
     }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+    // A name without a dot is a device on this network, not a web site.
+    !h.contains('.')
+        || [
+            ".local",
+            ".internal",
+            ".localhost",
+            ".lan",
+            ".home",
+            ".home.arpa",
+            ".ts.net",
+        ]
+        .iter()
+        .any(|end| h.ends_with(end))
+}
+
+/// Whether an address belongs to the open internet, not to this computer, its
+/// network, or a private network such as Tailscale.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (18..=19).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let v4_in = |high: u16, low: u16| {
+                let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+                is_public_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+            };
+            match s {
+                // IPv4 inside IPv6: mapped, NAT64, and 6to4.
+                [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                    v4_in(high, low)
+                }
+                [0x2002, high, low, ..] => v4_in(high, low),
+                // Only 2000::/3 is given out for the internet. Teredo and
+                // documentation addresses are the exceptions inside it.
+                _ => (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && matches!(s[1], 0 | 0xdb8)),
             }
-            std::net::IpAddr::V6(v6) => {
-                let s = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xfe00) == 0xfc00
-                    || (s[0] & 0xffc0) == 0xfe80
-            }
-        };
+        }
+    }
+}
+
+/// Looks up names for `read_url`. A public name can point at a private address,
+/// so the address is checked here, and the connection uses exactly this one.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            Ok(only_public(found.collect())?)
+        })
+    }
+}
+
+fn only_public(
+    found: Vec<std::net::SocketAddr>,
+) -> std::result::Result<reqwest::dns::Addrs, PrivateAddress> {
+    if found.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err(PrivateAddress);
+    }
+    Ok(Box::new(found.into_iter()))
+}
+
+#[derive(Debug)]
+struct PrivateAddress;
+
+impl std::fmt::Display for PrivateAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("that address leads to a private network")
+    }
+}
+
+impl std::error::Error for PrivateAddress {}
+
+fn is_private_address_error(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(now) = cause {
+        if now.is::<PrivateAddress>() {
+            return true;
+        }
+        cause = now.source();
     }
     false
 }
@@ -138,11 +203,15 @@ pub async fn read_url(url: &str) -> Result<String> {
 
 pub async fn read_url_with_client(client: &reqwest::Client, url: &str) -> Result<String> {
     let parsed = validate_public_url(url)?;
-    let mut resp = client
-        .get(parsed.clone())
-        .send()
-        .await
-        .context("Could not reach that web page")?;
+    let mut resp = client.get(parsed.clone()).send().await.map_err(|error| {
+        if is_private_address_error(&error) {
+            anyhow::anyhow!(
+                "That page was not read, because its address leads to a private network."
+            )
+        } else {
+            anyhow::Error::new(error).context("Could not reach that web page")
+        }
+    })?;
     if resp.status().is_redirection() {
         bail!("That URL redirected to another address; ask to read the final public URL directly.");
     }
@@ -956,8 +1025,20 @@ mod tests {
             "http://[::1]/meta",
             "http://user:pass@example.com/",
             "http://mybox.local/status",
+            "http://localhost./admin",
+            "http://router/",
+            "http://box.example.ts.net/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:192.168.1.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://198.18.0.1/",
         ] {
             assert!(validate_public_url(bad).is_err(), "expected reject: {bad}");
+        }
+        for good in ["http://1.1.1.1/", "http://[2606:4700:4700::1111]/"] {
+            assert!(validate_public_url(good).is_ok(), "expected allow: {good}");
         }
         let clean = html_to_bounded_text(
             "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>Local AI</p></body></html>",
@@ -967,6 +1048,22 @@ mod tests {
         assert!(clean.contains("Local AI"));
         assert!(!clean.contains("alert(1)"));
         assert!(!clean.contains("color:red"));
+    }
+
+    #[tokio::test]
+    async fn a_name_that_leads_to_a_private_address_is_not_opened() {
+        // "localhost" stands in for a public name whose owner points it here.
+        let error = read_url_http_client()
+            .unwrap()
+            .get("http://localhost:9/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(is_private_address_error(&error), "{error:?}");
+
+        let at = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 0);
+        assert!(only_public(vec![at("1.1.1.1")]).is_ok());
+        assert!(only_public(vec![at("1.1.1.1"), at("192.168.1.1")]).is_err());
     }
 
     #[tokio::test]
