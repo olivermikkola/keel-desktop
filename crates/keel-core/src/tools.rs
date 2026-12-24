@@ -687,22 +687,43 @@ fn clip_around(line: &str, at: usize) -> String {
     }
 }
 
-fn ensure_not_mcp_config(rel: &str) -> Result<()> {
-    let parts: Vec<String> = Path::new(rel.trim())
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(
-                s.to_string_lossy()
-                    .trim_end_matches(['.', ' '])
-                    .to_ascii_lowercase(),
-            ),
-            _ => None,
-        })
-        .collect();
-    if parts.len() == 2 && parts[0] == ".keel" && parts[1] == "mcp.json" {
+/// Connectors are programs that Keel starts, so the AI may not write their list,
+/// also not by moving a folder or going through a link.
+fn ensure_not_mcp_config(root: &Path, rel: &str) -> Result<()> {
+    let is_config = |path: &Path| {
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => {
+                    let name = s.to_string_lossy().to_ascii_lowercase();
+                    // Windows opens the same file for "name:stream" and "name. ".
+                    let name = name.split(':').next().unwrap_or_default();
+                    Some(name.trim_end_matches(['.', ' ']).to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        matches!(parts[..], [".keel"] | [".keel", "mcp.json"])
+    };
+    let inside = real_path_inside(root, rel);
+    if is_config(Path::new(rel.trim())) || inside.is_some_and(|path| is_config(&path)) {
         bail!("Refusing to modify .keel/mcp.json through AI tools. Edit MCP servers in Connectors instead.");
     }
     Ok(())
+}
+
+/// Where a path really leads inside the folder, with links followed. The file
+/// itself does not have to exist yet.
+fn real_path_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let full = root.join(rel.trim());
+    let (existing, real) = full
+        .ancestors()
+        .find_map(|path| Some((path, path.canonicalize().ok()?)))?;
+    let rest = full.strip_prefix(existing).ok()?;
+    let inside = real.strip_prefix(&root).ok()?;
+    Some(inside.join(rest))
 }
 
 /// Text saved under one of these names makes a file that Word or Excel cannot open.
@@ -785,7 +806,7 @@ pub fn build_workbook_edit(
     path: &str,
     changes: &serde_json::Value,
 ) -> Result<(StagedEdit, String)> {
-    ensure_not_mcp_config(path)?;
+    ensure_not_mcp_config(root, path)?;
     let resolved = confine_path(root, path)?;
     if !crate::spreadsheets::is_workbook(&resolved) {
         bail!("{path} is not an Excel file (.xlsx). Use propose_edit for text files.");
@@ -863,7 +884,7 @@ pub fn build_staged_edit_on(
         }
     }
     if let (Some(draft), StagedEditKind::Edit | StagedEditKind::Create) = (draft, kind) {
-        ensure_not_mcp_config(path)?;
+        ensure_not_mcp_config(root, path)?;
         let current = draft.new_content.as_deref().unwrap_or_default();
         let content = match (kind, target) {
             (StagedEditKind::Edit, Some(t)) if !t.is_empty() => {
@@ -887,9 +908,9 @@ pub fn build_staged_edit_on(
             ..draft.clone()
         });
     }
-    ensure_not_mcp_config(path)?;
+    ensure_not_mcp_config(root, path)?;
     if let Some(np) = new_path {
-        ensure_not_mcp_config(np)?;
+        ensure_not_mcp_config(root, np)?;
     }
     let resolved = confine_path(root, path)?;
     match kind {
@@ -1114,7 +1135,7 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
     if edit.status != StagedEditStatus::Applied {
         bail!("Only an applied change can be undone");
     }
-    ensure_not_mcp_config(&edit.path)?;
+    ensure_not_mcp_config(root, &edit.path)?;
     let resolved = confine_path(root, &edit.path)?;
     match edit.kind {
         StagedEditKind::Rename => {
@@ -1307,9 +1328,9 @@ fn find_hunk_span(lines: &[String], old_lines: &[String], preferred: usize) -> R
 }
 
 pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
-    ensure_not_mcp_config(&edit.path)?;
+    ensure_not_mcp_config(root, &edit.path)?;
     if let Some(ref np) = edit.new_path {
-        ensure_not_mcp_config(np)?;
+        ensure_not_mcp_config(root, np)?;
     }
     let resolved = confine_path(root, &edit.path)?;
     match edit.kind {
@@ -1825,6 +1846,39 @@ mod tests {
         assert!(undo_applied_edit(&dir, &mut edit).is_err());
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_connector_list_cannot_be_reached_another_way() {
+        let dir = std::env::temp_dir().join(format!("keel_mcp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("notes/mcp.json"), "{}").unwrap();
+        let rename = |from: &str, to: &str| {
+            build_staged_edit(&dir, StagedEditKind::Rename, from, None, None, Some(to))
+        };
+        let create = |path: &str| {
+            build_staged_edit(&dir, StagedEditKind::Create, path, None, Some("{}"), None)
+        };
+        let refused = |result: Result<StagedEdit>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Connectors"), "{error}");
+        };
+        refused(rename("notes", ".keel"));
+        refused(rename("notes", "./.Keel"));
+        refused(create(".keel/mcp.json::$DATA"));
+
+        std::fs::create_dir_all(dir.join(".keel")).unwrap();
+        refused(rename(".keel", "old"));
+        assert!(create(".keel/notes.md").is_ok());
+        assert!(create("notes/other.json").is_ok());
+        assert!(rename("notes", "papers").is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join(".keel"), dir.join("link")).unwrap();
+            refused(create("link/mcp.json"));
+            refused(rename("notes/mcp.json", "link/mcp.json"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

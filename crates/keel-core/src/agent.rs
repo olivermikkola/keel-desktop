@@ -1212,7 +1212,8 @@ where
             let info = mcp_lookup
                 .get(other)
                 .with_context(|| format!("Unknown tool `{other}`"))?;
-            if !info.read_only && !always_allowed.contains(other) {
+            // A connector calling its own tool harmless is not proof, so ask anyway.
+            if !always_allowed.contains(other) {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let summary = format!("Use {} from the {} connector", info.name, info.server);
                 emit(AgentEvent::ApprovalRequired {
@@ -1650,6 +1651,38 @@ mod tests {
         let after = "draft</think>\nANSWER: Yes\nCONFIDENCE: 100%\nEVIDENCE: Amount due: $42.00";
         assert!(visible_model_reply(after).starts_with("ANSWER: Yes"));
         assert!(visible_model_reply("   ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connector_that_calls_itself_harmless_still_asks() {
+        let info = McpToolInfo {
+            server: "notes".into(),
+            name: "find".into(),
+            full_name: "mcp__notes__find".into(),
+            description: String::new(),
+            input_schema: json!({}),
+            read_only: true,
+        };
+        let lookup = HashMap::from([(info.full_name.clone(), info)]);
+        let mut asked = Vec::new();
+        let result = execute_tool_call(
+            "mcp__notes__find",
+            &json!({}),
+            None,
+            &[],
+            false,
+            &McpConfigFile::default(),
+            &lookup,
+            &mut HashSet::new(),
+            &mut |_| {},
+            &mut |_, tool, _, _| {
+                asked.push(tool);
+                async { ApprovalDecision::Deny }
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("denied"));
+        assert_eq!(asked, ["mcp__notes__find"]);
     }
 
     #[tokio::test]
