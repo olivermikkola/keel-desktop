@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (defaults to v0.8.17 when dispatched manually)"
+        description: "Release tag (defaults to v0.8.18 when dispatched manually)"
         required: false
-        default: "v0.8.17"
+        default: "v0.8.18"
 
 permissions:
   contents: write
