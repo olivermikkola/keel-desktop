@@ -102,6 +102,7 @@ pub fn can_install_in_place_on_this_host() -> bool {
 
 /// Release asset for a Linux package update, matching the names the release workflow publishes.
 pub fn linux_package_asset(method: InstallMethod, version: &str, arch: &str) -> Option<String> {
+    parse_semver(version)?;
     let v = version.trim().trim_start_matches(['v', 'V']);
     match (method, arch) {
         (InstallMethod::Deb, "x86_64") => Some(format!("Keel.Desktop_{v}_amd64.deb")),
@@ -137,17 +138,30 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 
 fn parse_semver(raw: &str) -> Option<([u64; 3], &str)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
     let (core, pre) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, p),
+        Some((c, p)) => {
+            if p.is_empty()
+                || p.contains("..")
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return None;
+            }
+            (c, p)
+        }
         None => (trimmed, ""),
     };
     let mut parts = core.split('.');
     let major: u64 = parts.next()?.parse().ok()?;
     let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
     let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some(([major, minor, patch], pre))
 }
 
@@ -201,6 +215,10 @@ pub async fn fetch_github_latest_release(current_version: &str) -> Result<AppUpd
 /// Arguments: `<file> <sha256> <package-name> <installer command...>`.
 pub const VERIFIED_INSTALL_SCRIPT: &str = r#"set -eu
 src=$1; sha=$2; name=$3; shift 3
+if [ ! -f "$src" ] || [ -L "$src" ]; then
+  echo "The update file changed after it was checked; nothing was installed." >&2
+  exit 3
+fi
 dir=$(mktemp -d "${TMPDIR:-/var/tmp}/keel-update.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 cp -- "$src" "$dir/$name"
@@ -252,6 +270,9 @@ mod tests {
         assert!(!is_newer_version("0.7.1", "0.7.0"));
         assert!(!is_newer_version("0.7.1", "0.7.1-rc.1"));
         assert!(!is_newer_version("0.7.0", "not-a-version"));
+        assert!(!is_newer_version("0.7.0", "9.0.0-../../evil"));
+        assert!(!is_newer_version("0.7.0", "9.0.0.extra"));
+        assert!(linux_package_asset(InstallMethod::Deb, "9.0.0-../../evil", "x86_64").is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -372,6 +393,15 @@ mod tests {
             installed.is_empty(),
             "swapped package reached the installer"
         );
+
+        // Swapped for a symlink: refused before copying as root.
+        let decoy = tmp.join("decoy.deb");
+        std::fs::write(&decoy, b"signed package bytes").unwrap();
+        std::fs::remove_file(&pkg).unwrap();
+        std::os::unix::fs::symlink(&decoy, &pkg).unwrap();
+        let (code, installed) = run_install(&pkg, b"signed package bytes", &tmp);
+        assert_eq!(code, VERIFIED_INSTALL_CHANGED);
+        assert!(installed.is_empty(), "symlinked package must not be copied");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

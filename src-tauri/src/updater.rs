@@ -217,6 +217,9 @@ async fn install_linux_package_update(
         .await
         .map_err(|e| e.to_string())?;
 
+    const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+    const INITIAL_CAPACITY_CAP: usize = 16 * 1024 * 1024;
+
     let mut resp = client
         .get(release_asset_url(&version, &asset))
         .send()
@@ -224,12 +227,27 @@ async fn install_linux_package_update(
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Could not download the update: {e}"))?;
     let total = resp.content_length();
-    let mut data: Vec<u8> = Vec::with_capacity(total.unwrap_or(0) as usize);
+    if total.is_some_and(|len| len > MAX_UPDATE_BYTES) {
+        return Err(
+            "The downloaded update is larger than expected, so it was not installed.".to_string(),
+        );
+    }
+    let initial_cap = total
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(INITIAL_CAPACITY_CAP))
+        .unwrap_or(0);
+    let mut data: Vec<u8> = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .chunk()
         .await
         .map_err(|e| format!("Download interrupted: {e}"))?
     {
+        if (data.len() as u64).saturating_add(chunk.len() as u64) > MAX_UPDATE_BYTES {
+            return Err(
+                "The downloaded update is larger than expected, so it was not installed."
+                    .to_string(),
+            );
+        }
         data.extend_from_slice(&chunk);
         let _ = app.emit(
             "keel://app-update-progress",
