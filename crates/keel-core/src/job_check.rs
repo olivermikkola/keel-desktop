@@ -160,28 +160,32 @@ pub fn folder_note(root: &Path) -> String {
     format!("\n\n(Keel's note. In the folder now: {list}. A name does not tell what is inside: search or open the files before you say what is in them or that something is not there. In small talk, leave this note out.)")
 }
 
-/// Files an answer talks about that are nowhere: not in the folder, and not in
-/// anything said before.
-pub fn made_up_files(answer: &str, request: &str, earlier: &str, root: &Path) -> Option<String> {
+/// For an answer about files when none was opened: what to tell the model. It
+/// may have made a file up, or say what is in one that it only knows by name.
+pub fn not_looked(answer: &str, request: &str, earlier: &str, root: &Path) -> Option<String> {
     let known = format!("{request}\n{earlier}").to_lowercase();
     let mut files = Vec::new();
     list(root, "", 0, &mut files);
-    // Past this many, a real file could be missing from the list.
-    if files.len() >= MAX_FILES {
-        return None;
-    }
     let answer = answer.to_lowercase();
-    let names = FILE_NAME.find_iter(&answer).filter(|found| {
-        let is_address =
-            answer[..found.start()].ends_with([':', '@']) || answer[found.end()..].starts_with('/');
-        !is_address
+    let made_up = FILE_NAME
+        .find_iter(&answer)
+        .filter(|found| {
+            let is_address = answer[..found.start()].ends_with([':', '@'])
+                || answer[found.end()..].starts_with('/');
+            !is_address
+        })
+        .map(|found| file_name(found.as_str()).to_string())
+        .filter(|name| !known.contains(name) && !files.iter().any(|f| f.ends_with(name)))
+        .collect();
+    // Past this many files, a real one could be missing from the list.
+    if let Some(names) = join(made_up).filter(|_| files.len() < MAX_FILES) {
+        return Some(format!("Keel checked: {names} is not in the folder, and you have not opened anything yet. Look in the folder with search_files or read_file, then write the whole answer again from what you find. The person has not seen your first answer, so do not mention it."));
+    }
+    let named = files.iter().any(|file| {
+        let name = file_name(file);
+        find_name(&answer, name).is_some() && !known.contains(name)
     });
-    let names = names.map(|found| file_name(found.as_str()).to_string());
-    join(
-        names
-            .filter(|name| !known.contains(name) && !files.iter().any(|f| f.ends_with(name)))
-            .collect(),
-    )
+    named.then(|| "Keel checked: you have not opened or searched any file yet, so you only know the names. If your answer says what is in the files, or that something is not there, look now with search_files and read_file (they also read pictures and scans), then write the whole answer again. If it only gives the names, repeat it. The person has not seen your first answer, so do not mention it.".to_string())
 }
 
 /// What this job opened or changed.
@@ -392,14 +396,15 @@ mod tests {
     }
 
     #[test]
-    fn notices_files_an_answer_made_up() {
+    fn notices_an_answer_about_files_nobody_opened() {
         let root = folder(&["Bill1.txt", "old/lease.pdf"]);
-        let check = |answer: &str| made_up_files(answer, "Compare with notes.txt", "", &root);
-        assert_eq!(
-            check("There are `operations.csv` and bill1.txt.").as_deref(),
-            Some("operations.csv")
-        );
-        assert_eq!(check("bill1.txt, lease.pdf and notes.txt"), None);
+        let check = |answer: &str| not_looked(answer, "Compare with notes.txt", "", &root);
+        let made_up = check("There are `operations.csv` and bill1.txt.").unwrap();
+        assert!(made_up.contains("operations.csv is not in the folder"));
+        let only_names = check("I checked **bill1.txt**: no receipt there.").unwrap();
+        assert!(only_names.contains("only know the names"));
+        assert_eq!(check("I will compare it with notes.txt."), None);
+        assert_eq!(check("Fine, thanks! How can I help?"), None);
         assert_eq!(check("See https://example.com/guide.html"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }

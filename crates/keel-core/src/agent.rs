@@ -719,20 +719,23 @@ where
                 ),
                 _ => Vec::new(),
             };
-            let made_up = match &checked_folder {
-                Some(root) if tool_logs.is_empty() && !asked_to_fix && step + 1 < steps => {
-                    crate::job_check::made_up_files(&final_content, &latest_request, &earlier, root)
+            let unseen = match &checked_folder {
+                Some(root) if tool_logs.is_empty() => {
+                    crate::job_check::not_looked(&final_content, &latest_request, &earlier, root)
                 }
                 _ => None,
             };
-            if let Some(names) = made_up {
-                asked_to_fix = true;
-                messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
-                messages.push(ChatTurnMessage::text(
-                    "user",
-                    format!("Keel checked: {names} is not in the folder, and you have not opened anything yet. Look in the folder with search_files or read_file, then write the whole answer again from what you find."),
-                ));
-                continue;
+            if let Some(note) = unseen {
+                if !asked_to_fix && step + 1 < steps {
+                    asked_to_fix = true;
+                    messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
+                    messages.push(ChatTurnMessage::text("user", note));
+                    continue;
+                }
+                final_content = format!(
+                    "{}\n\n*Keel: no file was opened for this answer, so what it says about them may be wrong.*",
+                    close_code_block(&final_content)
+                );
             }
             if !problems.is_empty() && !asked_to_fix && step + 1 < steps {
                 asked_to_fix = true;

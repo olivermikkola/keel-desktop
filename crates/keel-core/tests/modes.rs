@@ -392,3 +392,47 @@ async fn work_tells_the_model_what_is_in_the_folder_and_sends_made_up_files_back
     assert_eq!(outcome.content, "It costs 186,30 (offer.txt).");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn an_answer_about_files_nobody_opened_says_so() {
+    let root = std::env::temp_dir().join(format!("keel_folder_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("offer.txt"), "Filter change 186,30").unwrap();
+    let (endpoint, server) = support::server(vec![
+        completion(json!({"content":"I checked offer.txt: no filter there."})),
+        completion(json!({"content":"No, offer.txt has no filter."})),
+    ])
+    .await;
+    let outcome = run_agent_turn(
+        TurnParams {
+            base_url: endpoint,
+            model_name: "test".into(),
+            context_size: 8192,
+            app_preset: AppPreset::General,
+            custom_instructions: String::new(),
+            workspace_root: Some(root.clone()),
+            auto_apply_edits: false,
+            enable_thinking: false,
+            history: vec![ChatTurnMessage::text("user", "What does the filter cost?")],
+            waiting_edits: vec![],
+            mcp_config: McpConfigFile::default(),
+            mcp_tools: vec![],
+            max_steps: 5,
+            api_key: None,
+            accounts: Default::default(),
+            allow_commands: false,
+        },
+        &mut HashSet::new(),
+        |_| {},
+        |_, _, _, _| async { ApprovalDecision::Deny },
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[1]["messages"]
+        .to_string()
+        .contains("only know the names"));
+    assert!(outcome.content.starts_with("No, offer.txt has no filter."));
+    assert!(outcome.content.contains("no file was opened"));
+    std::fs::remove_dir_all(root).unwrap();
+}
