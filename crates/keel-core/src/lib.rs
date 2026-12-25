@@ -15,6 +15,7 @@ pub mod gmail;
 pub mod guard;
 pub mod hardware;
 pub mod harnesses;
+pub mod job_check;
 pub mod mcp;
 pub mod mobile_host;
 pub mod model_check;
