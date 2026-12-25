@@ -2832,6 +2832,20 @@ mod windows_folder_tests {
             out.contains("total 84.20") && out.contains("\"a b\""),
             "{out}"
         );
+        for (line, answer) in [
+            ("echo \"a & b\"", "\"a & b\""),
+            ("echo 50% wow! & echo next", "50% wow!"),
+            ("echo x>made.txt & dir /b", "made.txt"),
+            (
+                "if exist \"my file.txt\" (echo there) else (echo gone)",
+                "there",
+            ),
+            ("echo %OS%", "Windows_NT"),
+        ] {
+            let out = run_shell_command(&dir, line).await.unwrap();
+            assert!(out.contains(answer), "{line}: {out}");
+        }
+        assert!(dir.join("made.txt").is_file());
         let out = run_shell_command(&dir, "exit 3").await.unwrap();
         assert!(out.contains("exit code: 3"), "{out}");
         std::fs::remove_dir_all(dir).unwrap();

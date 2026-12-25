@@ -75,14 +75,21 @@ pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
     command
 }
 
-/// A line for the Windows command prompt, passed on as it is written. The usual
-/// `args` would put a backslash before each quote, which `cmd` does not read.
-/// `chcp 65001` makes `cmd` answer in UTF-8, so names with ä and ö stay whole.
+/// A line for the Windows command prompt, which reads it as it is written. The
+/// usual `args` would put a backslash before each quote, and `cmd` does not
+/// read those.
+///
+/// The first `cmd` switches to UTF-8 and starts a second one: `cmd` keeps the
+/// character set it started with, and names with ä and ö came back broken. The
+/// line travels in a variable that is filled in after the first `cmd` has read
+/// its own line (`/V:ON`), so quotes and `&` reach the second one untouched.
 #[cfg(windows)]
 pub fn cmd_line(line: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut command = std_command("cmd");
-    command.raw_arg(format!("/S /C \"chcp 65001>nul&{line}\""));
+    command
+        .env("KEEL_COMMAND_LINE", line)
+        .raw_arg(r#"/V:ON /S /C "chcp 65001>nul&cmd /V:OFF /S /C "!KEEL_COMMAND_LINE!"""#);
     command
 }
 
