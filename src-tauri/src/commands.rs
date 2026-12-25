@@ -2377,7 +2377,13 @@ pub async fn send_message(
         .insert(allowance_key, final_allowed.clone());
     state.approvals.lock().await.clear();
     session = final_session;
-    session.remember_allowances(&final_allowed);
+    // Never persist blanket shell approval across app restarts.
+    let persisted_allowed: HashSet<String> = final_allowed
+        .iter()
+        .filter(|tool| !matches!(tool.as_str(), "run_shell" | "shell"))
+        .cloned()
+        .collect();
+    session.remember_allowances(&persisted_allowed);
     session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
 
@@ -2516,13 +2522,16 @@ async fn stream_keel_cli(
     };
     *state.active_cli_stop.lock().await = None;
     state.approvals.lock().await.clear();
-    let allowed_now = state
+    let allowed_now: HashSet<String> = state
         .always_allowed
         .lock()
         .await
         .get(&allowance_key)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|tool| !matches!(tool.as_str(), "run_shell" | "shell"))
+        .collect();
     recorder.session.remember_allowances(&allowed_now);
     if let Some(error) = recording_error {
         recorder.fail(&format!("Could not save part of this reply: {error}"))
@@ -2750,6 +2759,7 @@ pub async fn clear_chat_allowances(
         .lock()
         .await
         .retain(|key, _| !key.starts_with(&prefix));
+    state.keelbot.clear_thread_allowances(&session_id);
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     Ok(session)
 }

@@ -187,6 +187,17 @@ pub fn confine_path(root: &Path, rel: &str) -> Result<PathBuf> {
             if !canonical.starts_with(&canonical_root) {
                 bail!("Symlink escapes workspace: {trimmed}");
             }
+            if let Ok(rel_canon) = canonical.strip_prefix(&canonical_root) {
+                if rel_canon.components().any(|c| match c {
+                    Component::Normal(p) => p
+                        .to_string_lossy()
+                        .trim_end_matches(['.', ' '])
+                        .eq_ignore_ascii_case(".git"),
+                    _ => false,
+                }) {
+                    bail!("Refusing to modify internal .git metadata");
+                }
+            }
             break;
         }
     }
@@ -494,14 +505,16 @@ pub fn search_workspace_files_in(
         Some(s) if !s.trim().is_empty() && s.trim() != "." => confine_path(&canon_root, s)?,
         _ => canon_root.clone(),
     };
-    let build = |any_case: bool| {
-        let build = |text: &str| RegexBuilder::new(text).case_insensitive(any_case).build();
-        build(pattern).unwrap_or_else(|_| build(&regex::escape(pattern)).expect("escaped regex"))
+    let build = |any_case: bool| -> Result<Regex> {
+        let make = |text: &str| RegexBuilder::new(text).case_insensitive(any_case).build();
+        make(pattern)
+            .or_else(|_| make(&regex::escape(pattern)))
+            .context("Search pattern is too large to compile")
     };
     let mut search = Search {
         root: &canon_root,
-        exact: build(false),
-        any_case: build(true),
+        exact: build(false)?,
+        any_case: build(true)?,
         matches: Vec::new(),
         other_case: Vec::new(),
         named: Vec::new(),
@@ -793,7 +806,7 @@ fn clip_around(line: &str, at: usize) -> String {
 
 /// Connectors are programs that Keel starts, so the AI may not write their list,
 /// also not by moving a folder or going through a link.
-fn ensure_not_mcp_config(root: &Path, rel: &str) -> Result<()> {
+pub(crate) fn ensure_not_mcp_config(root: &Path, rel: &str) -> Result<()> {
     let is_config = |path: &Path| {
         let parts: Vec<String> = path
             .components()
@@ -1733,17 +1746,7 @@ fn compute_diff(path: &str, old: Option<&str>, new: Option<&str>) -> (String, us
 }
 
 pub fn is_destructive_shell_command(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_ascii_lowercase();
-    if lower.contains("rm -rf /") || lower.contains("rm -rf ~") {
-        return Some("Removes root or home directory");
-    }
-    if lower.contains("mkfs") || lower.contains("dd if=") {
-        return Some("Raw disk write command");
-    }
-    if lower.contains(":(){") {
-        return Some("Fork bomb pattern");
-    }
-    None
+    crate::guard::is_destructive_command(cmd)
 }
 
 async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
@@ -2768,5 +2771,22 @@ mod tests {
         );
         assert!(renamed.unwrap_err().to_string().contains("a Word file"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_path_blocks_symlinks_into_git_metadata() {
+        let dir = std::env::temp_dir().join(format!("keel_git_link_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".git/hooks"), dir.join("hooks_link")).unwrap();
+        let err = confine_path(&dir, "hooks_link/pre-commit").unwrap_err();
+        assert!(err.to_string().contains(".git"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shell_guard_matches_guard_module() {
+        assert!(is_destructive_shell_command("rm -rf /").is_some());
+        assert!(is_destructive_shell_command("rm -rf /tmp/build").is_none());
     }
 }

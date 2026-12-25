@@ -536,6 +536,9 @@ pub async fn invoke_mcp_tool(
         .mcp_servers
         .get(server_name)
         .with_context(|| format!("Unknown MCP server: {server_name}"))?;
+    if !server.enabled {
+        bail!("MCP server `{server_name}` is disabled");
+    }
     let mut session = McpSession::spawn(server, workspace).await?;
     let result = session.call_tool(tool_name, arguments).await;
     session.close().await;
@@ -669,5 +672,23 @@ mod tests {
         let out = format_tool_call_result("read_big", &ok_val).unwrap();
         assert!(out.contains("MCP tool output truncated"));
         assert!(out.len() < MAX_MCP_TOOL_OUTPUT_CHARS + 200);
+    }
+
+    #[tokio::test]
+    async fn invoke_mcp_tool_refuses_disabled_server() {
+        let mut cfg = McpConfigFile::default();
+        cfg.mcp_servers.insert(
+            "off".to_string(),
+            McpServerConfig {
+                command: "echo".to_string(),
+                args: vec!["should-not-run".to_string()],
+                env: HashMap::new(),
+                enabled: false,
+            },
+        );
+        let err = invoke_mcp_tool(&cfg, None, "off", "ping", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
     }
 }

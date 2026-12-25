@@ -45,10 +45,18 @@ pub fn code_execution_boundary_for(
     has_keel_cli: bool,
 ) -> CodeExecutionBoundary {
     match os {
-        "linux" => CodeExecutionBoundary {
+        "linux" if has_keel_cli => CodeExecutionBoundary {
             can_run_commands: true,
             sandbox: "landlock".into(),
             notice: None,
+        },
+        "linux" => CodeExecutionBoundary {
+            can_run_commands: true,
+            sandbox: "none".into(),
+            notice: Some(
+                "Built-in shell commands on Linux need your approval and are not OS-sandboxed. Install the Keel CLI for Landlock confinement."
+                    .into(),
+            ),
         },
         "macos" if has_sandbox_exec && has_keel_cli => CodeExecutionBoundary {
             can_run_commands: true,
@@ -469,9 +477,11 @@ async fn reap_keel_cli_after_turn<T>(
 ) -> Result<Option<T>> {
     if send_sigint && !matches!(result, Ok(Some(_))) {
         #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            // The Child still owns this PID until wait or kill completes.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+        if let Some(pid) = child.id().and_then(|p| libc::pid_t::try_from(p).ok()) {
+            if pid > 0 {
+                // The Child still owns this PID until wait or kill completes.
+                unsafe { libc::kill(pid, libc::SIGINT) };
+            }
         }
     }
     drop(stdin);
@@ -1686,7 +1696,12 @@ where
             Some("session/request_permission") => {
                 let request_id = message["id"].clone();
                 let call = &message["params"]["toolCall"];
-                let tool = call["title"].as_str().unwrap_or("tool").to_string();
+                let tool = call["toolCallId"]
+                    .as_str()
+                    .and_then(|call_id| tools.get(call_id))
+                    .cloned()
+                    .or_else(|| call["title"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "tool".to_string());
                 let arguments = call.get("rawInput").cloned().unwrap_or(Value::Null);
                 let summary = approval_summary(&tool, &arguments);
                 let id = request_id
@@ -1978,6 +1993,15 @@ pub async fn run_external_harness(
     model: Option<&str>,
 ) -> Result<String> {
     let workspace = crate::tools::validate_workspace_root(workspace)?;
+    let boundary = code_execution_boundary();
+    if !boundary.can_run_commands {
+        bail!(
+            "{}",
+            boundary.notice.unwrap_or_else(|| {
+                "External coding harnesses are disabled on this platform without command confinement.".into()
+            })
+        );
+    }
     // Keel CLI must use run_keel_cli_turn (streaming JSON + approvals), never this one-shot path.
     let _ = (base_url, model);
     let mut cmd = match harness_id {
@@ -2125,9 +2149,18 @@ mod tests {
         assert_eq!(mac_verified.sandbox, "seatbelt");
         assert!(mac_verified.notice.is_none());
 
-        let linux = code_execution_boundary_for("linux", false, false);
-        assert!(linux.can_run_commands);
-        assert_eq!(linux.sandbox, "landlock");
+        let linux_no_cli = code_execution_boundary_for("linux", false, false);
+        assert!(linux_no_cli.can_run_commands);
+        assert_eq!(linux_no_cli.sandbox, "none");
+        assert!(linux_no_cli
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("not OS-sandboxed")));
+
+        let linux_cli = code_execution_boundary_for("linux", false, true);
+        assert!(linux_cli.can_run_commands);
+        assert_eq!(linux_cli.sandbox, "landlock");
+        assert!(linux_cli.notice.is_none());
     }
 
     #[test]

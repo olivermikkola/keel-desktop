@@ -2173,6 +2173,14 @@ impl MobileHostRuntime {
         })
     }
 
+    /// Clears in-memory per-thread "allow for this chat" permissions (called
+    /// when the user forgets chat allowances from Desktop).
+    pub fn clear_thread_allowances(&self, thread_id: &str) {
+        if let Some(state) = self.lock_turns().get_mut(thread_id) {
+            state.always_allowed.clear();
+        }
+    }
+
     pub async fn cancel_thread(&self, thread_id: &str) -> bool {
         let schedule_run_id = {
             let mut guard = self.lock_turns();

@@ -478,12 +478,14 @@ impl WaitClock {
     pub async fn time<T>(self, answer: impl std::future::Future<Output = T>) -> T {
         let asked = Instant::now();
         let result = answer.await;
-        *self.0.lock().unwrap() += asked.elapsed();
+        let mut total = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *total = total.saturating_add(asked.elapsed());
         result
     }
 
     pub fn worked_since(&self, start: Instant) -> Duration {
-        start.elapsed().saturating_sub(*self.0.lock().unwrap())
+        let waited = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        start.elapsed().saturating_sub(waited)
     }
 }
 
@@ -1315,10 +1317,45 @@ where
                 .get("path")
                 .and_then(|v| v.as_str())
                 .context("Missing `path`")?;
+            crate::tools::ensure_not_mcp_config(root, path)?;
+            if let Some(stem) = path
+                .trim()
+                .strip_suffix(".mp4")
+                .or_else(|| path.trim().strip_suffix(".MP4"))
+            {
+                crate::tools::ensure_not_mcp_config(root, &format!("{stem}.json"))?;
+                crate::tools::ensure_not_mcp_config(root, &format!("{stem}.storyboard.md"))?;
+            }
             let scenes = args
                 .get("scenes")
                 .and_then(|v| v.as_str())
                 .context("Missing `scenes`")?;
+            if !always_allowed.contains("create_short_video") {
+                let req_id = uuid::Uuid::new_v4().to_string();
+                let summary = format!("Render short video to `{path}`");
+                emit(AgentEvent::ApprovalRequired {
+                    id: req_id.clone(),
+                    tool: "create_short_video".to_string(),
+                    summary: summary.clone(),
+                    arguments: args.clone(),
+                });
+                match ask_approval(
+                    req_id,
+                    "create_short_video".to_string(),
+                    summary,
+                    args.clone(),
+                )
+                .await
+                {
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::AllowAlways => {
+                        always_allowed.insert("create_short_video".to_string());
+                    }
+                    ApprovalDecision::Deny => {
+                        bail!("User denied rendering short video `{path}`");
+                    }
+                }
+            }
             let req = crate::video::VideoRequest {
                 path: path.to_string(),
                 scenes: scenes.to_string(),
@@ -2402,5 +2439,54 @@ mod tests {
         for tool in ["read_file", "run_sql", "propose_edit", "create_file"] {
             assert!(offered.contains(&tool), "{tool} missing from {offered:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_short_video_blocks_mcp_sidecar_and_requires_approval() {
+        let dir = std::env::temp_dir().join(format!("keel_vid_gate_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut allowed = HashSet::new();
+        let mut asked = false;
+        let mcp_err = execute_tool_call(
+            "create_short_video",
+            &json!({ "path": ".keel/mcp.mp4", "scenes": "image: a.png\nsay: hi" }),
+            Some(&dir),
+            &[],
+            false,
+            &McpConfigFile::default(),
+            &HashMap::new(),
+            &mut allowed,
+            &mut |_| {},
+            &mut |_, _, _, _| {
+                asked = true;
+                async { ApprovalDecision::AllowOnce }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(mcp_err.to_string().contains(".keel/mcp.json"), "{mcp_err}");
+        assert!(!asked, "must reject .keel/mcp.json before asking approval");
+
+        let denied = execute_tool_call(
+            "create_short_video",
+            &json!({ "path": "demo.mp4", "scenes": "image: a.png\nsay: hi" }),
+            Some(&dir),
+            &[],
+            false,
+            &McpConfigFile::default(),
+            &HashMap::new(),
+            &mut allowed,
+            &mut |_| {},
+            &mut |_, tool, _, _| {
+                assert_eq!(tool, "create_short_video");
+                asked = true;
+                async { ApprovalDecision::Deny }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(asked);
+        assert!(denied.to_string().contains("User denied"), "{denied}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
