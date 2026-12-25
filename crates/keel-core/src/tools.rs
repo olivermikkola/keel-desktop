@@ -1778,7 +1778,37 @@ fn compute_diff(path: &str, old: Option<&str>, new: Option<&str>) -> (String, us
 }
 
 pub fn is_destructive_shell_command(cmd: &str) -> Option<&'static str> {
-    crate::guard::is_destructive_command(cmd)
+    if let Some(reason) = crate::guard::is_destructive_command(cmd) {
+        return Some(reason);
+    }
+    // Work happens in the open folder with relative paths, so forced removal by a full
+    // or home path is refused, except in the temporary folders.
+    let lower = cmd.to_ascii_lowercase();
+    for flags in ["rm -rf ", "rm -fr "] {
+        for (at, _) in lower.match_indices(flags) {
+            let targets = lower[at + flags.len()..]
+                .split([';', '&', '|', '\n'])
+                .next()
+                .unwrap_or("");
+            for target in targets.split_whitespace() {
+                let target = target.trim_matches(['"', '\'']);
+                let temporary = ["/tmp/", "/var/tmp/"]
+                    .iter()
+                    .any(|dir| target.len() > dir.len() && target.starts_with(dir))
+                    && !target.contains("..");
+                let outside = target.starts_with(['/', '~'])
+                    || target.starts_with("$home")
+                    || target.starts_with("${home");
+                if outside && !temporary {
+                    return Some("Removes a folder outside the open one");
+                }
+            }
+        }
+    }
+    if lower.contains("dd if=") {
+        return Some("Raw disk write command");
+    }
+    None
 }
 
 async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
@@ -2819,6 +2849,24 @@ mod tests {
     fn shell_guard_matches_guard_module() {
         assert!(is_destructive_shell_command("rm -rf /").is_some());
         assert!(is_destructive_shell_command("rm -rf /tmp/build").is_none());
+        for refused in [
+            "rm -rf ~/Documents",
+            "rm -rf /home/someone",
+            "rm -fr \"$HOME/Pictures\"",
+            "rm -rf build /srv/data",
+            "rm -rf /tmp/../home/someone",
+            "cd /tmp && rm -rf /opt/app",
+            "dd if=image.iso of=/dev/sdb",
+        ] {
+            assert!(is_destructive_shell_command(refused).is_some(), "{refused}");
+        }
+        for fine in [
+            "rm -rf build dist",
+            "rm -rf ./target; ls /home",
+            "rm -rf /var/tmp/x",
+        ] {
+            assert!(is_destructive_shell_command(fine).is_none(), "{fine}");
+        }
     }
 }
 

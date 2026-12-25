@@ -351,8 +351,9 @@ pub struct ScheduleInput {
     pub allow_web: bool,
     #[serde(default)]
     pub accounts: Vec<Account>,
-    #[serde(default = "default_true")]
-    pub allow_commands: bool,
+    /// `None` leaves a changed job as it was. A new one may propose commands.
+    #[serde(default)]
+    pub allow_commands: Option<bool>,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default)]
@@ -2507,7 +2508,7 @@ impl MobileHostRuntime {
             days: input.days,
             allow_web: input.allow_web,
             accounts: input.accounts,
-            allow_commands: input.allow_commands,
+            allow_commands: input.allow_commands.unwrap_or(true),
             repeat: input.repeat,
             enabled: true,
             watch_path: input.watch_path,
@@ -2580,7 +2581,9 @@ impl MobileHostRuntime {
             schedule.days = input.days;
             schedule.allow_web = input.allow_web;
             schedule.accounts = input.accounts;
-            schedule.allow_commands = input.allow_commands;
+            if let Some(allowed) = input.allow_commands {
+                schedule.allow_commands = allowed;
+            }
             schedule.repeat = input.repeat;
             schedule.watch_path = input.watch_path;
             schedule.next_run_at = match input.next_run_at {
@@ -3556,7 +3559,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 // computer only; commands follow this phone's permission.
                 allow_web: false,
                 accounts: Vec::new(),
-                allow_commands: rt.may_run_commands(&phone.id),
+                allow_commands: Some(rt.may_run_commands(&phone.id)),
                 repeat: payload
                     .get("repeat")
                     .and_then(Value::as_bool)
@@ -5987,6 +5990,18 @@ mod tests {
         assert_eq!(sched_resp.status(), 201);
         let sched: HostSchedule = sched_resp.json().await.unwrap();
         assert!(!sched.allow_commands);
+        // The form at the computer does not send the permission, so changing the job keeps it.
+        let change: ScheduleInput = serde_json::from_value(json!({
+            "name": "Code check, evening",
+            "prompt": "Run tests",
+            "app_preset": "code",
+            "workspace_path": work.display().to_string(),
+            "interval_minutes": 60
+        }))
+        .unwrap();
+        let changed = host.update_schedule(&sched.id, change).await.unwrap();
+        assert_eq!(changed.name, "Code check, evening");
+        assert!(!changed.allow_commands);
 
         // 2. Phone cannot post into a desktop-created sealed accounts chat.
         let sealed = host
