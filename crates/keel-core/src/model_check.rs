@@ -387,18 +387,35 @@ fn checks_path(data: &Path) -> std::path::PathBuf {
 }
 
 pub fn load_checks(data: &Path) -> BTreeMap<String, ModelCheckReport> {
-    let raw = std::fs::read_to_string(checks_path(data)).unwrap_or_default();
-    serde_json::from_str(&raw).unwrap_or_default()
+    let path = checks_path(data);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) => {
+            eprintln!("Could not read model-checks.json: {err}");
+            return BTreeMap::new();
+        }
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|err| {
+        eprintln!("model-checks.json is unreadable ({err}); keeping a backup.");
+        let _ = std::fs::copy(&path, data.join("model-checks.unreadable.json"));
+        BTreeMap::new()
+    })
 }
 
 pub fn save_report(data: &Path, report: &ModelCheckReport) -> Result<()> {
-    let mut book = load_checks(data);
+    let path = checks_path(data);
+    let mut book: BTreeMap<String, ModelCheckReport> = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+            eprintln!("model-checks.json is unreadable ({err}); keeping a backup.");
+            let _ = std::fs::copy(&path, data.join("model-checks.unreadable.json"));
+            BTreeMap::new()
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(err) => return Err(err).context("Could not read model-checks.json before updating"),
+    };
     book.insert(report.model_id.clone(), report.clone());
-    if let Some(parent) = checks_path(data).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let raw = serde_json::to_string_pretty(&book)?;
-    std::fs::write(checks_path(data), raw)?;
+    crate::projects::write_json(&path, &book)?;
     Ok(())
 }
 
@@ -576,5 +593,28 @@ mod tests {
             extract_tokens_per_second(&empty, Duration::from_secs(2)),
             None
         );
+    }
+
+    #[test]
+    fn save_report_backs_up_corrupt_json_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("keel_mcheck_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model-checks.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+
+        let report = finish_report(
+            "bonsai-4b",
+            passing_items(),
+            Duration::from_secs(12),
+            Some(30.0),
+        );
+        save_report(&dir, &report).unwrap();
+
+        let backup = dir.join("model-checks.unreadable.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{not valid json");
+        let loaded = load_checks(&dir);
+        assert!(loaded.get("bonsai-4b").is_some_and(|r| r.passed));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -185,10 +185,23 @@ pub fn save_workspace_mcp_config(workspace: &Path, cfg: &McpConfigFile) -> Resul
 }
 
 fn write_mcp_file_atomic(path: &Path, cfg: &McpConfigFile) -> Result<()> {
+    use std::io::Write;
     let body = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)?;
+    let saved = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    saved?;
     Ok(())
 }
 

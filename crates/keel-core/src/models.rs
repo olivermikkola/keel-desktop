@@ -820,6 +820,7 @@ where
     }
 
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
 
     let actual_hex = hex::encode(hasher.finalize());
