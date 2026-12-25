@@ -415,7 +415,7 @@ impl Document {
                     let value = || attribute(&tag, "w:val").unwrap_or_default();
                     match name {
                         b"w:body" => body_start = end,
-                        b"w:tbl" => {
+                        b"w:tbl" if !empty => {
                             table_depth += 1;
                             if table_depth == 1 && open.is_empty() {
                                 tables.push((start, end));
@@ -1709,5 +1709,16 @@ mod tests {
         let text = to_text(&made).unwrap().replace("Two", "Two\n- Three");
         assert_eq!(edit(&made, &text).unwrap().text, text);
         assert!(create_document(" \n").is_err());
+    }
+
+    #[test]
+    fn self_closing_table_tag_does_not_underflow_on_following_row() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:tbl/></w:p><w:tr><w:tc><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:tc></w:tr></w:body>
+</w:document>"#;
+        let doc = Document::parse(xml.to_string(), Styles::read(None, None).unwrap()).unwrap();
+        assert!(doc.tables.is_empty());
+        assert!(!doc.blocks.is_empty());
     }
 }

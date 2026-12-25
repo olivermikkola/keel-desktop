@@ -919,6 +919,7 @@ fn add_sheet(bytes: &[u8], name: &str, widths: &[usize], heading: bool) -> Resul
     {
         bail!("Excel does not accept {name} as a sheet name. It can have 31 letters and none of [ ] : * ? / \\");
     }
+    crate::spreadsheets::check_unpacked_size(bytes)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut package = Package::open(&mut archive)?;
     if package
@@ -1228,11 +1229,14 @@ fn parse_insert(sheets: &[Sheet], item: &serde_json::Value) -> Result<Shape> {
         value.as_u64().or(text).map(|n| n as usize)
     };
     let row = number("row")
-        .filter(|&row| row > 0)
-        .context("`insert_rows` needs a `row`: the new rows go above it")?;
+        .filter(|&row| row > 0 && row <= LAST_ROW + 1)
+        .context("`insert_rows` needs a `row` between 1 and Excel's last row")?;
     let count = number("count").unwrap_or(1);
     if !(1..=MAX_NEW_ROWS).contains(&count) {
         bail!("Insert between 1 and {MAX_NEW_ROWS} rows at a time");
+    }
+    if row.saturating_add(count) > LAST_ROW + 2 {
+        bail!("That would push rows past Excel's last row");
     }
     let sheet = match item.get("sheet").and_then(|v| v.as_str()) {
         Some(name) => find_sheet(sheets, name)?,
@@ -1756,5 +1760,16 @@ mod tests {
             own.contains("<c r=\"C3\"><f>A3&amp;&quot;x&quot;</f>"),
             "{own}"
         );
+    }
+
+    #[test]
+    fn parse_insert_rejects_out_of_range_row_numbers() {
+        let made = crate::workbook_edit::create_workbook("a,b\n1,2\n").unwrap();
+        let sheets = read_stored(&made.bytes).unwrap();
+        let huge = serde_json::json!({ "sheet": sheets[0].name, "row": u64::MAX, "count": 1 });
+        assert!(parse_insert(&sheets, &huge).is_err());
+        let past_end =
+            serde_json::json!({ "sheet": sheets[0].name, "row": LAST_ROW + 2, "count": 1 });
+        assert!(parse_insert(&sheets, &past_end).is_err());
     }
 }

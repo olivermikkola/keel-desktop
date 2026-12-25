@@ -11,6 +11,10 @@ const MAX_CSV_FILES: usize = 32;
 const MAX_CSV_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WORKBOOKS: usize = 32;
 const MAX_RESULT_ROWS: usize = 200;
+const MAX_RESULT_BYTES: usize = 256 * 1024;
+const SQLITE_MAX_LENGTH_BYTES: i32 = 4 * 1024 * 1024;
+const SQLITE_MAX_EXPR_DEPTH: i32 = 100;
+const SQLITE_MAX_COMPOUND_SELECT: i32 = 50;
 const MAX_LISTED_TOTALS: usize = 5;
 const MAX_LISTED_TABLES: usize = 12;
 const MAX_FILES_TABLE_ROWS: usize = 2_000;
@@ -31,6 +35,18 @@ pub fn run_sql_in_workspace(workspace_root: Option<&Path>, query: &str) -> Resul
 
     let conn = Connection::open_in_memory()?;
     conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        SQLITE_MAX_LENGTH_BYTES,
+    );
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH,
+        SQLITE_MAX_EXPR_DEPTH,
+    );
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+        SQLITE_MAX_COMPOUND_SELECT,
+    );
 
     let mut mounted = Mounted::default();
     if let Some(root) = workspace_root {
@@ -84,23 +100,38 @@ fn execute_sql_inner(conn: &Connection, trimmed: &str, mounted: &[MountedTable])
     let mut rows_out = Vec::new();
     let mut rows = stmt.query([])?;
     let mut truncated = false;
+    let mut total_bytes = 0usize;
     while let Some(row) = rows.next()? {
-        if rows_out.len() >= MAX_RESULT_ROWS {
+        if rows_out.len() >= MAX_RESULT_ROWS || total_bytes >= MAX_RESULT_BYTES {
             truncated = true;
             break;
         }
         let mut vals = Vec::with_capacity(col_count);
         for i in 0..col_count {
-            let v = match row.get_ref(i)? {
+            let mut v = match row.get_ref(i)? {
                 ValueRef::Null => "NULL".to_string(),
                 ValueRef::Integer(n) => n.to_string(),
                 ValueRef::Real(f) => format!("{f}"),
                 ValueRef::Text(s) => String::from_utf8_lossy(s).to_string(),
                 ValueRef::Blob(b) => format!("<blob {} bytes>", b.len()),
             };
+            let remaining = MAX_RESULT_BYTES.saturating_sub(total_bytes);
+            if v.len() > remaining {
+                let mut cut = remaining;
+                while cut > 0 && !v.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                v.truncate(cut);
+                v.push('…');
+                truncated = true;
+            }
+            total_bytes = total_bytes.saturating_add(v.len());
             vals.push(v);
         }
         rows_out.push(vals);
+        if truncated {
+            break;
+        }
     }
 
     let mut out = String::new();
@@ -934,5 +965,21 @@ mod tests {
         assert!(out.contains("1 | 42.5"), "{out}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounds_large_sqlite_allocations_and_output_size() {
+        // Oversized blob/string exceeds SQLITE_LIMIT_LENGTH instead of OOMing.
+        assert!(run_sql_in_workspace(None, "SELECT zeroblob(50000000)").is_err());
+
+        // Large text output is truncated to MAX_RESULT_BYTES instead of growing unboundedly.
+        let out = run_sql_in_workspace(
+            None,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 200) \
+             SELECT hex(zeroblob(4096)) FROM r",
+        )
+        .unwrap();
+        assert!(out.len() <= MAX_RESULT_BYTES + 1024, "len={}", out.len());
+        assert!(out.contains("truncated"), "{out}");
     }
 }
