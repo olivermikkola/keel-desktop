@@ -534,6 +534,13 @@ where
         .map(|m| format!("{}\n", m.content))
         .collect();
     messages.extend(params.history);
+    // Local models often answer "there are no files", or make some up, without
+    // looking. The names go last, so the prompt before them stays the same.
+    if let (Some(root), Some(last)) = (&checked_folder, messages.last_mut()) {
+        if last.role == "user" {
+            last.content.push_str(&crate::job_check::folder_note(root));
+        }
+    }
 
     let mcp_schemas = if params.app_preset == AppPreset::Chat {
         Vec::new()
@@ -712,6 +719,21 @@ where
                 ),
                 _ => Vec::new(),
             };
+            let made_up = match &checked_folder {
+                Some(root) if tool_logs.is_empty() && !asked_to_fix && step + 1 < steps => {
+                    crate::job_check::made_up_files(&final_content, &latest_request, &earlier, root)
+                }
+                _ => None,
+            };
+            if let Some(names) = made_up {
+                asked_to_fix = true;
+                messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
+                messages.push(ChatTurnMessage::text(
+                    "user",
+                    format!("Keel checked: {names} is not in the folder, and you have not opened anything yet. Look in the folder with search_files or read_file, then write the whole answer again from what you find."),
+                ));
+                continue;
+            }
             if !problems.is_empty() && !asked_to_fix && step + 1 < steps {
                 asked_to_fix = true;
                 messages.push(ChatTurnMessage::text("assistant", final_content.clone()));

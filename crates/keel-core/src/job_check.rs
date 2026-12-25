@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 const MAX_FILES: usize = 3_000;
 const MAX_DEPTH: usize = 5;
 const MAX_NAMES: usize = 8;
+const NOTE_NAMES: usize = 40;
 
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("fixed pattern")
@@ -126,6 +127,61 @@ pub fn problems(
     }
     problems.extend(table_size(&request, edits));
     problems
+}
+
+/// The names in the folder, to stand after the newest message.
+pub fn folder_note(root: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A line break in a name would look like a message.
+            if name.starts_with(['.', '~']) || name.contains(char::is_control) {
+                return None;
+            }
+            let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if folder && is_ignored_dir_name(&name) {
+                return None;
+            }
+            Some(if folder { name + "/" } else { name })
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let more = names.len().saturating_sub(NOTE_NAMES);
+    names.truncate(NOTE_NAMES);
+    let list = match (names.is_empty(), more) {
+        (true, _) => "nothing yet".to_string(),
+        (_, 0) => names.join(", "),
+        _ => format!("{} and {more} more", names.join(", ")),
+    };
+    format!("\n\n(Keel's note. In the folder now: {list}. A name does not tell what is inside: search or open the files before you say what is in them or that something is not there. In small talk, leave this note out.)")
+}
+
+/// Files an answer talks about that are nowhere: not in the folder, and not in
+/// anything said before.
+pub fn made_up_files(answer: &str, request: &str, earlier: &str, root: &Path) -> Option<String> {
+    let known = format!("{request}\n{earlier}").to_lowercase();
+    let mut files = Vec::new();
+    list(root, "", 0, &mut files);
+    // Past this many, a real file could be missing from the list.
+    if files.len() >= MAX_FILES {
+        return None;
+    }
+    let answer = answer.to_lowercase();
+    let names = FILE_NAME.find_iter(&answer).filter(|found| {
+        let is_address =
+            answer[..found.start()].ends_with([':', '@']) || answer[found.end()..].starts_with('/');
+        !is_address
+    });
+    let names = names.map(|found| file_name(found.as_str()).to_string());
+    join(
+        names
+            .filter(|name| !known.contains(name) && !files.iter().any(|f| f.ends_with(name)))
+            .collect(),
+    )
 }
 
 /// What this job opened or changed.
@@ -317,6 +373,35 @@ mod tests {
             std::fs::write(path, "x").unwrap();
         }
         root
+    }
+
+    #[test]
+    fn the_folder_note_lists_what_is_there() {
+        let root = folder(&["bill.pdf", "old/a.txt", ".hidden", "node_modules/x.js"]);
+        assert!(folder_note(&root).contains("now: bill.pdf, old/. A name"));
+        for i in 0..45 {
+            std::fs::write(root.join(format!("n{i:02}.txt")), "x").unwrap();
+        }
+        assert!(folder_note(&root).contains("n38.txt and 7 more."));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(folder_note(&root).is_empty());
+        let empty = folder(&["x/y.txt"]).join("x");
+        std::fs::remove_file(empty.join("y.txt")).unwrap();
+        assert!(folder_note(&empty).contains("nothing yet"));
+        std::fs::remove_dir_all(empty.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn notices_files_an_answer_made_up() {
+        let root = folder(&["Bill1.txt", "old/lease.pdf"]);
+        let check = |answer: &str| made_up_files(answer, "Compare with notes.txt", "", &root);
+        assert_eq!(
+            check("There are `operations.csv` and bill1.txt.").as_deref(),
+            Some("operations.csv")
+        );
+        assert_eq!(check("bill1.txt, lease.pdf and notes.txt"), None);
+        assert_eq!(check("See https://example.com/guide.html"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

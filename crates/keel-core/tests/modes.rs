@@ -345,3 +345,50 @@ async fn edits_to_one_file_build_on_the_waiting_draft() {
     assert!(keel_core::tools::waiting_draft(&root, &second.staged_edits, "page.html").is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn work_tells_the_model_what_is_in_the_folder_and_sends_made_up_files_back() {
+    let root = std::env::temp_dir().join(format!("keel_folder_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("offer.txt"), "Filter change 186,30").unwrap();
+    let (endpoint, server) = support::server(vec![
+        completion(json!({"content":"The folder only has operations.csv."})),
+        completion(json!({"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"offer.txt\"}"}}]})),
+        completion(json!({"content":"It costs 186,30 (offer.txt)."})),
+    ])
+    .await;
+    let outcome = run_agent_turn(
+        TurnParams {
+            base_url: endpoint,
+            model_name: "test".into(),
+            context_size: 8192,
+            app_preset: AppPreset::General,
+            custom_instructions: String::new(),
+            workspace_root: Some(root.clone()),
+            auto_apply_edits: false,
+            enable_thinking: false,
+            history: vec![ChatTurnMessage::text("user", "What does the filter cost?")],
+            waiting_edits: vec![],
+            mcp_config: McpConfigFile::default(),
+            mcp_tools: vec![],
+            max_steps: 5,
+            api_key: None,
+            accounts: Default::default(),
+            allow_commands: false,
+        },
+        &mut HashSet::new(),
+        |_| {},
+        |_, _, _, _| async { ApprovalDecision::Deny },
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+    let last = |request: &serde_json::Value| {
+        let messages = request["messages"].as_array().unwrap();
+        messages.last().unwrap()["content"].to_string()
+    };
+    assert!(last(&requests[0]).contains("In the folder now: offer.txt."));
+    assert!(last(&requests[1]).contains("operations.csv is not in the folder"));
+    assert_eq!(outcome.content, "It costs 186,30 (offer.txt).");
+    std::fs::remove_dir_all(root).unwrap();
+}
