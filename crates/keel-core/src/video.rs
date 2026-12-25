@@ -1624,8 +1624,6 @@ pub async fn render_short_video(
         let clip_out = tmp_root.join(format!("scene_{idx:02}.mp4"));
 
         let mut cmd = crate::appimage::tokio_command(&ffmpeg);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // no console window
         cmd.arg("-y")
             .arg("-hide_banner")
             .arg("-loglevel")
@@ -1715,8 +1713,6 @@ pub async fn render_short_video(
     std::fs::write(&concat_list, list_body)?;
 
     let mut final_cmd = crate::appimage::tokio_command(&ffmpeg);
-    #[cfg(windows)]
-    final_cmd.creation_flags(0x0800_0000); // no console window
     final_cmd
         .arg("-y")
         .arg("-hide_banner")

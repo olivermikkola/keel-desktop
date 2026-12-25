@@ -49,9 +49,19 @@ pub fn user_library_path() -> Option<OsString> {
 
 /// Starts a program that is not part of the AppImage, with the user's own
 /// library path. Use this instead of `Command::new`.
+///
+/// On Windows the program gets no console window. Keel has none to share, so
+/// Windows would open a black one for every program, and closing the engine's
+/// window stops the AI.
 #[allow(clippy::disallowed_methods)]
 pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     match USER_LIBRARY_PATH.get() {
         Some(Some(own)) => command.env("LD_LIBRARY_PATH", own),
         Some(None) => command.env_remove("LD_LIBRARY_PATH"),
@@ -153,6 +163,34 @@ fn is_mount_component(component: std::path::Component<'_>) -> bool {
         .as_os_str()
         .to_str()
         .is_some_and(|part| part.starts_with(".mount_"))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    /// Asks a program started by Keel which console window it has.
+    fn console_window(mut command: std::process::Command) -> String {
+        let ask = "$t = Add-Type -PassThru -Name W -Namespace K -MemberDefinition \
+            '[DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetConsoleWindow();'; \
+            $t::GetConsoleWindow().ToInt64()";
+        // -EncodedCommand is UTF-16 in base64: no quoting to get wrong.
+        let utf16: Vec<u8> = ask.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, utf16);
+        let out = command
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn programs_start_without_a_console_window() {
+        assert_eq!(console_window(super::std_command("powershell")), "0");
+    }
 }
 
 #[cfg(all(test, unix))]
