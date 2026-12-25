@@ -241,7 +241,7 @@ fn draw_page(pdf: &hayro::hayro_syntax::Pdf, index: usize) -> Result<RgbImage> {
     );
     let (width, height) = (drawn.width().into(), drawn.height().into());
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for pixel in drawn.data_as_u8_slice().chunks_exact(4) {
+    for pixel in drawn.data_as_u8_slice().as_chunks::<4>().0 {
         rgb.extend_from_slice(&pixel[..3]);
     }
     RgbImage::from_raw(width, height, rgb).context("Could not draw this page")
