@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::spreadsheets::SHEET_HEADING;
 use crate::sql_sandbox::run_sql_in_workspace;
+use crate::word;
 use crate::workbook_edit::{self, CellChange};
 
 const DEFAULT_READ_BYTES: usize = 16 * 1024;
@@ -90,6 +91,9 @@ pub struct StagedEdit {
     /// SHA-256 of the file as this edit saved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_sha256: Option<String>,
+    /// What this edit replaced in a Word file, once it is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_undo: Option<word::Undo>,
     pub status: StagedEditStatus,
 }
 
@@ -336,10 +340,11 @@ pub fn read_workspace_file_or_draft(
     };
     let workbook = crate::spreadsheets::is_workbook(&path);
     // A workbook's draft is shown as the workbook it will become.
-    let draft_book = match draft {
+    let draft_text = match draft {
         Some(draft) if workbook => Some(crate::spreadsheets::to_text(
             &crate::spreadsheets::read_workbook(&workbook_bytes(root, draft)?.bytes)?,
         )),
+        Some(draft) if word::is_document(&path) => draft.new_content.clone(),
         _ => None,
     };
     let draft = draft.and_then(|edit| edit.new_content.as_deref());
@@ -359,7 +364,7 @@ pub fn read_workspace_file_or_draft(
         || crate::spreadsheets::is_other_spreadsheet(&path)
         || crate::documents::is_image_extension(extension)
     {
-        let (text, truncated) = match draft_book {
+        let (text, truncated) = match draft_text {
             Some(text) => (text, false),
             None => {
                 let document = crate::documents::import_document(&path)
@@ -750,11 +755,138 @@ fn ensure_text_file(rel: &str) -> Result<()> {
         .to_ascii_lowercase();
     let instead = match ext.as_str() {
         "xlsm" | "xls" | "xlsb" | "ods" => ".xlsx",
-        "docx" | "doc" | "odt" | "pdf" => ".md or .html",
+        "doc" | "docm" | "odt" | "rtf" | "pdf" => ".docx",
         "pptx" | "ppt" | "odp" => ".html",
         _ => return Ok(()),
     };
     bail!("Keel cannot write .{ext} files yet. Nothing was changed. Save a new file as {instead}, and tell the user.");
+}
+
+/// The Word file that a waiting change makes.
+pub fn word_bytes(root: &Path, edit: &StagedEdit) -> Result<Vec<u8>> {
+    let content = edit.new_content.as_deref().context("Nothing to write")?;
+    if edit.old_content.is_none() {
+        return word::create_document(content);
+    }
+    let saved = std::fs::read(confine_path(root, &edit.path)?)
+        .with_context(|| format!("Cannot read {}", edit.path))?;
+    Ok(word::edit(&saved, content)?.bytes)
+}
+
+/// Stages a new Word file, or a change to the text of one. `new_content` is the
+/// Markdown of a new file, or all lines of a changed one.
+fn build_word_edit(
+    root: &Path,
+    draft: Option<&StagedEdit>,
+    kind: StagedEditKind,
+    path: &str,
+    target: Option<&str>,
+    replacement: Option<&str>,
+) -> Result<StagedEdit> {
+    ensure_not_mcp_config(root, path)?;
+    let resolved = confine_path(root, path)?;
+    let is_new = draft.map_or(!resolved.exists(), |edit| edit.old_content.is_none());
+    if kind == StagedEditKind::Create && !is_new {
+        bail!("{path} exists already, and a new file would lose its formatting. Change its text with propose_edit, or create a file with another name.");
+    }
+    let saved = match is_new {
+        true => None,
+        false => Some(std::fs::read(&resolved).with_context(|| format!("Cannot read {path}"))?),
+    };
+    let old_content = match &saved {
+        Some(bytes) => Some(word::to_text(bytes).with_context(|| format!("Cannot read {path}"))?),
+        None => None,
+    };
+    let current = draft
+        .and_then(|edit| edit.new_content.as_deref())
+        .or(old_content.as_deref());
+    let content = match (kind, target) {
+        (StagedEditKind::Edit, Some(target)) if !target.is_empty() => {
+            let current = current.with_context(|| format!("Cannot read {path} for edit"))?;
+            if !current.contains(target) {
+                bail!("Target text was not found in {path}. Copy it from read_file without the line numbers.");
+            }
+            current.replacen(target, replacement.unwrap_or(""), 1)
+        }
+        (StagedEditKind::Edit, _) => {
+            let new = replacement.context("Missing replacement content for edit")?;
+            // Without a target the text stands for the whole document. A model that
+            // meant one paragraph would throw the rest away.
+            let old = current.unwrap_or_default();
+            let lines = || old.lines().filter(|line| !line.trim().is_empty());
+            let kept = lines().filter(|line| new.contains(line.trim())).count();
+            if kept * 2 < lines().count() {
+                bail!("This would replace most of {path}. Nothing was changed. Give the text to change as `target`, or write a new document with create_file and another name.");
+            }
+            new.to_string()
+        }
+        _ => replacement.unwrap_or("").to_string(),
+    };
+    // Made now, so that the model hears about a problem while it can still fix it.
+    let content = match &saved {
+        Some(bytes) => word::edit(bytes, &content)?.text,
+        None => {
+            word::create_document(&content)?;
+            content
+        }
+    };
+    let (diff, added_lines, removed_lines) =
+        compute_diff(path, old_content.as_deref(), Some(&content));
+    Ok(StagedEdit {
+        id: draft.map_or_else(|| uuid::Uuid::new_v4().to_string(), |edit| edit.id.clone()),
+        kind: if is_new {
+            StagedEditKind::Create
+        } else {
+            StagedEditKind::Edit
+        },
+        path: path.to_string(),
+        new_path: None,
+        summary: format!("{} {path}", if is_new { "Create" } else { "Edit" }),
+        old_content,
+        new_content: Some(content),
+        diff,
+        added_lines,
+        removed_lines,
+        cells: Vec::new(),
+        saved_sha256: None,
+        word_undo: None,
+        status: StagedEditStatus::Pending,
+    })
+}
+
+fn save_word_edit(root: &Path, path: &Path, edit: &mut StagedEdit) -> Result<()> {
+    if edit.old_content.is_none() && path.exists() {
+        bail!("{} exists already, so it was not replaced", edit.path);
+    }
+    word::ensure_not_open(path)?;
+    let bytes = match edit.old_content {
+        None => word_bytes(root, edit)?,
+        Some(_) => {
+            ensure_draft_is_current(path, edit)?;
+            let content = edit.new_content.as_deref().context("Nothing to write")?;
+            let made = word::edit(&std::fs::read(path)?, content)?;
+            edit.word_undo = Some(made.undo);
+            made.bytes
+        }
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    save_file(path, &bytes)
+}
+
+fn undo_word_edit(path: &Path, edit: &StagedEdit) -> Result<()> {
+    word::ensure_not_open(path)?;
+    let saved =
+        std::fs::read(path).with_context(|| format!("Reading {} before undoing", edit.path))?;
+    if let Some(undo) = &edit.word_undo {
+        return save_file(path, &word::undo(&saved, undo)?);
+    }
+    if edit.kind != StagedEditKind::Create || edit.saved_sha256 != Some(file_sha256(&saved)) {
+        bail!("{} has other content now, so it wasn't removed", edit.path);
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 /// The workbook that a waiting change makes.
@@ -848,6 +980,7 @@ pub fn build_workbook_edit(
         removed_lines: cells.len(),
         cells,
         saved_sha256: None,
+        word_undo: None,
         status: StagedEditStatus::Pending,
     };
     // Finds problems while the model can still fix them.
@@ -879,6 +1012,11 @@ pub fn build_staged_edit_on(
 ) -> Result<StagedEdit> {
     if matches!(kind, StagedEditKind::Edit | StagedEditKind::Create) {
         ensure_text_file(path)?;
+    }
+    if word::is_document(Path::new(path.trim()))
+        && matches!(kind, StagedEditKind::Edit | StagedEditKind::Create)
+    {
+        return build_word_edit(root, draft, kind, path, target, replacement);
     }
     let is_workbook = crate::spreadsheets::is_workbook(Path::new(path.trim()));
     let is_csv = path.trim().to_lowercase().ends_with(".csv");
@@ -961,6 +1099,7 @@ pub fn build_staged_edit_on(
                 removed_lines,
                 cells: Vec::new(),
                 saved_sha256: None,
+                word_undo: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -990,6 +1129,7 @@ pub fn build_staged_edit_on(
                 removed_lines,
                 cells: Vec::new(),
                 saved_sha256: None,
+                word_undo: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1013,6 +1153,7 @@ pub fn build_staged_edit_on(
                 removed_lines,
                 cells: Vec::new(),
                 saved_sha256: None,
+                word_undo: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1028,8 +1169,14 @@ pub fn build_staged_edit_on(
             };
             if extension(path) != extension(dest) {
                 ensure_text_file(dest)?;
-                if crate::spreadsheets::is_workbook(Path::new(dest.trim())) {
-                    bail!("Renaming does not turn {path} into an Excel file. Read it and use create_file to make {dest}.");
+                let made = Path::new(dest.trim());
+                if crate::spreadsheets::is_workbook(made) || word::is_document(made) {
+                    let program = if word::is_document(made) {
+                        "a Word"
+                    } else {
+                        "an Excel"
+                    };
+                    bail!("Renaming does not turn {path} into {program} file. Read it and use create_file to make {dest}.");
                 }
             }
             ensure_name_is_free(&resolved, &confine_path(root, dest)?, dest)?;
@@ -1047,6 +1194,7 @@ pub fn build_staged_edit_on(
                 removed_lines: 0,
                 cells: Vec::new(),
                 saved_sha256: None,
+                word_undo: None,
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1166,6 +1314,9 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
                 workbook_edit::apply_changes(&saved, &workbook_edit::reversed(&edit.cells))?;
             save_workbook(&resolved, &restored.bytes)?;
         }
+        StagedEditKind::Edit | StagedEditKind::Create if word::is_document(&resolved) => {
+            undo_word_edit(&resolved, edit)?;
+        }
         StagedEditKind::Create if crate::spreadsheets::is_workbook(&resolved) => {
             let text = |bytes: &[u8]| {
                 crate::spreadsheets::read_workbook(bytes)
@@ -1259,7 +1410,9 @@ fn ensure_draft_is_current(resolved: &Path, edit: &StagedEdit) -> Result<()> {
     {
         return Ok(());
     }
-    let saved = if resolved.exists() {
+    let saved = if resolved.exists() && word::is_document(resolved) {
+        Some(word::to_text(&std::fs::read(resolved)?)?)
+    } else if resolved.exists() {
         Some(std::fs::read_to_string(resolved).with_context(|| format!("Reading {}", edit.path))?)
     } else {
         None
@@ -1360,6 +1513,9 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             save_workbook(&resolved, &made.bytes)?;
+        }
+        StagedEditKind::Edit | StagedEditKind::Create if word::is_document(&resolved) => {
+            save_word_edit(root, &resolved, edit)?;
         }
         StagedEditKind::Edit | StagedEditKind::Create => {
             ensure_draft_is_current(&resolved, edit)?;
@@ -1628,7 +1784,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "propose_edit",
-                "description": "Propose an edit to an existing workspace file. Replaces `target` with `replacement`.",
+                "description": "Propose an edit to an existing workspace file. Replaces `target` with `replacement`. Also for Word files (.docx): copy `target` from read_file, and the formatting stays. To add a paragraph or a table row, repeat the line before it and add the new line.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1644,7 +1800,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "create_file",
-                "description": "Create or overwrite a file in the workspace. For a new Excel file, use a .xlsx path and write the content as CSV: Keel makes the real workbook. Put double quotes around a cell that contains a comma. Cells starting with = become formulas.",
+                "description": "Create or overwrite a file in the workspace. For a new Word file, use a .docx path and write the content as Markdown: Keel makes the real document. For a new Excel file, use a .xlsx path and write the content as CSV: Keel makes the real workbook. Put double quotes around a cell that contains a comma. Cells starting with = become formulas.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1819,6 +1975,7 @@ mod tests {
             removed_lines: 0,
             cells: Vec::new(),
             saved_sha256: None,
+            word_undo: None,
             status: StagedEditStatus::Applied,
         }
     }
@@ -2205,6 +2362,7 @@ mod tests {
             removed_lines: 1,
             cells: Vec::new(),
             saved_sha256: None,
+            word_undo: None,
             status: StagedEditStatus::Pending,
         };
         apply_staged_edit(&dir, &mut edit).unwrap();
@@ -2247,7 +2405,7 @@ mod tests {
         for (kind, name, reason) in [
             (StagedEditKind::Create, "Kulut.xlsx", "exists already"),
             (StagedEditKind::Edit, "Kulut.xlsx", "edit_workbook"),
-            (StagedEditKind::Create, "raportti.docx", "cannot write"),
+            (StagedEditKind::Create, "raportti.pdf", "cannot write"),
             (
                 StagedEditKind::Create,
                 "vanha.xls",
@@ -2321,5 +2479,84 @@ mod tests {
         undo_applied_edit(&dir, &mut new).unwrap();
         assert!(!dir.join("uusi/lista.xlsx").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_word_file_is_made_changed_and_undone() {
+        let dir = std::env::temp_dir().join(format!("keel_docx_tools_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage = |draft: Option<&StagedEdit>, kind, target: Option<&str>, text: &str| {
+            build_staged_edit_on(&dir, draft, kind, "Tarjous.docx", target, Some(text), None)
+        };
+        let read = |draft: Option<&StagedEdit>| {
+            read_workspace_file_or_draft(&dir, "Tarjous.docx", draft, None, None).unwrap()
+        };
+        let mut made = stage(
+            None,
+            StagedEditKind::Create,
+            None,
+            "# Tarjous\n\nHinta: **100 €**",
+        )
+        .unwrap();
+        assert!(!dir.join("Tarjous.docx").exists());
+        assert!(read(Some(&made)).contains("Hinta: **100 €**"));
+        apply_staged_edit(&dir, &mut made).unwrap();
+        assert_eq!(read(None), "   1: # Tarjous\n   2: Hinta: 100 €\n");
+
+        let error = stage(None, StagedEditKind::Create, None, "Uusi").unwrap_err();
+        assert!(error.to_string().contains("exists already"), "{error}");
+        let error = stage(None, StagedEditKind::Edit, Some("Alennus"), "x").unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+
+        let error = stage(None, StagedEditKind::Edit, None, "Raportti").unwrap_err();
+        assert!(
+            error.to_string().contains("most of Tarjous.docx"),
+            "{error}"
+        );
+
+        // Two changes to a waiting draft are one change to the file.
+        let first = stage(None, StagedEditKind::Edit, Some("100"), "120").unwrap();
+        let mut edit = stage(
+            Some(&first),
+            StagedEditKind::Edit,
+            Some("120 €"),
+            "120 €\nTerveisin",
+        )
+        .unwrap();
+        assert_eq!(edit.id, first.id);
+        assert!(
+            edit.diff
+                .contains("- Hinta: 100 €\n+ Hinta: 120 €\n+ Terveisin"),
+            "{}",
+            edit.diff
+        );
+        let before = std::fs::read(dir.join("Tarjous.docx")).unwrap();
+        // Word drops the first two letters of a longer name.
+        std::fs::write(dir.join("~$rjous.docx"), "").unwrap();
+        let error = apply_staged_edit(&dir, &mut edit).unwrap_err();
+        assert!(error.to_string().contains("open in Word"), "{error}");
+        std::fs::remove_file(dir.join("~$rjous.docx")).unwrap();
+        apply_staged_edit(&dir, &mut edit).unwrap();
+        assert!(read(None).contains("120 €\n   3: Terveisin"));
+
+        // A session is saved and opened again in between.
+        let mut edit: StagedEdit =
+            serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        undo_applied_edit(&dir, &mut edit).unwrap();
+        let after = std::fs::read(dir.join("Tarjous.docx")).unwrap();
+        assert!(after == before, "undo must give the same file");
+        undo_applied_edit(&dir, &mut made).unwrap();
+        assert!(!dir.join("Tarjous.docx").exists());
+
+        std::fs::write(dir.join("a.md"), "x").unwrap();
+        let renamed = build_staged_edit(
+            &dir,
+            StagedEditKind::Rename,
+            "a.md",
+            None,
+            None,
+            Some("a.docx"),
+        );
+        assert!(renamed.unwrap_err().to_string().contains("a Word file"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

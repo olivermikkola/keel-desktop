@@ -222,6 +222,7 @@ export function shortPath(fullPath) {
 
 export function detectViewerForPreset(preset, files = []) {
   const onlyFiles = files.filter((f) => !f.endsWith("/"));
+  const isWord = (f) => /\.docx$/i.test(f) && !f.includes("~$");
   const isExcel = (f) => /\.(xlsx|xlsm)$/i.test(f) && !f.includes("~$");
   if (preset === "websites") {
     return (
@@ -241,13 +242,15 @@ export function detectViewerForPreset(preset, files = []) {
     return onlyFiles.find((f) => f.toLowerCase().endsWith(".csv")) || onlyFiles.find(isExcel) || null;
   }
   if (preset === "docs" || preset === "study") {
-    return onlyFiles.find((f) => f.toLowerCase().endsWith(".md")) || null;
+    return onlyFiles.find((f) => f.toLowerCase().endsWith(".md"))
+      || (preset === "docs" && onlyFiles.find(isWord)) || null;
   }
   return (
     onlyFiles.find((f) => f === "index.html" || f === "slides.html") ||
     onlyFiles.find((f) => f.toLowerCase().endsWith(".md")) ||
     onlyFiles.find((f) => f.toLowerCase().endsWith(".csv")) ||
     onlyFiles.find(isExcel) ||
+    onlyFiles.find(isWord) ||
     null
   );
 }

@@ -3,7 +3,6 @@ use crate::spreadsheets;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_FILE: u64 = 20 * 1024 * 1024;
@@ -226,7 +225,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
     let mut image_only = false;
     let text = match kind.as_str() {
         "pdf" => extract_pdf(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
-        "docx" => extract_docx(bytes)?,
+        "docx" => crate::word::to_text(bytes)?,
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
@@ -280,7 +279,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
     let mut image_only = false;
     let text = match kind.as_str() {
         "pdf" => extract_pdf(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
-        "docx" => extract_docx(&bytes)?,
+        "docx" => crate::word::to_text(&bytes)?,
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(&bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
@@ -313,35 +312,6 @@ pub fn import_document(path: &Path) -> Result<Document> {
         image_data_url,
         image_only,
     })
-}
-
-fn extract_docx(bytes: &[u8]) -> Result<String> {
-    use quick_xml::{events::Event, Reader};
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-    let file = archive
-        .by_name("word/document.xml")
-        .context("DOCX has no document content")?;
-    let mut xml = String::new();
-    file.take(4 * 1024 * 1024 + 1).read_to_string(&mut xml)?;
-    if xml.len() > 4 * 1024 * 1024 {
-        bail!("DOCX content is too large; export the relevant pages as text");
-    }
-    let mut reader = Reader::from_str(&xml);
-    let mut text = String::new();
-    let mut in_text = false;
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) if e.name().as_ref() == b"w:t" => in_text = true,
-            Event::Text(e) if in_text => text.push_str(&e.unescape()?),
-            Event::End(e) if e.name().as_ref() == b"w:t" => in_text = false,
-            Event::End(e) if e.name().as_ref() == b"w:p" => text.push('\n'),
-            Event::Empty(e) if e.name().as_ref() == b"w:tab" => text.push('\t'),
-            Event::Empty(e) if e.name().as_ref() == b"w:br" => text.push('\n'),
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(text)
 }
 
 fn is_stopword(word: &str) -> bool {

@@ -54,6 +54,8 @@ test("detects viewer file for each preset", () => {
   assert.equal(detectViewerForPreset("slides", files), "slides.html");
   assert.equal(detectViewerForPreset("sheets", files), "sales.csv");
   assert.equal(detectViewerForPreset("sheets", ["~$Kulut.xlsx", "Kulut.xlsx"]), "Kulut.xlsx");
+  assert.equal(detectViewerForPreset("docs", ["~$rjous.docx", "Tarjous.docx"]), "Tarjous.docx");
+  assert.equal(detectViewerForPreset("docs", ["Tarjous.docx", "notes.md"]), "notes.md");
   assert.equal(detectViewerForPreset("docs", files), "notes.md");
   assert.equal(shortPath("/home/user/projects/keel-desktop"), ".../projects/keel-desktop");
 });

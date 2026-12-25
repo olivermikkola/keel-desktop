@@ -376,6 +376,25 @@ pub async fn read_workspace_file_raw(
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// A Word file as Markdown, for the preview.
+#[tauri::command]
+pub async fn read_workspace_document(
+    workspace_path: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let target = keel_core::tools::confine_path(Path::new(&workspace_path), &rel_path)
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        if std::fs::metadata(&target)?.len() > keel_core::documents::MAX_FILE {
+            anyhow::bail!("The Word file is too large for the preview");
+        }
+        keel_core::word::to_markdown(&std::fs::read(&target)?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
 /// The sheets of an Excel file, for the preview.
 #[tauri::command]
 pub async fn read_workspace_workbook(
@@ -2656,14 +2675,13 @@ pub async fn apply_staged_edit_cmd(
     Ok(session)
 }
 
-/// The workbook a waiting change would make, for the preview.
-#[tauri::command]
-pub async fn preview_workbook_draft(
-    state: State<'_, AppState>,
-    session_id: String,
-    edit_id: String,
-) -> Result<Vec<keel_core::spreadsheets::PreviewSheet>, String> {
-    let session = load_session(&state.data_dir, &session_id).map_err(|e| e.to_string())?;
+/// A waiting change and the folder it belongs to.
+fn waiting_edit(
+    data_dir: &Path,
+    session_id: &str,
+    edit_id: &str,
+) -> Result<(PathBuf, keel_core::tools::StagedEdit), String> {
+    let session = load_session(data_dir, session_id).map_err(|e| e.to_string())?;
     let root = session
         .active_workspace()
         .ok_or_else(|| "No workspace folder selected".to_string())?;
@@ -2672,6 +2690,37 @@ pub async fn preview_workbook_draft(
         .into_iter()
         .find(|e| e.id == edit_id)
         .ok_or_else(|| "Staged edit not found".to_string())?;
+    Ok((root, edit))
+}
+
+/// The Word file a waiting change would make, as Markdown for the preview.
+#[tauri::command]
+pub async fn preview_word_draft(
+    state: State<'_, AppState>,
+    session_id: String,
+    edit_id: String,
+) -> Result<String, String> {
+    let (root, edit) = waiting_edit(&state.data_dir, &session_id, &edit_id)?;
+    tokio::task::spawn_blocking(move || {
+        // A new document is Markdown already, with its bold words and links.
+        match &edit.new_content {
+            Some(content) if edit.old_content.is_none() => Ok(content.clone()),
+            _ => keel_core::word::to_markdown(&keel_core::tools::word_bytes(&root, &edit)?),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: anyhow::Error| format!("{e:#}"))
+}
+
+/// The workbook a waiting change would make, for the preview.
+#[tauri::command]
+pub async fn preview_workbook_draft(
+    state: State<'_, AppState>,
+    session_id: String,
+    edit_id: String,
+) -> Result<Vec<keel_core::spreadsheets::PreviewSheet>, String> {
+    let (root, edit) = waiting_edit(&state.data_dir, &session_id, &edit_id)?;
     tokio::task::spawn_blocking(move || {
         let made = keel_core::tools::workbook_bytes(&root, &edit)?;
         keel_core::spreadsheets::read_workbook(&made.bytes).map(keel_core::spreadsheets::preview)

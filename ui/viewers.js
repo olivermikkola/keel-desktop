@@ -178,6 +178,15 @@ export function tableHtml({ title = "", headers, rows }) {
   return `<table class="csv-table">${title ? `<caption>${escapeHtml(title)}</caption>` : ""}<thead><tr>${numbered ? "<th></th>" : ""}${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
+export function isWordFile(fileName = "") {
+  return /\.docx$/i.test(fileName);
+}
+
+/** The text of a Word file, which arrives as Markdown. */
+export function renderDocument(container, markdown) {
+  container.innerHTML = `<div class="viewer-scroll markdown-body">${renderMarkdown(markdown)}</div>`;
+}
+
 export function isWorkbook(fileName = "") {
   return /\.(xlsx|xlsm)$/i.test(fileName);
 }
@@ -407,7 +416,7 @@ export function renderViewer(container, fileName, content, { onExportHtml, onFix
     return;
   }
 
-  container.innerHTML = `<div class="viewer-scroll markdown-body">${renderMarkdown(content)}</div>`;
+  renderDocument(container, content);
 }
 
 // The sandboxed preview has no workspace URL. Embed referenced local images so generated

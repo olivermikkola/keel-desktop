@@ -220,6 +220,7 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
  case 'disconnect_image_server':cfg.image_endpoint=null;result=null;break;
  case 'read_workspace_png':result=''' + json.dumps(PNG) + r''';break;
  case 'read_workspace_image':result=''' + json.dumps(PNG) + r''';break;
+ case 'read_workspace_document':case 'preview_word_draft':result='# Offer\n\n| Work | Price |\n| --- | --- |\n| Roof | 100 |';break;
  case 'read_workspace_file_raw':result=fileContent[args.relPath] || '# Local document';break;
  case 'send_message': {
  const s=sessions.find(s=>s.id===args.input.session_id);
