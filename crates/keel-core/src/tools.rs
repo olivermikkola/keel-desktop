@@ -1037,6 +1037,7 @@ fn save_workbook(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Replaces a file in one step, so a full disk or a crash cannot leave half a file.
 fn save_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     // Write through a link instead of replacing the link itself.
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let old = std::fs::metadata(&target).ok();
@@ -1047,12 +1048,19 @@ fn save_file(path: &Path, bytes: &[u8]) -> Result<()> {
         );
     }
     let temporary = target.with_file_name(format!(".keel-{}.tmp", uuid::Uuid::new_v4()));
-    let saved = std::fs::write(&temporary, bytes)
-        .and_then(|()| match old {
-            Some(old) => std::fs::set_permissions(&temporary, old.permissions()),
-            None => Ok(()),
-        })
-        .and_then(|()| std::fs::rename(&temporary, &target));
+    let saved = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(old) = old {
+            std::fs::set_permissions(&temporary, old.permissions())?;
+        }
+        std::fs::rename(&temporary, &target)
+    })();
     if saved.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

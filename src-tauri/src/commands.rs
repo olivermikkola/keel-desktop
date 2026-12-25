@@ -75,6 +75,8 @@ pub struct AppState {
     /// Model id from `--setup-local-ai`; empty means the offered model. Taken once.
     pub setup_request: std::sync::Mutex<Option<String>>,
     pub config: Arc<Mutex<DesktopConfig>>,
+    /// Lock-free mirror of `config.run_in_background` for synchronous window close events.
+    pub run_in_background: Arc<std::sync::atomic::AtomicBool>,
     pub runtime: Arc<Mutex<RuntimeManager>>,
     pub mobile_host: Arc<Mutex<Option<keel_core::mobile_host::MobileHostHandle>>>,
     /// Keelbot's jobs and the chats phones start. Exists whether or not a
@@ -2320,7 +2322,11 @@ pub async fn send_message(
             Err(error) => {
                 let mut restored =
                     load_session(&state.data_dir, &input.session_id).map_err(|e| e.to_string())?;
-                if let Some(message) = restored.messages.last_mut() {
+                if let Some(message) = restored
+                    .messages
+                    .last_mut()
+                    .filter(|message| message.role == "assistant")
+                {
                     message.status = if error.is_cancelled() {
                         "stopped"
                     } else {
@@ -4652,11 +4658,9 @@ pub async fn set_run_in_background(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<keel_core::sessions::DesktopConfig, String> {
+    use std::sync::atomic::Ordering;
     use tauri_plugin_autostart::ManagerExt;
-    let mut cfg = state.config.lock().await.clone();
-    cfg.run_in_background = enabled;
-    keel_core::sessions::save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
-    *state.config.lock().await = cfg.clone();
+    let mut cfg = state.config.lock().await;
     let launch = app.autolaunch();
     if enabled {
         launch
@@ -4665,7 +4669,17 @@ pub async fn set_run_in_background(
     } else {
         let _ = launch.disable();
     }
-    Ok(cfg)
+    let previous = cfg.run_in_background;
+    cfg.run_in_background = enabled;
+    if let Err(error) = keel_core::sessions::save_config(&state.config_dir, &cfg) {
+        cfg.run_in_background = previous;
+        if enabled && !previous {
+            let _ = launch.disable();
+        }
+        return Err(error.to_string());
+    }
+    state.run_in_background.store(enabled, Ordering::Relaxed);
+    Ok(cfg.clone())
 }
 
 /// Desktop notification for a reply that finished while the window was hidden.
@@ -4784,6 +4798,7 @@ mod audio_prepare_pack_vram_wiring {
             initial_workspace: None,
             setup_request: std::sync::Mutex::new(None),
             config,
+            run_in_background: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             runtime,
             mobile_host: Arc::new(Mutex::new(None)),
             lan_host: Arc::new(Mutex::new(LanHostManager::default())),

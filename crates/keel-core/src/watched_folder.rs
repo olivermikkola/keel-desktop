@@ -42,15 +42,20 @@ impl WatchedState {
     }
 
     pub fn load(data_dir: &Path, schedule_id: &str) -> Option<Self> {
+        crate::projects::valid_id(schedule_id).ok()?;
         let raw = std::fs::read(watched_state_path(data_dir, schedule_id)).ok()?;
         serde_json::from_slice(&raw).ok()
     }
 
     pub fn save(&self, data_dir: &Path, schedule_id: &str) -> Result<()> {
+        crate::projects::valid_id(schedule_id)?;
         crate::projects::write_json(&watched_state_path(data_dir, schedule_id), self)
     }
 
     pub fn remove(data_dir: &Path, schedule_id: &str) {
+        if crate::projects::valid_id(schedule_id).is_err() {
+            return;
+        }
         let _ = std::fs::remove_file(watched_state_path(data_dir, schedule_id));
     }
 }
@@ -287,6 +292,24 @@ mod tests {
         }
         std::fs::remove_file(dir.join("in/note.txt")).unwrap();
         assert!(changed(&edits), "someone else deleted a file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn watched_state_rejects_path_traversal_schedule_ids() {
+        let dir = std::env::temp_dir().join(format!("keel_watch_id_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("escape.json");
+        std::fs::write(&victim, "keep-me").unwrap();
+
+        let state = WatchedState::new(BTreeMap::new());
+        assert!(state.save(&dir, "../escape").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+        assert!(WatchedState::load(&dir, "../escape").is_none());
+
+        WatchedState::remove(&dir, "../escape");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

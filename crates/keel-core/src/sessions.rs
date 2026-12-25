@@ -359,7 +359,11 @@ pub fn load_config(config_dir: &Path) -> DesktopConfig {
             }
             cfg
         }),
-        Err(_) => DesktopConfig::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DesktopConfig::default(),
+        Err(error) => {
+            eprintln!("Could not read {}: {error}", path.display());
+            DesktopConfig::default()
+        }
     };
     migrate_selected_model(&mut cfg);
     for saved in [&mut cfg.recent_workspaces, &mut cfg.trusted_mcp_workspaces] {
@@ -813,7 +817,16 @@ pub fn tidy_chat_title(raw: &str, limit: usize) -> String {
 
 pub fn recover_interrupted(data: &Path) -> anyhow::Result<()> {
     for summary in list_sessions(data) {
-        let mut session = load_session(data, &summary.id)?;
+        let mut session = match load_session(data, &summary.id) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!(
+                    "Skipping unreadable session `{}` during recovery: {error}",
+                    summary.id
+                );
+                continue;
+            }
+        };
         let mut changed = false;
         for message in &mut session.messages {
             if message.status == "streaming" {
@@ -823,7 +836,9 @@ pub fn recover_interrupted(data: &Path) -> anyhow::Result<()> {
             }
         }
         if changed {
-            save_session(data, &session)?;
+            if let Err(error) = save_session(data, &session) {
+                eprintln!("Could not save recovered session `{}`: {error}", summary.id);
+            }
         }
     }
     Ok(())
@@ -1203,5 +1218,59 @@ mod tests {
         ] {
             assert_eq!(tidy_chat_title(message, 56), name);
         }
+    }
+
+    #[test]
+    fn recover_interrupted_skips_unreadable_sessions_and_recovers_the_rest() {
+        let dir = std::env::temp_dir().join(format!("keel_recover_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(sessions_dir(&dir)).unwrap();
+
+        // A stray file with an invalid id (underscore) would make load_session fail;
+        // recovery must log and continue so valid interrupted sessions still recover.
+        let bad = serde_json::json!({
+            "id": "bad_id",
+            "title": "Stray",
+            "app_preset": "general",
+            "messages": [{"id": "m0", "role": "assistant", "content": "", "status": "streaming"}],
+            "staged_edits": [],
+            "updated_at": 100
+        });
+        std::fs::write(sessions_dir(&dir).join("bad_id.json"), bad.to_string()).unwrap();
+
+        let good = ChatSession {
+            id: "good-session".to_string(),
+            title: "Interrupted".to_string(),
+            project_id: None,
+            pinned: false,
+            app_preset: AppPreset::Chat,
+            workspace_path: None,
+            keel_session_log: None,
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            messages: vec![UiMessage {
+                id: "m1".to_string(),
+                role: "assistant".to_string(),
+                content: "Partial".to_string(),
+                thinking: None,
+                tool_calls: vec![],
+                attachments: vec![],
+                status: "streaming".to_string(),
+            }],
+            staged_edits: vec![],
+            updated_at: 50,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
+            accounts: Vec::new(),
+            scheduled: false,
+        };
+        save_session(&dir, &good).unwrap();
+
+        recover_interrupted(&dir).expect("recovery should not abort on a single unreadable file");
+        let recovered = load_session(&dir, "good-session").unwrap();
+        assert_eq!(recovered.messages[0].status, "failed");
+        assert!(recovered.messages[0].content.contains("Keel closed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

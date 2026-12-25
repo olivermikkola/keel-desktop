@@ -300,8 +300,13 @@ fn main() {
         Arc::new(Mutex::new(None));
     let mobile_host_for_exit = Arc::clone(&mobile_host_arc);
     let mobile_host_for_setup = Arc::clone(&mobile_host_arc);
+    if cfg.lan_host_enabled && cfg.lan_require_pin && cfg.lan_pairing_pin.is_none() {
+        cfg.lan_pairing_pin = Some(generate_pairing_pin());
+        let _ = keel_core::sessions::save_config(&config_dir, &cfg);
+    }
     let config_arc = Arc::new(Mutex::new(cfg.clone()));
-    let config_for_setup = Arc::clone(&config_arc);
+    let run_in_background = Arc::new(std::sync::atomic::AtomicBool::new(cfg.run_in_background));
+    let run_in_background_for_window = Arc::clone(&run_in_background);
     let auto_start_mobile_host = !ui_smoke && cfg.mobile_host_enabled;
     let auto_start_mobile_port = cfg.mobile_host_port;
 
@@ -312,11 +317,7 @@ fn main() {
     let lan_for_exit = Arc::clone(&lan_arc);
     let lan_autostart = cfg.lan_host_enabled;
     let lan_pin = if cfg.lan_require_pin {
-        Some(
-            cfg.lan_pairing_pin
-                .clone()
-                .unwrap_or_else(generate_pairing_pin),
-        )
+        cfg.lan_pairing_pin.clone()
     } else {
         None
     };
@@ -349,6 +350,7 @@ fn main() {
                 initial_workspace,
                 setup_request: std::sync::Mutex::new(setup_request),
                 config: config_arc,
+                run_in_background,
                 runtime: runtime_arc,
                 mobile_host: mobile_host_arc,
                 lan_host: lan_arc,
@@ -413,7 +415,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            let window_config = Arc::clone(&config_for_setup);
+            let run_in_background = Arc::clone(&run_in_background_for_window);
             printing::watch_print_dialog(app.handle());
             if !ui_smoke {
                 // A model download that a quit interrupted picks up where it
@@ -460,12 +462,12 @@ fn main() {
                     eprintln!("Could not create the tray icon: {error}");
                 }
                 if let Some(window) = app.get_webview_window("main") {
-                    let config = window_config;
+                    let background_flag = run_in_background;
                     let win = window.clone();
                     window.on_window_event(move |event| {
                         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                             let background =
-                                config.try_lock().map(|c| c.run_in_background).unwrap_or(false);
+                                background_flag.load(std::sync::atomic::Ordering::Relaxed);
                             if background {
                                 api.prevent_close();
                                 let _ = win.hide();
