@@ -81,6 +81,7 @@ impl PhoneKeys {
     pub fn load(data_dir: &Path) -> Self {
         let file = path(data_dir);
         let mut phones = Vec::new();
+        let mut damaged = false;
         match std::fs::read(&file) {
             Ok(raw) => match serde_json::from_slice::<Stored>(&raw) {
                 Ok(stored) => return Self::with(data_dir, stored),
@@ -88,6 +89,7 @@ impl PhoneKeys {
                     // Nobody gets in with a list that cannot be read.
                     eprintln!("The list of paired phones is damaged ({error}). Phones must be paired again.");
                     let _ = std::fs::rename(&file, file.with_extension("unreadable.json"));
+                    damaged = true;
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -95,13 +97,19 @@ impl PhoneKeys {
             }
             Err(error) => eprintln!("Could not read the list of paired phones: {error}"),
         }
-        Self::with(
+        let mut keys = Self::with(
             data_dir,
             Stored {
                 invitation: random_key(),
                 phones,
             },
-        )
+        );
+        if damaged {
+            // Persist the empty list right away so a later restart cannot see
+            // NotFound and resurrect a legacy mobile_host_token file.
+            let _ = keys.replace(keys.stored.clone());
+        }
+        keys
     }
 
     fn with(data_dir: &Path, stored: Stored) -> Self {
@@ -343,6 +351,10 @@ mod tests {
         let mut keys = PhoneKeys::load(&dir);
         assert!(keys.phones().is_empty());
         assert!(keys.sign_in(old).is_none());
+        // A second restart must not see NotFound and resurrect the legacy key.
+        let mut second = PhoneKeys::load(&dir);
+        assert!(second.phones().is_empty());
+        assert!(second.sign_in(old).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

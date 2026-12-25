@@ -4420,13 +4420,13 @@ pub async fn set_phone_commands(
     id: String,
     allowed: bool,
 ) -> Result<(), String> {
-    let result = state.keelbot.phones().allow_commands(&id, allowed);
+    let result = state.keelbot.set_phone_commands(&id, allowed).await;
     result.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 pub async fn remove_phone(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let result = state.keelbot.phones().remove(&id);
+    let result = state.keelbot.remove_phone(&id).await;
     result.map_err(|e| format!("{e:#}"))
 }
 
