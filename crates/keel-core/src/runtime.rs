@@ -66,7 +66,8 @@ extern "C" fn quit_handler(sig: i32) {
 }
 
 /// The runner dies with this process: on drop, on a quit signal, and on Linux
-/// even if the desktop is killed before those handlers run.
+/// even if the desktop is killed before those handlers run. Windows does the
+/// last part after the start, in [`tie_to_this_process`].
 fn bind_runner_lifetime(command: &mut Command) {
     command.kill_on_drop(true);
     #[cfg(unix)]
@@ -92,6 +93,55 @@ fn arm_linux_parent_death() {
         if libc::getppid() == 1 {
             libc::raise(libc::SIGKILL);
         }
+    }
+}
+
+/// A Windows job that holds the runner. Only this process has a handle to it,
+/// so when this process ends in any way, also by a crash or the Task Manager,
+/// Windows closes the handle and stops the runner. Without it the old runner
+/// kept its gigabytes and the next start of Keel put a second one beside it.
+#[cfg(windows)]
+fn runner_job() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // A handle is a pointer, which cannot sit in a static; its address can.
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        );
+        if set == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    })
+    .map(|job| job as HANDLE)
+}
+
+/// Puts the started runner in [`runner_job`]. If Windows refuses, the runner
+/// still works and still stops with a normal quit.
+#[cfg(windows)]
+fn tie_to_this_process(child: &Child) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let tied = match (runner_job(), child.raw_handle()) {
+        (Some(job), Some(process)) => unsafe { AssignProcessToJobObject(job, process) != 0 },
+        _ => false,
+    };
+    if !tied {
+        eprintln!("Windows will not stop the AI engine by itself if Keel crashes.");
     }
 }
 
@@ -409,6 +459,8 @@ impl RuntimeManager {
             .spawn()
             .context("Keel's built-in AI engine couldn't start.")?;
         note_runner_pid(child.id());
+        #[cfg(windows)]
+        tie_to_this_process(&child);
 
         self.child = Some(child);
         self.active_model_id = Some(next.model_id.clone());
@@ -1697,6 +1749,65 @@ mod runner_check_tests {
             status.success(),
             "runner was not armed with parent-death SIGKILL"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_runner_lifetime {
+    use super::*;
+
+    /// Plays Keel: starts a runner the way Keel does, prints its pid, and waits
+    /// to be killed. Does nothing in an ordinary test run.
+    #[tokio::test]
+    async fn stand_in_for_keel() {
+        if std::env::var_os("KEEL_TEST_STAND_IN").is_none() {
+            return;
+        }
+        let mut command = crate::appimage::tokio_command("ping");
+        command
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null());
+        bind_runner_lifetime(&mut command);
+        let child = command.spawn().unwrap();
+        tie_to_this_process(&child);
+        println!("runner={}", child.id().unwrap());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    fn is_running(pid: u32) -> bool {
+        let out = crate::appimage::std_command("tasklist")
+            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    #[test]
+    fn the_runner_stops_when_keel_is_killed() {
+        use std::io::BufRead;
+        let mut keel = crate::appimage::std_command(std::env::current_exe().unwrap())
+            .args(["windows_runner_lifetime::stand_in_for_keel", "--nocapture"])
+            .env("KEEL_TEST_STAND_IN", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let runner: u32 = std::io::BufReader::new(keel.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.split("runner=").nth(1)?.trim().parse().ok())
+            .expect("the stand-in started a runner");
+        assert!(is_running(runner));
+        // TerminateProcess, like "End task": none of Keel's own code runs.
+        keel.kill().unwrap();
+        keel.wait().unwrap();
+        for _ in 0..50 {
+            if !is_running(runner) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        force_kill_pid(runner);
+        panic!("the runner went on after Keel was killed");
     }
 }
 
