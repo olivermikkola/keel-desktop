@@ -1568,7 +1568,7 @@ pub async fn render_short_video(
     std::fs::create_dir_all(&tmp_root)?;
     let _guard = TempRenderDir(tmp_root.clone());
 
-    // Step 1: Optional local neural narration via configured TTS runner (`audio.cpp` / Piper).
+    // Step 1: Optional narration by Keel's Voice, or by a TTS runner the user set up.
     let mut scene_wavs: Vec<Option<PathBuf>> = Vec::with_capacity(args.scenes.len());
     let mut narration_secs: Vec<Option<f64>> = Vec::with_capacity(args.scenes.len());
     let mut used_tts = false;
@@ -1576,7 +1576,15 @@ pub async fn render_short_video(
     if request.use_tts {
         for (idx, scene) in args.scenes.iter().enumerate() {
             let wav_path = tmp_root.join(format!("tts_{idx:02}.wav"));
-            match crate::audio::run_tts(data_dir, &scene.narration, &wav_path) {
+            // Keel's own Voice comes first, as when it reads an answer aloud. If
+            // it is set up and fails, that is an error and not a silent video.
+            let spoken = match crate::voice_setup::speak(data_dir, &scene.narration, &wav_path) {
+                Some(result) => Ok(
+                    result.with_context(|| format!("Voice could not read scene {}", idx + 1))?
+                ),
+                None => crate::audio::run_tts(data_dir, &scene.narration, &wav_path),
+            };
+            match spoken {
                 Ok(_) => {
                     let secs = wav_duration_seconds(&wav_path).ok();
                     used_tts = true;
@@ -1586,7 +1594,7 @@ pub async fn render_short_video(
                 Err(err) => {
                     if !request.allow_silent_fallback {
                         return Err(err).context(
-                            "Local TTS failed and silent fallback is disabled. Register an audio.cpp or Piper runner in Settings.",
+                            "Local TTS failed and silent fallback is disabled. Set up Voice in Settings.",
                         );
                     }
                     scene_wavs.clear();
@@ -1820,6 +1828,85 @@ pub fn read_workspace_video(root: &Path, relative: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loudest sample of the video's sound, 0 for silence.
+    #[cfg(unix)]
+    fn loudest(ffmpeg: &Path, video: &Path) -> u16 {
+        let out = crate::appimage::std_command(ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(video)
+            .args(["-vn", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        let (samples, _) = out.stdout.as_chunks::<2>();
+        samples
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_one_button_voice_reads_the_lines() {
+        let Some(ffmpeg) = detect_ffmpeg_binary() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("keel-video-voice-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        image::RgbImage::from_pixel(320, 480, image::Rgb([30, 40, 50]))
+            .save(work.join("a.png"))
+            .unwrap();
+        // One second of a tone, in the 32-bit form Piper writes.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x03\0\x01\0".to_vec();
+        wav.extend_from_slice(&22_050u32.to_le_bytes());
+        wav.extend_from_slice(&88_200u32.to_le_bytes());
+        wav.extend_from_slice(b"\x04\0\x20\0data");
+        wav.extend_from_slice(&88_200u32.to_le_bytes());
+        for n in 0..22_050 {
+            wav.extend_from_slice(&((n as f32 * 0.06).sin() * 0.5).to_le_bytes());
+        }
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("tone.wav"), wav).unwrap();
+        let request = VideoRequest {
+            path: "short.mp4".into(),
+            scenes: "image: a.png\nsay: Good morning.".into(),
+            aspect_ratio: None,
+            title: None,
+            voice: None,
+            use_tts: true,
+            allow_silent_fallback: true,
+            music_path: None,
+        };
+
+        let quiet = render_short_video(&work, &data, &request).await.unwrap();
+        assert!(!quiet.used_tts);
+        assert_eq!(
+            loudest(Path::new(&ffmpeg), &work.join(&quiet.artifact_path)),
+            0
+        );
+
+        let speak = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -f ] && cp '{}' \"$2\"; shift; done\n",
+            data.join("tone.wav").display()
+        );
+        crate::voice_setup::install_stand_in(&data, &speak);
+        let spoken = render_short_video(&work, &data, &request).await.unwrap();
+        assert!(spoken.used_tts);
+        assert!(loudest(Path::new(&ffmpeg), &work.join(&spoken.artifact_path)) > 1000);
+
+        crate::voice_setup::install_stand_in(&data, "#!/bin/sh\nexit 1\n");
+        let failed = render_short_video(&work, &data, &request)
+            .await
+            .unwrap_err();
+        assert!(
+            failed.to_string().contains("Voice could not read scene 1"),
+            "{failed:#}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parses_block_and_json_storyboards_and_roundtrips() {
