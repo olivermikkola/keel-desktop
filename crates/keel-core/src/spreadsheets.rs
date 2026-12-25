@@ -148,7 +148,7 @@ fn cell_text(value: &DataRef) -> String {
     }
 }
 
-fn check_unpacked_size(bytes: &[u8]) -> Result<()> {
+pub(crate) fn check_unpacked_size(bytes: &[u8]) -> Result<()> {
     if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
         bail!("This workbook is password-protected or in the old Excel format. Save it as .xlsx without a password and try again.");
     }
