@@ -201,6 +201,23 @@ fn is_finnish(text: &str) -> bool {
     score > 0
 }
 
+/// Puts a stand-in for the voice program where the real one is installed.
+#[cfg(all(test, unix))]
+pub(crate) fn install_stand_in(data: &Path, speak_script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let voice = voice();
+    let home = voice.home(data, voice.program().unwrap());
+    let models = voice.models(data);
+    std::fs::create_dir_all(&models).unwrap();
+    for model in &voice.catalog.models {
+        std::fs::write(models.join(&model.name), "").unwrap();
+    }
+    let speak = programs(&home, models).speak;
+    std::fs::create_dir_all(speak.parent().unwrap()).unwrap();
+    std::fs::write(&speak, speak_script).unwrap();
+    std::fs::set_permissions(&speak, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

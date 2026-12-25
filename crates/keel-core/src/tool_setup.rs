@@ -49,14 +49,14 @@ impl Tool {
         self.root(data).join("models")
     }
 
-    fn program(&self) -> Option<&RuntimeAsset> {
+    pub(crate) fn program(&self) -> Option<&RuntimeAsset> {
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         self.catalog.programs.get(&platform)
     }
 
     /// The program lives in a folder named after its checksum, so a new version
     /// of Keel never runs the old one.
-    fn home(&self, data: &Path, asset: &RuntimeAsset) -> PathBuf {
+    pub(crate) fn home(&self, data: &Path, asset: &RuntimeAsset) -> PathBuf {
         self.root(data)
             .join(format!("programs-{}", &asset.sha256[..12]))
     }

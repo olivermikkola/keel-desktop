@@ -129,6 +129,11 @@ export function videoFileName(text = "") {
 }
 
 /** What still has to be filled in before a video can be made, in plain words, or "". */
+/** True when the lines should have been read aloud, but no voice was set up. */
+export function madeWithoutVoice(job) {
+  return Boolean(job?.artifact_path && job.request?.use_tts && !job.used_tts);
+}
+
 export function missingVideoStep({ workspace, scenes = "" } = {}) {
   if (!workspace) return "Choose the folder with your photos or clips first.";
   const raw = String(scenes || "").trim();
@@ -333,6 +338,7 @@ export function createVideoStudio({ invoke, getWorkspace, getWorkspaceFiles, sel
               <p class="mono">${escapeHtml(job.artifact_path || job.request.path)}</p>
               ${job.status === "running" ? `<p class="muted">Putting your video together on this computer. You can keep using Chat, Work, or Code.</p><button class="btn btn-sm" data-cancel-video="${escapeHtml(job.id)}">Stop</button>` : ""}
               ${job.error ? `<p class="muted">${escapeHtml(job.error)}</p>` : ""}
+              ${madeWithoutVoice(job) ? '<p class="muted">This video has no voice, because Voice is not set up. Open Voice settings, set it up, and make the video again.</p>' : ""}
               ${job.artifact_path ? `
                 <video class="generated-image" controls playsinline data-video-player="${escapeHtml(job.id)}" style="max-height:420px;background:#000"></video>
                 ${clips.length ? `

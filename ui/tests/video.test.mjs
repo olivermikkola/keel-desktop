@@ -4,6 +4,7 @@ import {
   canRenderVideo,
   clipFractions,
   clipIndexAt,
+  madeWithoutVoice,
   missingVideoStep,
   moveScene,
   nextSceneStart,
@@ -83,4 +84,12 @@ test("the app says which step is missing before a video can be made", () => {
 test("videos are named after what they are about", () => {
   assert.equal(videoFileName("Kesä mökillä, 2026!"), "videos/kesa-mokilla-2026.mp4");
   assert.equal(videoFileName("  "), "videos/short-video.mp4");
+});
+
+test("a video that should have a voice but has none says so", () => {
+  const job = { artifact_path: "videos/a.mp4", request: { use_tts: true }, used_tts: false };
+  assert.equal(madeWithoutVoice(job), true);
+  assert.equal(madeWithoutVoice({ ...job, used_tts: true }), false);
+  assert.equal(madeWithoutVoice({ ...job, request: { use_tts: false } }), false);
+  assert.equal(madeWithoutVoice({ ...job, artifact_path: null }), false);
 });
