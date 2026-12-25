@@ -477,6 +477,7 @@ impl RuntimeManager {
         for _ in 0..240 {
             if let Some(ref mut ch) = self.child {
                 if let Ok(Some(_exit)) = ch.try_wait() {
+                    note_runner_pid(None);
                     self.child = None;
                     self.active_model_id = None;
                     self.active_model_path = None;
@@ -655,7 +656,6 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
         let common = [
             home.join(".local/bin/llama-server"),
             home.join("Projects/llama.cpp/build/bin/llama-server"),
-            home.join("Projects/llama.cpp-b12367/build/bin/llama-server"),
         ];
         for cand in common {
             if cand.is_file() {

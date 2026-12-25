@@ -364,8 +364,8 @@ pub async fn read_workspace_file_raw(
     workspace_path: String,
     rel_path: String,
 ) -> Result<String, String> {
-    let root = Path::new(&workspace_path);
-    let target = keel_core::tools::confine_path(root, &rel_path).map_err(|e| e.to_string())?;
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    let target = keel_core::tools::confine_path(&root, &rel_path).map_err(|e| e.to_string())?;
     let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
     if meta.len() > 1024 * 1024 {
         return Err("File is larger than 1 MB preview limit".to_string());
@@ -380,8 +380,8 @@ pub async fn read_workspace_document(
     workspace_path: String,
     rel_path: String,
 ) -> Result<String, String> {
-    let target = keel_core::tools::confine_path(Path::new(&workspace_path), &rel_path)
-        .map_err(|e| e.to_string())?;
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    let target = keel_core::tools::confine_path(&root, &rel_path).map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
         if std::fs::metadata(&target)?.len() > keel_core::documents::MAX_FILE {
             anyhow::bail!("The Word file is too large for the preview");
@@ -399,8 +399,8 @@ pub async fn read_workspace_workbook(
     workspace_path: String,
     rel_path: String,
 ) -> Result<Vec<keel_core::spreadsheets::PreviewSheet>, String> {
-    let target = keel_core::tools::confine_path(Path::new(&workspace_path), &rel_path)
-        .map_err(|e| e.to_string())?;
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    let target = keel_core::tools::confine_path(&root, &rel_path).map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
         keel_core::spreadsheets::read_workbook_file(&target).map(keel_core::spreadsheets::preview)
     })
@@ -3274,8 +3274,8 @@ pub async fn read_workspace_png(
     workspace_path: String,
     rel_path: String,
 ) -> Result<String, String> {
-    keel_core::images::read_workspace_png(Path::new(&workspace_path), &rel_path)
-        .map_err(|e| e.to_string())
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    keel_core::images::read_workspace_png(&root, &rel_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3283,8 +3283,8 @@ pub async fn read_workspace_image(
     workspace_path: String,
     rel_path: String,
 ) -> Result<String, String> {
-    keel_core::images::read_workspace_image(Path::new(&workspace_path), &rel_path)
-        .map_err(|e| e.to_string())
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    keel_core::images::read_workspace_image(&root, &rel_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3323,8 +3323,8 @@ pub async fn read_workspace_video(
     workspace_path: String,
     rel_path: String,
 ) -> Result<String, String> {
-    keel_core::video::read_workspace_video(Path::new(&workspace_path), &rel_path)
-        .map_err(|e| e.to_string())
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    keel_core::video::read_workspace_video(&root, &rel_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3427,7 +3427,7 @@ pub async fn build_photo_slides(
     workspace_path: String,
     request: keel_core::carousel::CarouselBuildRequest,
 ) -> Result<keel_core::carousel::CarouselDeckSummary, String> {
-    let root = Path::new(&workspace_path).to_path_buf();
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || keel_core::carousel::build_carousel_deck(&root, &request))
         .await
         .map_err(|e| e.to_string())?
@@ -3438,7 +3438,7 @@ pub async fn build_photo_slides(
 pub async fn list_photo_slides(
     workspace_path: String,
 ) -> Result<Vec<keel_core::carousel::CarouselDeckSummary>, String> {
-    let root = Path::new(&workspace_path).to_path_buf();
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || keel_core::carousel::list_workspace_carousels(&root))
         .await
         .map_err(|e| e.to_string())
@@ -3450,7 +3450,7 @@ pub async fn save_slide_pictures(
     rel_path: String,
     pictures: Vec<String>,
 ) -> Result<String, String> {
-    let root = Path::new(&workspace_path).to_path_buf();
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
         keel_core::carousel::save_slide_pictures(&root, &rel_path, &pictures)
     })
@@ -3469,8 +3469,8 @@ pub async fn read_photo_slides_html(
             "Photo Slides preview only opens relative .html files inside your folder.".into(),
         );
     }
-    let root = Path::new(&workspace_path);
-    let target = keel_core::tools::confine_path(root, &rel_path).map_err(|e| e.to_string())?;
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    let target = keel_core::tools::confine_path(&root, &rel_path).map_err(|e| e.to_string())?;
     let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
     if meta.len() > 32 * 1024 * 1024 {
         return Err("Photo Slides file is larger than the 32 MB preview limit.".into());
@@ -3671,8 +3671,8 @@ pub async fn export_document_check_csv(
     questions: Vec<keel_core::decide::CheckQuestion>,
     results: Vec<keel_core::decide::CheckDocumentResult>,
 ) -> Result<String, String> {
-    keel_core::decide::save_csv(Path::new(&workspace_path), &questions, &results)
-        .map_err(|error| error.to_string())
+    let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
+    keel_core::decide::save_csv(&root, &questions, &results).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -4143,7 +4143,20 @@ pub async fn run_audio_tts(
     text: String,
     output_path: Option<String>,
 ) -> Result<String, String> {
-    run_audio_tts_prepared(&state, text, output_path).await
+    let confined = match output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(rel) => {
+            let dir = state.data_dir.join("audio-try");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let target = keel_core::tools::confine_path(&dir, rel).map_err(|e| e.to_string())?;
+            Some(target.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    run_audio_tts_prepared(&state, text, confined).await
 }
 
 /// Downloads one of Keel's own tools. Cancelling is not an error: the returned

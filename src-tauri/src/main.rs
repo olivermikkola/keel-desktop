@@ -387,7 +387,10 @@ fn main() {
             }
             Response::builder()
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts allow-modals")
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox allow-scripts allow-modals; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'",
+                )
                 .body(&include_bytes!("../../ui/preview-frame.html")[..])
                 .unwrap()
         })
