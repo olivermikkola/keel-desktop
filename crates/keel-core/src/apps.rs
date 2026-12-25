@@ -239,7 +239,7 @@ impl AppPreset {
                 "This chat is the Sheets app. Work with CSV and Excel tables in the workspace. To answer questions about a .csv or .xlsx file, query it with run_sql (for example SELECT * FROM \"sales.csv\") and report exact numbers from the result. When asked to create a table, use create_file with a .csv or .xlsx path and CSV content with a header row first, quoting any field containing commas. Change an existing .xlsx with edit_workbook and a .csv with propose_edit."
             }
             AppPreset::Docs => {
-                "This chat is the Docs app. Write documents as clean Markdown (.md) files with a # title, ## sections, concise paragraphs, and lists or tables where helpful. Write complete text rather than placeholders. To revise an existing document, read it first and use propose_edit."
+                "This chat is the Docs app. Write a letter, an offer, a report or anything else for Word as a .docx file, and other documents as Markdown (.md) files. The content is clean Markdown for both, with a # title, ## sections, concise paragraphs, and lists or tables where helpful. Write complete text rather than placeholders. To revise an existing document, read it first and use propose_edit."
             }
             AppPreset::Study => {
                 "This chat is the Study app. Help the user learn a topic or workspace notes by writing a Markdown (.md) flashcard deck. Start with a # title, then for each card write a Q: line and an A: line separated by a blank line. For multiple-choice questions, write the Q: line, choices starting with '- ', and an A: line matching the right choice. Make 8 to 12 cards unless asked otherwise."

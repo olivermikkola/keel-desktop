@@ -54,3 +54,9 @@ test("CSV files from European Excel split on semicolons and keep their decimals"
   assert.deepEqual(csvTable("a,b\n1,2,3").headers, ["a", "b", ""]);
   assert.deepEqual(csvTable("").headers, []);
 });
+
+test("a date is not a list, and a list keeps its first number", () => {
+  assert.equal(renderMarkdown("24. joulukuuta 2026"), "<p>24. joulukuuta 2026</p>");
+  assert.match(renderMarkdown("3. Third\n4. Fourth"), /<ol start="3">\n<li>Third<\/li>\n<li>Fourth/);
+  assert.match(renderMarkdown("1. Call 2026 people"), /^<ol>/);
+});

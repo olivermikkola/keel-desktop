@@ -59,5 +59,7 @@ pub mod video;
 pub mod video_setup;
 pub mod voice;
 pub mod voice_setup;
+pub mod word;
+mod word_create;
 pub mod workbook_edit;
 pub mod worktrees;

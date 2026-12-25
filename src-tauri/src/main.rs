@@ -582,6 +582,8 @@ fn main() {
             commands::read_workspace_file_raw,
             commands::read_workspace_workbook,
             commands::preview_workbook_draft,
+            commands::read_workspace_document,
+            commands::preview_word_draft,
             commands::create_session,
             commands::import_keel_session,
             commands::reveal_keel_session_log,

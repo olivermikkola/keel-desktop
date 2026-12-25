@@ -59,7 +59,7 @@ import {
   shortPath,
 } from "./state.js";
 import { bindPhones, phonesHtml } from "./phones.js";
-import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, renderWorkbook, inlineWorkspaceImages, isWorkbook } from "./viewers.js";
+import { renderCodeView, renderDiffHtml, renderDiffView, renderViewer, renderDocument, renderWorkbook, inlineWorkspaceImages, isWordFile, isWorkbook } from "./viewers.js";
 import { forgetTyped, hasTypedText, redrawKeepingText } from "./typed.js";
 import { createWelcome } from "./welcome.js";
 
@@ -252,8 +252,8 @@ const everyday = createEveryday({
       return;
     }
     const kind = (item.kind || "").toLowerCase();
-    const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : kind === "md" ? "docs" : "general";
-    const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
+    const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : ["md", "docx"].includes(kind) ? "docs" : "general";
+    const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "docx", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
     const existing = (appState.bootstrap?.sessions || []).find((session) => session.id === item.conversation_id)
       || chatsToOpen(appState.bootstrap?.sessions).find((session) =>
         session.workspace_path === item.workspace_path && modeForPreset(session.app_preset) === "work",
@@ -2636,9 +2636,11 @@ async function loadViewerContent() {
       return;
     }
     let sheets = null;
-    if (isWorkbook(file)) {
+    let word = null;
+    if (isWorkbook(file) || isWordFile(file)) {
       try {
-        sheets = await invoke("preview_workbook_draft", { sessionId, editId: draft.id });
+        if (isWordFile(file)) word = await invoke("preview_word_draft", { sessionId, editId: draft.id });
+        else sheets = await invoke("preview_workbook_draft", { sessionId, editId: draft.id });
       } catch (err) {
         if (!outdated()) els.viewerContent.innerHTML = `<div class="viewer-empty">${escapeHtml(String(err))}</div>`;
         return;
@@ -2653,6 +2655,7 @@ async function loadViewerContent() {
     if (outdated() || appState.session?.id !== sessionId || appState.viewerFile !== file || appState.viewerTab !== "preview"
         || !appState.session.staged_edits.some((edit) => edit.id === draft.id && waitingFile(edit))) return;
     if (sheets) renderWorkbook(els.viewerContent, sheets);
+    else if (word !== null) renderDocument(els.viewerContent, word);
     else renderViewer(els.viewerContent, file, content, { draft: true, onFixPage: askToFixPage });
     const bar = document.createElement("div");
     bar.className = "viewer-toolbar creative-draft-bar";
@@ -2683,6 +2686,11 @@ async function loadViewerContent() {
     if (isWorkbook(appState.viewerFile)) {
       const sheets = await invoke("read_workspace_workbook", { workspacePath: ws, relPath: appState.viewerFile });
       if (!outdated()) renderWorkbook(els.viewerContent, sheets);
+      return;
+    }
+    if (isWordFile(appState.viewerFile)) {
+      const text = await invoke("read_workspace_document", { workspacePath: ws, relPath: appState.viewerFile });
+      if (!outdated()) renderDocument(els.viewerContent, text);
       return;
     }
     let content = await invoke("read_workspace_file_raw", {

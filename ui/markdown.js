@@ -58,9 +58,10 @@ export function renderMarkdown(raw = "") {
       flush(); flushQuote(); closeList(); const level = trimmed.indexOf(" "); out.push(`<h${level}>${formatInline(trimmed.slice(level + 1))}</h${level}>`);
     } else if (/^([-*_])(?:\s*\1){2,}\s*$/.test(trimmed)) { flush(); flushQuote(); closeList(); out.push("<hr>"); }
     else if (/^>\s?/.test(trimmed)) { flush(); closeList(); quote.push(trimmed.replace(/^>\s?/, "")); }
-    else if (/^(?:[-*+]\s+|\d+[.)]\s+)/.test(trimmed)) {
+    // "24. joulukuuta 2026" is a date, not the 24th item of a list.
+    else if (/^(?:[-*+]\s+|\d+[.)]\s+)/.test(trimmed) && !/^\d{1,2}\.\s+(?:\p{Ll}+\s+\d{4}(?!\d)|\p{L}+\s+\d{4}\s*(?:$|[,.:;)]))/u.test(trimmed)) {
       flush(); flushQuote(); const kind = /^\d/.test(trimmed) ? "ol" : "ul";
-      if (list !== kind) { closeList(); list = kind; out.push(`<${kind}>`); }
+      if (list !== kind) { closeList(); list = kind; const first = parseInt(trimmed, 10); out.push(first > 1 ? `<ol start="${first}">` : `<${kind}>`); }
       const itemBody = trimmed.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, "");
       const task = kind === "ul" ? itemBody.match(/^\[([ xX])\]\s+(.*)$/) : null;
       if (task) {

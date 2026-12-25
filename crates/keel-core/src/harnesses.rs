@@ -911,6 +911,7 @@ fn staged_edit_from_cli_file_edit(
         removed_lines: removed,
         cells: Vec::new(),
         saved_sha256: None,
+        word_undo: None,
         status: if shadow {
             StagedEditStatus::Pending
         } else {

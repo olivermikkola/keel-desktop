@@ -671,6 +671,7 @@ pub fn fixture_edit(path: &str, old: &str, new: &str) -> StagedEdit {
         removed_lines: 0,
         cells: Vec::new(),
         saved_sha256: None,
+        word_undo: None,
         status: StagedEditStatus::Pending,
     }
 }

@@ -45,7 +45,7 @@ Fixes that came out of this round:
 | **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
 | **Short Videos** | Needs FFmpeg. One button gets it on Windows and Mac; on Linux the user must install it. |
 | **Keel Code engine** | Must be installed separately; without it, Code falls back to a simpler built-in engine. |
-| **Word** | Reads `.docx` but cannot write it. Old `.doc`/`.xls` and PowerPoint are not supported. |
+| **Word** | Text in headers, footers, footnotes, and text boxes is not changed, and Word's "track changes" is not used. Old `.doc`/`.xls` and PowerPoint are not supported. |
 | **Photo Slides** | Promises social media posts but saves a web page. Instagram and the others need pictures. |
 | **Library** | Empty after a month of use, because it shows only files approved in Keel. |
 | **Connectors** | A folder, spreadsheets, read-only Gmail and GitHub for Keelbot jobs, and custom tools for developers. No calendar or cloud drive, and nothing that sends. |
@@ -98,7 +98,7 @@ Still to do:
 
 ### 3. Office files
 
-- Write and edit Word files, with the same preview and undo as Excel.
+- Write and edit Word files, with the same preview and undo as Excel: done. Not yet opened in Microsoft Word itself, only in LibreOffice.
 - Excel: insert rows and add sheets to an existing file.
 - Photo Slides: save as PNG pictures.
 - Read PowerPoint. Read scanned papers without installing anything.
