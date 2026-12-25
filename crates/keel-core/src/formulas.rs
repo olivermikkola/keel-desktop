@@ -42,7 +42,7 @@ enum Token {
     Unknown,
 }
 
-const LAST_ROW: usize = 1_048_575;
+pub(crate) const LAST_ROW: usize = 1_048_575;
 const LAST_COLUMN: usize = 16_383;
 
 /// "B4" or "$B$4" as row and column counted from 0.

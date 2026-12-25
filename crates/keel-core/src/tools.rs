@@ -10,6 +10,7 @@ use crate::spreadsheets::SHEET_HEADING;
 use crate::sql_sandbox::run_sql_in_workspace;
 use crate::word;
 use crate::workbook_edit::{self, CellChange};
+use crate::workbook_shape::{self, Shape};
 
 const DEFAULT_READ_BYTES: usize = 16 * 1024;
 const MAX_RANGE_READ_BYTES: usize = 24 * 1024;
@@ -93,8 +94,18 @@ pub struct StagedEdit {
     pub saved_sha256: Option<String>,
     /// What this edit replaced in a Word file, once it is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub word_undo: Option<word::Undo>,
+    pub word_undo: Option<Box<word::Undo>>,
+    /// Rows and sheets added to an Excel workbook, before `cells` are filled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<Shape>,
     pub status: StagedEditStatus,
+}
+
+impl StagedEdit {
+    /// Changes an existing Excel workbook.
+    fn changes_workbook(&self) -> bool {
+        !self.cells.is_empty() || !self.shapes.is_empty()
+    }
 }
 
 /// Add an edit, or replace the earlier version of the same edit.
@@ -116,11 +127,11 @@ pub fn waiting_draft<'a>(
     let resolved = confine_path(root, path).ok()?;
     let draft = edits.iter().rev().find(|edit| {
         edit.status == StagedEditStatus::Pending
-            && (edit.new_content.is_some() || !edit.cells.is_empty())
+            && (edit.new_content.is_some() || edit.changes_workbook())
             && matches!(edit.kind, StagedEditKind::Edit | StagedEditKind::Create)
             && confine_path(root, &edit.path).is_ok_and(|waiting| waiting == resolved)
     })?;
-    if !draft.cells.is_empty() {
+    if draft.changes_workbook() {
         // Fails when the workbook has other values now than the draft was made from.
         return workbook_bytes(root, draft).is_ok().then_some(draft);
     }
@@ -850,6 +861,7 @@ fn build_word_edit(
         cells: Vec::new(),
         saved_sha256: None,
         word_undo: None,
+        shapes: Vec::new(),
         status: StagedEditStatus::Pending,
     })
 }
@@ -865,7 +877,7 @@ fn save_word_edit(root: &Path, path: &Path, edit: &mut StagedEdit) -> Result<()>
             ensure_draft_is_current(path, edit)?;
             let content = edit.new_content.as_deref().context("Nothing to write")?;
             let made = word::edit(&std::fs::read(path)?, content)?;
-            edit.word_undo = Some(made.undo);
+            edit.word_undo = Some(Box::new(made.undo));
             made.bytes
         }
     };
@@ -891,13 +903,13 @@ fn undo_word_edit(path: &Path, edit: &StagedEdit) -> Result<()> {
 
 /// The workbook that a waiting change makes.
 pub fn workbook_bytes(root: &Path, edit: &StagedEdit) -> Result<workbook_edit::Edited> {
-    if edit.cells.is_empty() {
+    if !edit.changes_workbook() {
         let content = edit.new_content.as_deref().context("Nothing to write")?;
         return workbook_edit::create_workbook(content);
     }
     let saved = std::fs::read(confine_path(root, &edit.path)?)
         .with_context(|| format!("Cannot read {}", edit.path))?;
-    workbook_edit::apply_changes(&saved, &edit.cells)
+    workbook_shape::apply(&saved, &edit.shapes, &edit.cells)
 }
 
 fn save_workbook(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -951,7 +963,7 @@ pub fn build_workbook_edit(
     root: &Path,
     draft: Option<&StagedEdit>,
     path: &str,
-    changes: &serde_json::Value,
+    args: &serde_json::Value,
 ) -> Result<(StagedEdit, String)> {
     ensure_not_mcp_config(root, path)?;
     let resolved = confine_path(root, path)?;
@@ -961,12 +973,41 @@ pub fn build_workbook_edit(
     if draft.is_some_and(|edit| edit.new_content.is_some()) {
         bail!("{path} is new and waits for the user. To change it, call create_file again with its full content.");
     }
-    let sheets = crate::spreadsheets::read_workbook_file(&resolved)
+    // Checks the size too.
+    crate::spreadsheets::read_workbook_file(&resolved)
         .with_context(|| format!("Cannot read {path}"))?;
-    let cells = workbook_edit::merge_changes(
-        draft.map_or(&[], |edit| edit.cells.as_slice()),
-        workbook_edit::parse_changes(&sheets, changes)?,
-    );
+    let saved = std::fs::read(&resolved)?;
+    let mut shapes = draft.map_or(Vec::new(), |edit| edit.shapes.clone());
+    let mut cells = draft.map_or(Vec::new(), |edit| edit.cells.clone());
+    let shaped = if shapes.is_empty() {
+        saved
+    } else {
+        workbook_shape::apply(&saved, &shapes, &[])?.bytes
+    };
+    let (shaped, new_shapes, new_cells) =
+        workbook_shape::parse_shapes(&shaped, args.get("insert_rows"), args.get("add_sheets"))?;
+    for shape in &new_shapes {
+        workbook_shape::move_changes(&mut cells, shape)?;
+    }
+    shapes.extend(new_shapes);
+    cells = workbook_edit::merge_changes(&cells, new_cells);
+    let none = |changes: &&serde_json::Value| {
+        changes.is_null() || changes.as_array().is_some_and(Vec::is_empty) || **changes == ""
+    };
+    match args.get("changes").filter(|changes| !none(changes)) {
+        Some(changes) => {
+            let sheets = crate::spreadsheets::read_workbook(&shaped)?;
+            let later = workbook_edit::parse_changes(&sheets, changes)?;
+            cells = workbook_edit::merge_changes(&cells, later);
+        }
+        None if args.get("insert_rows").is_none() && args.get("add_sheets").is_none() => {
+            bail!("Missing `changes`")
+        }
+        None => {}
+    }
+    if shapes.is_empty() && cells.is_empty() {
+        bail!("There is nothing to change");
+    }
     let edit = StagedEdit {
         id: draft.map_or_else(|| uuid::Uuid::new_v4().to_string(), |edit| edit.id.clone()),
         kind: StagedEditKind::Edit,
@@ -975,12 +1016,13 @@ pub fn build_workbook_edit(
         summary: format!("Edit {path}"),
         old_content: None,
         new_content: None,
-        diff: workbook_edit::diff(path, &cells),
-        added_lines: cells.len(),
+        diff: workbook_shape::diff(path, &shapes, &cells),
+        added_lines: cells.len() + shapes.len(),
         removed_lines: cells.len(),
         cells,
         saved_sha256: None,
         word_undo: None,
+        shapes,
         status: StagedEditStatus::Pending,
     };
     // Finds problems while the model can still fix them.
@@ -1100,6 +1142,7 @@ pub fn build_staged_edit_on(
                 cells: Vec::new(),
                 saved_sha256: None,
                 word_undo: None,
+                shapes: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1130,6 +1173,7 @@ pub fn build_staged_edit_on(
                 cells: Vec::new(),
                 saved_sha256: None,
                 word_undo: None,
+                shapes: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1154,6 +1198,7 @@ pub fn build_staged_edit_on(
                 cells: Vec::new(),
                 saved_sha256: None,
                 word_undo: None,
+                shapes: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1195,6 +1240,7 @@ pub fn build_staged_edit_on(
                 cells: Vec::new(),
                 saved_sha256: None,
                 word_undo: None,
+                shapes: Vec::new(),
                 status: StagedEditStatus::Pending,
             })
         }
@@ -1307,12 +1353,11 @@ pub fn undo_applied_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
                 .with_context(|| format!("The rename of {} can't be undone", edit.path))?;
             std::fs::rename(&moved, &resolved)?;
         }
-        _ if !edit.cells.is_empty() => {
+        _ if edit.changes_workbook() => {
             let saved = std::fs::read(&resolved)
                 .with_context(|| format!("Reading {} before undoing", edit.path))?;
-            let restored =
-                workbook_edit::apply_changes(&saved, &workbook_edit::reversed(&edit.cells))?;
-            save_workbook(&resolved, &restored.bytes)?;
+            let restored = workbook_shape::undo(&saved, &edit.shapes, &edit.cells)?;
+            save_workbook(&resolved, &restored)?;
         }
         StagedEditKind::Edit | StagedEditKind::Create if word::is_document(&resolved) => {
             undo_word_edit(&resolved, edit)?;
@@ -1505,7 +1550,7 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
         StagedEditKind::Edit | StagedEditKind::Create
             if crate::spreadsheets::is_workbook(&resolved) =>
         {
-            if edit.cells.is_empty() && resolved.exists() {
+            if !edit.changes_workbook() && resolved.exists() {
                 bail!("{} exists already, so it was not replaced", edit.path);
             }
             let made = workbook_bytes(root, edit)?;
@@ -1815,7 +1860,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "edit_workbook",
-                "description": "Change cells in an existing Excel file (.xlsx). Formatting, formulas and other sheets stay as they are, and totals are recalculated. To add a row, fill the cells of the first free row. An empty value clears a cell.",
+                "description": "Change an existing Excel file (.xlsx): set cells, insert rows, add sheets. Formatting, formulas and other sheets stay as they are, and totals are recalculated. To add a row at the end of a table, fill the cells of the first free row. When a total or other content is below the table, insert a row above it with `insert_rows` and fill it with `changes` in the same call. An empty value clears a cell.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1829,10 +1874,34 @@ pub fn openai_tool_schemas(
                                     "value": { "type": "string", "description": "Text, 1850.5, 2027-01-08 or =SUM(B2:B9)" }
                                 },
                                 "required": ["cell", "value"]
+                            },
+                            "description": "Cells to set. Count rows as they are after `insert_rows`."
+                        },
+                        "insert_rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "sheet": { "type": "string" },
+                                    "row": { "type": "integer", "description": "The new rows go above this row and push it down" },
+                                    "count": { "type": "integer", "description": "How many rows, 1 if left out" }
+                                },
+                                "required": ["sheet", "row"]
+                            }
+                        },
+                        "add_sheets": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "content": { "type": "string", "description": "The rows as CSV. Formulas such as =SUM(Sheet1!B2:B9) are allowed" }
+                                },
+                                "required": ["name", "content"]
                             }
                         }
                     },
-                    "required": ["path", "changes"]
+                    "required": ["path"]
                 }
             }
         }),
@@ -1976,6 +2045,7 @@ mod tests {
             cells: Vec::new(),
             saved_sha256: None,
             word_undo: None,
+            shapes: Vec::new(),
             status: StagedEditStatus::Applied,
         }
     }
@@ -2363,6 +2433,7 @@ mod tests {
             cells: Vec::new(),
             saved_sha256: None,
             word_undo: None,
+            shapes: Vec::new(),
             status: StagedEditStatus::Pending,
         };
         apply_staged_edit(&dir, &mut edit).unwrap();
@@ -2422,13 +2493,51 @@ mod tests {
     }
 
     #[test]
+    fn rows_and_sheets_can_join_a_waiting_edit_and_are_undone_with_it() {
+        let dir = std::env::temp_dir().join(format!("keel_xlsx_rows_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Kulut.xlsx");
+        std::fs::write(&file, crate::spreadsheets::tests::expenses()).unwrap();
+        let text = || read_workspace_file(&dir, "Kulut.xlsx", None, None).unwrap();
+        let old = text();
+        let first = serde_json::json!({"changes": [{"cell": "Kulut!C7", "value": "100"}]});
+        let (first, note) = build_workbook_edit(&dir, None, "Kulut.xlsx", &first).unwrap();
+        assert!(note.starts_with("Recalculated: Kulut!C8 = "), "{note}");
+        let waiting = vec![first];
+        // C7 is C8 now, and the total is in C9.
+        let more = serde_json::json!({
+            "insert_rows": "[{\"sheet\": \"Kulut\", \"row\": \"6\"}]",
+            "add_sheets": {"name": "Uusi", "content": "Summa\n=Kulut!C9"},
+            "changes": [{"cell": "Kulut!B6", "value": "Prisma"}, {"cell": "Kulut!C6", "value": 1000}],
+        });
+        let draft = waiting_draft(&dir, &waiting, "Kulut.xlsx");
+        let (mut edit, note) = build_workbook_edit(&dir, draft, "Kulut.xlsx", &more).unwrap();
+        assert_eq!((&edit.id, edit.shapes.len()), (&waiting[0].id, 2));
+        assert!(edit.diff.contains("+ Kulut!C8: 100\n"), "{}", edit.diff);
+        assert!(note.contains("Kulut!C9 = "), "{note}");
+        assert!(waiting_draft(&dir, std::slice::from_ref(&edit), "Kulut.xlsx").is_some());
+
+        // An edit is stored with its chat before it is approved.
+        edit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        apply_staged_edit(&dir, &mut edit).unwrap();
+        let new = text();
+        assert!(
+            new.contains("Prisma") && new.contains("## Sheet: Uusi"),
+            "{new}"
+        );
+        undo_applied_edit(&dir, &mut edit).unwrap();
+        assert_eq!(text(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_workbook_edit_waits_grows_saves_and_undoes() {
         let dir = std::env::temp_dir().join(format!("keel_xlsx_edit_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Kulut.xlsx");
         let book = crate::spreadsheets::tests::expenses();
         std::fs::write(&file, &book).unwrap();
-        let change = |cell: &str, value: &str| serde_json::json!([{"cell": cell, "value": value}]);
+        let change = |cell: &str, value: &str| serde_json::json!({"changes": [{"cell": cell, "value": value}]});
 
         let (first, note) =
             build_workbook_edit(&dir, None, "Kulut.xlsx", &change("Kulut!C5", "138.9")).unwrap();

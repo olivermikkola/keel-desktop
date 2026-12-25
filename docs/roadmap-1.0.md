@@ -99,7 +99,7 @@ Still to do:
 ### 3. Office files
 
 - Write and edit Word files, with the same preview and undo as Excel: done. Not yet opened in Microsoft Word itself, only in LibreOffice.
-- Excel: insert rows and add sheets to an existing file.
+- Excel: insert rows and add sheets to an existing file: done. Keel itself cannot calculate `SUMIF` yet, so such a cell shows its value first in Excel.
 - Photo Slides: save as PNG pictures.
 - Read PowerPoint. Read scanned papers without installing anything.
 

@@ -62,4 +62,5 @@ pub mod voice_setup;
 pub mod word;
 mod word_create;
 pub mod workbook_edit;
+pub mod workbook_shape;
 pub mod worktrees;

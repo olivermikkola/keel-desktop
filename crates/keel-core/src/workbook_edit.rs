@@ -158,7 +158,7 @@ fn parse_value(value: &serde_json::Value) -> Result<CellInput> {
     }
 }
 
-fn input_text(input: &CellInput) -> String {
+pub(crate) fn input_text(input: &CellInput) -> String {
     match input {
         CellInput::Empty => "(empty)".into(),
         CellInput::Number(n) => number_text(*n),
@@ -322,39 +322,39 @@ pub fn ensure_not_open(path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // The file's own XML
 
-type Span = (usize, usize);
+pub(crate) type Span = (usize, usize);
 
-struct XmlCell {
-    column: usize,
-    span: Span,
+pub(crate) struct XmlCell {
+    pub(crate) column: usize,
+    pub(crate) span: Span,
     /// The start tag's attributes as written.
-    attributes: Vec<(String, String)>,
-    formula: Option<Span>,
+    pub(crate) attributes: Vec<(String, String)>,
+    pub(crate) formula: Option<Span>,
     /// Other cells take their formula from this one.
-    shared: bool,
+    pub(crate) shared: bool,
 }
 
-struct XmlRow {
-    number: usize,
-    tag: Span,
-    self_closed: bool,
+pub(crate) struct XmlRow {
+    pub(crate) number: usize,
+    pub(crate) tag: Span,
+    pub(crate) self_closed: bool,
     /// Where the closing tag starts.
-    end: usize,
-    cells: Vec<XmlCell>,
+    pub(crate) end: usize,
+    pub(crate) cells: Vec<XmlCell>,
 }
 
-struct XmlSheet {
-    prefix: String,
-    data_tag: Span,
-    self_closed: bool,
-    data_end: usize,
-    dimension: Option<Span>,
-    merged: Vec<((usize, usize), (usize, usize))>,
-    protected: bool,
-    rows: Vec<XmlRow>,
+pub(crate) struct XmlSheet {
+    pub(crate) prefix: String,
+    pub(crate) data_tag: Span,
+    pub(crate) self_closed: bool,
+    pub(crate) data_end: usize,
+    pub(crate) dimension: Option<Span>,
+    pub(crate) merged: Vec<((usize, usize), (usize, usize))>,
+    pub(crate) protected: bool,
+    pub(crate) rows: Vec<XmlRow>,
 }
 
-fn attributes(tag: &BytesStart) -> Result<Vec<(String, String)>> {
+pub(crate) fn attributes(tag: &BytesStart) -> Result<Vec<(String, String)>> {
     tag.attributes()
         .map(|attribute| {
             let attribute = attribute?;
@@ -366,14 +366,14 @@ fn attributes(tag: &BytesStart) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-fn get<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn get<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
     attributes
         .iter()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.as_str())
 }
 
-fn parse_sheet(xml: &str) -> Result<XmlSheet> {
+pub(crate) fn parse_sheet(xml: &str) -> Result<XmlSheet> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut sheet = XmlSheet {
         prefix: String::new(),
@@ -498,7 +498,7 @@ fn parse_sheet(xml: &str) -> Result<XmlSheet> {
     Ok(sheet)
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let allowed: String = text
         .chars()
         .filter(|&c| c >= ' ' || matches!(c, '\n' | '\t'))
@@ -629,15 +629,15 @@ fn rewrite_sheet(xml: &str, sheet: &XmlSheet, writes: &BTreeMap<Position, CellWr
 }
 
 /// The workbook's cell formats, as far as dates are concerned.
-struct Styles {
-    xml: String,
+pub(crate) struct Styles {
+    pub(crate) xml: String,
     /// Each format's place in the file and whether it shows a date.
-    formats: Vec<(Span, bool)>,
-    changed: bool,
+    pub(crate) formats: Vec<(Span, bool)>,
+    pub(crate) changed: bool,
 }
 
 impl Styles {
-    fn parse(xml: String) -> Result<Self> {
+    pub(crate) fn parse(xml: String) -> Result<Self> {
         let mut reader = quick_xml::Reader::from_str(&xml);
         let mut custom: HashSet<String> = HashSet::new();
         let mut formats: Vec<(Span, bool)> = Vec::new();
@@ -714,9 +714,68 @@ impl Styles {
             attribute.replace_all(&xf[name_end..tag_end], ""),
             &xf[tag_end..]
         );
+        self.add_format(&copy, true).map(Some)
+    }
+
+    /// The format of a heading: like an empty cell, in bold.
+    pub(crate) fn bold_format(&mut self) -> Result<Option<usize>> {
+        let fonts = Regex::new(r"(?s)<((?:\w+:)?)fonts\b[^>]*>(.*?)</(?:\w+:)?fonts>")?;
+        let one = Regex::new(r"(?s)<(?:\w+:)?font\s*/>|<(?:\w+:)?font\b.*?</(?:\w+:)?font>")?;
+        let font_id = Regex::new(r#"\s(fontId|applyFont)="[^"]*""#)?;
+        let Some(&((start, end), _)) = self.formats.first() else {
+            return Ok(None);
+        };
+        let plain = self.xml[start..end].to_string();
+        let Some(found) = fonts.captures(&self.xml) else {
+            return Ok(None);
+        };
+        let inner = found.get(2).context("Unreadable fonts")?;
+        let list: Vec<&str> = one.find_iter(inner.as_str()).map(|m| m.as_str()).collect();
+        let base = Regex::new(r#"\sfontId="(\d+)""#)?
+            .captures(&plain)
+            .and_then(|c| c[1].parse::<usize>().ok())
+            .unwrap_or(0);
+        let Some(font) = list.get(base) else {
+            return Ok(None);
+        };
+        let p = &found[1];
+        let bold = if font.ends_with("/>") {
+            format!("<{p}font><{p}b/></{p}font>")
+        } else {
+            // Bold comes first in a font.
+            let old = Regex::new(r"<(?:\w+:)?b(?:\s[^>]*)?/>")?.replace_all(font, "");
+            let open = old.find('>').context("Unreadable fonts")? + 1;
+            format!("{}<{p}b/>{}", &old[..open], &old[open..])
+        };
+        let (id, at) = (list.len(), inner.end());
+        let mut xml = format!("{}{bold}{}", &self.xml[..at], &self.xml[at..]);
+        let count = Regex::new(r#"(<(?:\w+:)?fonts\b[^>]*?\scount=")\d+"#)?;
+        xml = count
+            .replace(&xml, |c: &regex::Captures| format!("{}{}", &c[1], id + 1))
+            .into_owned();
+        // Everything after the fonts has moved.
+        *self = Self::parse(xml)?;
+        let name_end = plain
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .context("Unreadable cell format")?;
+        let tag_end = plain.find('>').context("Unreadable cell format")?;
+        let copy = format!(
+            "{} fontId=\"{id}\" applyFont=\"1\"{}{}",
+            &plain[..name_end],
+            font_id.replace_all(&plain[name_end..tag_end], ""),
+            &plain[tag_end..]
+        );
+        self.add_format(&copy, false).map(Some)
+    }
+
+    fn add_format(&mut self, copy: &str, date: bool) -> Result<usize> {
+        let same = |((start, end), _): &(Span, bool)| &self.xml[*start..*end] == copy;
+        if let Some(index) = self.formats.iter().position(same) {
+            return Ok(index);
+        }
         let last = self.formats.last().context("No cell formats")?.0 .1;
-        self.xml.insert_str(last, &copy);
-        self.formats.push(((last, last + copy.len()), true));
+        self.xml.insert_str(last, copy);
+        self.formats.push(((last, last + copy.len()), date));
         let count = Regex::new(r#"(<(?:\w+:)?cellXfs\b[^>]*?\scount=")\d+"#)?;
         let total = self.formats.len();
         let before = self.xml.len();
@@ -729,7 +788,7 @@ impl Styles {
             *span = (span.0 + moved, span.1 + moved);
         }
         self.changed = true;
-        Ok(Some(total - 1))
+        Ok(total - 1)
     }
 }
 
@@ -756,18 +815,18 @@ fn is_date_code(code: &str) -> bool {
     !bare.contains("general") && bare.contains('d') || bare.contains("yy")
 }
 
-struct Package {
-    parts: BTreeMap<String, String>,
-    workbook: String,
-    links: String,
+pub(crate) struct Package {
+    pub(crate) parts: BTreeMap<String, String>,
+    pub(crate) workbook: String,
+    pub(crate) links: String,
     /// Sheet name and the part that holds it.
-    sheets: Vec<(String, String)>,
-    styles: Option<String>,
-    base_1904: bool,
-    changed: HashSet<String>,
+    pub(crate) sheets: Vec<(String, String)>,
+    pub(crate) styles: Option<String>,
+    pub(crate) base_1904: bool,
+    pub(crate) changed: HashSet<String>,
 }
 
-fn part(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String> {
+pub(crate) fn part(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String> {
     let mut text = String::new();
     archive
         .by_name(name)
@@ -778,7 +837,7 @@ fn part(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Stri
 }
 
 /// Id, type and target of each relationship.
-fn relationships(xml: &str, folder: &str) -> Result<Vec<(String, String, String)>> {
+pub(crate) fn relationships(xml: &str, folder: &str) -> Result<Vec<(String, String, String)>> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut out = Vec::new();
     loop {
@@ -802,7 +861,7 @@ fn relationships(xml: &str, folder: &str) -> Result<Vec<(String, String, String)
 }
 
 impl Package {
-    fn open(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Self> {
+    pub(crate) fn open(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Self> {
         let workbook = relationships(&part(archive, "_rels/.rels")?, "")?
             .into_iter()
             .find(|(_, kind, _)| kind.ends_with("/officeDocument"))
@@ -860,14 +919,14 @@ impl Package {
         })
     }
 
-    fn set(&mut self, name: &str, xml: String) {
+    pub(crate) fn set(&mut self, name: &str, xml: String) {
         self.parts.insert(name.to_string(), xml);
         self.changed.insert(name.to_string());
     }
 
     /// Asks Excel to calculate everything when it opens the file, and drops its list of formula
     /// cells, which would be wrong and which Excel makes again by itself.
-    fn ask_for_calculation(
+    pub(crate) fn ask_for_calculation(
         &mut self,
         archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     ) -> Result<Vec<String>> {
@@ -1048,10 +1107,55 @@ pub fn apply_changes(bytes: &[u8], changes: &[CellChange]) -> Result<Edited> {
     }
     let removed = package.ask_for_calculation(&mut archive)?;
 
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::with_capacity(bytes.len() + 4096)));
+    let bytes = save(&mut archive, &package, &removed)?;
+    let after = read_stored(&bytes).context("The changed workbook could not be read back")?;
+    verify(&before, &after, &wanted, &results)?;
+    Ok(Edited {
+        bytes,
+        note: results_note(&names, &results),
+    })
+}
+
+/// Excel refuses a whole file for one prefix that is not declared. The reader does not mind.
+fn ensure_prefixes_known(xml: &str) -> Result<()> {
+    use quick_xml::name::ResolveResult;
+    let mut reader = quick_xml::NsReader::from_str(xml);
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let mut found = vec![reader.resolve_element(tag.name()).0];
+                for attribute in tag.attributes() {
+                    found.push(reader.resolve_attribute(attribute?.key).0);
+                }
+                for result in found {
+                    if let ResolveResult::Unknown(prefix) = result {
+                        bail!("The prefix {} is unknown", String::from_utf8_lossy(&prefix));
+                    }
+                }
+            }
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// The file with the changed parts. All others are copied as they are.
+pub(crate) fn save(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    package: &Package,
+    removed: &[String],
+) -> Result<Vec<u8>> {
+    for name in &package.changed {
+        ensure_prefixes_known(&package.parts[name]).with_context(|| {
+            format!("Keel could not write {name} correctly, so nothing was saved")
+        })?;
+    }
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut new = package.changed.clone();
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index)?;
         let name = file.name().to_string();
+        new.remove(&name);
         if removed.contains(&name) {
             continue;
         }
@@ -1063,13 +1167,11 @@ pub fn apply_changes(bytes: &[u8], changes: &[CellChange]) -> Result<Edited> {
             writer.raw_copy_file(file)?;
         }
     }
-    let bytes = writer.finish()?.into_inner();
-    let after = read_stored(&bytes).context("The changed workbook could not be read back")?;
-    verify(&before, &after, &wanted, &results)?;
-    Ok(Edited {
-        bytes,
-        note: results_note(&names, &results),
-    })
+    for name in new {
+        writer.start_file(&name, zip::write::SimpleFileOptions::default())?;
+        writer.write_all(package.parts[&name].as_bytes())?;
+    }
+    Ok(writer.finish()?.into_inner())
 }
 
 fn same_input(a: &CellInput, b: &CellInput) -> bool {
@@ -1267,7 +1369,7 @@ pub fn create_workbook(content: &str) -> Result<Edited> {
     apply_changes(&bytes, &later)
 }
 
-fn parse_rows(text: &str) -> Result<Vec<Vec<CellInput>>> {
+pub(crate) fn parse_rows(text: &str) -> Result<Vec<Vec<CellInput>>> {
     let delimiter = csv_table(text).1;
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)

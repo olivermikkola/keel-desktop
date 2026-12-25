@@ -1129,9 +1129,8 @@ where
                 .get("path")
                 .and_then(|v| v.as_str())
                 .context("Missing `path`")?;
-            let changes = args.get("changes").context("Missing `changes`")?;
             let (mut edit, note) =
-                build_workbook_edit(root, waiting_draft(root, waiting, path), path, changes)?;
+                build_workbook_edit(root, waiting_draft(root, waiting, path), path, args)?;
             if auto_apply {
                 apply_staged_edit(root, &mut edit)?;
                 Ok((format!("Changed {path}. {note}"), Some(edit)))
