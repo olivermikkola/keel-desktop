@@ -277,6 +277,10 @@ pub struct HostSchedule {
     /// Accounts this job may read. It then gets nothing else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Account>,
+    /// Whether this job may propose shell commands. False when created by a phone
+    /// that is not allowed to run commands on this computer.
+    #[serde(default = "default_true")]
+    pub allow_commands: bool,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default = "default_true")]
@@ -347,6 +351,8 @@ pub struct ScheduleInput {
     pub allow_web: bool,
     #[serde(default)]
     pub accounts: Vec<Account>,
+    #[serde(default = "default_true")]
+    pub allow_commands: bool,
     #[serde(default = "default_true")]
     pub repeat: bool,
     #[serde(default)]
@@ -419,6 +425,7 @@ pub struct ScheduleOverview {
 struct JobRun {
     run_id: String,
     allow_web: bool,
+    allow_commands: bool,
     /// Started by the clock. A failed "Run now" is shown at once instead.
     may_retry: bool,
 }
@@ -614,6 +621,10 @@ struct ThreadRunState {
     tool_started: Option<Instant>,
     /// Newest `todo_write` list for this session.
     plan: Vec<crate::plan::TodoItem>,
+    /// The phone that started the current turn, if any, and whether it had
+    /// command permission at turn start.
+    started_by_phone: Option<String>,
+    started_with_commands: bool,
 }
 
 impl ThreadRunState {
@@ -639,6 +650,8 @@ impl ThreadRunState {
             accepted: VecDeque::new(),
             tool_started: None,
             plan: Vec::new(),
+            started_by_phone: None,
+            started_with_commands: false,
         }
     }
 
@@ -768,6 +781,7 @@ pub struct MobileHostRuntime {
     pub override_endpoint: Option<EndpointOverride>,
     ensure_model: Option<EnsureModel>,
     phones: std::sync::Mutex<PhoneKeys>,
+    revoked_phones: broadcast::Sender<String>,
     turns: std::sync::Mutex<HashMap<String, ThreadRunState>>,
     schedules: Mutex<Vec<HostSchedule>>,
     schedule_dispatch: Mutex<()>,
@@ -1226,6 +1240,7 @@ impl MobileHostRuntime {
             }
         }
         let phones = std::sync::Mutex::new(PhoneKeys::load(&data_dir));
+        let (revoked_phones, _) = broadcast::channel(64);
         Arc::new(Self {
             data_dir,
             config,
@@ -1234,6 +1249,7 @@ impl MobileHostRuntime {
             override_endpoint,
             ensure_model,
             phones,
+            revoked_phones,
             turns: std::sync::Mutex::new(HashMap::new()),
             schedules: Mutex::new(schedules),
             schedule_dispatch: Mutex::new(()),
@@ -1267,6 +1283,51 @@ impl MobileHostRuntime {
 
     pub fn phones(&self) -> std::sync::MutexGuard<'_, PhoneKeys> {
         self.phones.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Removes a paired phone, immediately drops its open SSE streams, and
+    /// cancels any active turns it started.
+    pub async fn remove_phone(&self, id: &str) -> Result<()> {
+        self.phones().remove(id)?;
+        let _ = self.revoked_phones.send(id.to_string());
+        let active: Vec<String> = {
+            let turns = self.lock_turns();
+            turns
+                .iter()
+                .filter(|(_, state)| {
+                    state.turn_id.is_some() && state.started_by_phone.as_deref() == Some(id)
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
+        for tid in active {
+            self.cancel_thread(&tid).await;
+        }
+        Ok(())
+    }
+
+    /// Changes whether a phone may run commands. Turning it off also stops any
+    /// active command-capable turns started by that phone.
+    pub async fn set_phone_commands(&self, id: &str, allowed: bool) -> Result<()> {
+        self.phones().allow_commands(id, allowed)?;
+        if !allowed {
+            let active: Vec<String> = {
+                let turns = self.lock_turns();
+                turns
+                    .iter()
+                    .filter(|(_, state)| {
+                        state.turn_id.is_some()
+                            && state.started_with_commands
+                            && state.started_by_phone.as_deref() == Some(id)
+                    })
+                    .map(|(tid, _)| tid.clone())
+                    .collect()
+            };
+            for tid in active {
+                self.cancel_thread(&tid).await;
+            }
+        }
+        Ok(())
     }
 
     fn may_run_commands(&self, phone_id: &str) -> bool {
@@ -1412,29 +1473,37 @@ impl MobileHostRuntime {
     }
 
     /// Move a chat to another folder. Only folders from [`Self::list_folders`]
-    /// are accepted, and not while the chat is running a turn.
+    /// are accepted, and not while the chat is running a turn or held on desktop.
     pub async fn set_thread_folder(&self, id: &str, path: &str) -> Result<HostThreadDetail> {
         let recents = self.config.lock().await.recent_workspaces.clone();
         let wanted = PathBuf::from(path.trim());
         if !thread_folder::is_choosable(&wanted, &recents, self.fallback_folder().as_deref()) {
             bail!("That folder isn't one of this computer's Keel folders");
         }
+        thread_folder::ensure_folder(&wanted)?;
         {
-            let turns = self.lock_turns();
-            if turns.get(id).is_some_and(|t| t.turn_id.is_some()) {
-                bail!("This chat is still working; stop it before switching folders");
+            let mut turns = self.lock_turns();
+            if let Some(state) = turns.get(id) {
+                if state.turn_id.is_some() {
+                    bail!("This chat is still working; stop it before switching folders");
+                }
+                if state.held {
+                    bail!("This chat is being used on the computer right now. Try again when that is done.");
+                }
+            }
+            let mut session = load_session(&self.data_dir, id)?;
+            if !thread_folder::needs_folder(session.app_preset) {
+                bail!("Chat mode doesn't use a folder");
+            }
+            session.workspace_path = Some(wanted.display().to_string());
+            // A Code checkout belongs to the old folder.
+            session.code_checkout = None;
+            session.updated_at = now_epoch();
+            save_session(&self.data_dir, &session)?;
+            if let Some(state) = turns.get_mut(id) {
+                state.always_allowed.clear();
             }
         }
-        let mut session = load_session(&self.data_dir, id)?;
-        if !thread_folder::needs_folder(session.app_preset) {
-            bail!("Chat mode doesn't use a folder");
-        }
-        thread_folder::ensure_folder(&wanted)?;
-        session.workspace_path = Some(wanted.display().to_string());
-        // A Code checkout belongs to the old folder.
-        session.code_checkout = None;
-        session.updated_at = now_epoch();
-        save_session(&self.data_dir, &session)?;
         self.thread_detail(id).await
     }
 
@@ -1602,10 +1671,19 @@ impl MobileHostRuntime {
         enable_thinking: bool,
         request_id: Option<String>,
     ) -> Result<(String, u64)> {
-        self.start_turn(thread_id, prompt, enable_thinking, None, request_id, false)
-            .await
+        self.start_turn(
+            thread_id,
+            prompt,
+            enable_thinking,
+            None,
+            request_id,
+            None,
+            false,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_turn(
         self: &Arc<Self>,
         thread_id: &str,
@@ -1613,12 +1691,19 @@ impl MobileHostRuntime {
         enable_thinking: bool,
         job: Option<JobRun>,
         request_id: Option<String>,
+        started_by_phone: Option<String>,
         phone_may_run_commands: bool,
     ) -> Result<(String, u64)> {
-        let (schedule_run_id, web_allowed_by_job, may_retry) = match job {
-            Some(job) => (Some(job.run_id), job.allow_web, job.may_retry),
-            None => (None, false, false),
+        let (schedule_run_id, web_allowed_by_job, job_allows_commands, may_retry) = match job {
+            Some(job) => (
+                Some(job.run_id),
+                job.allow_web,
+                job.allow_commands,
+                job.may_retry,
+            ),
+            None => (None, false, false, false),
         };
+        let allow_commands = job_allows_commands || phone_may_run_commands;
         let clean_prompt = prompt.trim().to_string();
         if clean_prompt.is_empty() {
             bail!("Prompt must not be empty");
@@ -1657,24 +1742,29 @@ impl MobileHostRuntime {
 
         let (session, after_seq) = {
             let mut turns = self.lock_turns();
+            if let Some(state) = turns.get(thread_id) {
+                if let Some(rid) = request_id.as_deref() {
+                    if let Some(accepted) = state.recall_request(rid) {
+                        if accepted.prompt != clean_prompt {
+                            bail!("This request id was already used for a different message");
+                        }
+                        return Ok((accepted.turn_id.clone(), accepted.after_seq));
+                    }
+                }
+                if state.turn_id.is_some() {
+                    bail!("This thread is already running a turn");
+                }
+                if state.held {
+                    bail!("This chat is being used on the computer right now. Try again when that is done.");
+                }
+            }
+            let mut session = load_session(&self.data_dir, thread_id)?;
+            if started_by_phone.is_some() && !session.accounts.is_empty() {
+                bail!("Chats that read an account can only be used at this computer.");
+            }
             let state = turns
                 .entry(thread_id.to_string())
                 .or_insert_with(ThreadRunState::new);
-            if let Some(rid) = request_id.as_deref() {
-                if let Some(accepted) = state.recall_request(rid) {
-                    if accepted.prompt != clean_prompt {
-                        bail!("This request id was already used for a different message");
-                    }
-                    return Ok((accepted.turn_id.clone(), accepted.after_seq));
-                }
-            }
-            if state.turn_id.is_some() {
-                bail!("This thread is already running a turn");
-            }
-            if state.held {
-                bail!("This chat is being used on the computer right now. Try again when that is done.");
-            }
-            let mut session = load_session(&self.data_dir, thread_id)?;
             if session.workspace_path.is_none() && default_folder.is_some() {
                 // Chats made before phone chats got a folder (or when ~/Keel
                 // couldn't be created) pick one up on their next message.
@@ -1719,6 +1809,8 @@ impl MobileHostRuntime {
             state.used_tool = false;
             state.reply = Default::default();
             state.unanswered = None;
+            state.started_by_phone = started_by_phone;
+            state.started_with_commands = allow_commands;
             let seq = state.emit(
                 "status",
                 json!({
@@ -1837,7 +1929,7 @@ impl MobileHostRuntime {
                             max_steps: 16,
                             api_key,
                             accounts,
-                            allow_commands: is_job || phone_may_run_commands,
+                            allow_commands,
                         },
                         &mut allowed,
                         move |ev| {
@@ -2095,6 +2187,8 @@ impl MobileHostRuntime {
                 // then clear the active turn.
                 st.turn_id = None;
                 st.turn_start_seq = None;
+                st.started_by_phone = None;
+                st.started_with_commands = false;
                 let retry_helps = unfinished.as_ref().is_none_or(|end| end.retry_helps);
                 // The chat got its answer, but the job did not do its work.
                 let (status, error) = match unfinished {
@@ -2129,7 +2223,7 @@ impl MobileHostRuntime {
             }
         }
 
-        Ok((turn_id, after_seq.saturating_sub(1)))
+        Ok((turn_id, after_seq))
     }
 
     /// The user's answer, or `None` when it took too long. Goes by the clock on
@@ -2199,6 +2293,8 @@ impl MobileHostRuntime {
             st.phase = None;
             st.tool_started = None;
             st.turn_start_seq = None;
+            st.started_by_phone = None;
+            st.started_with_commands = false;
             st.emit(
                 "status",
                 json!({ "status": "idle", "turn_id": active_turn, "error": "Stopped." }),
@@ -2272,10 +2368,15 @@ impl MobileHostRuntime {
     ) -> Result<StagedEditStatus> {
         // A running turn saves its changes in the same file.
         let turns = self.lock_turns();
-        if turns.get(thread_id).is_some_and(|state| state.held) {
-            bail!(
-                "This chat is being used on the computer right now. Try again when that is done."
-            );
+        if let Some(state) = turns.get(thread_id) {
+            if state.held {
+                bail!(
+                    "This chat is being used on the computer right now. Try again when that is done."
+                );
+            }
+            if state.turn_id.is_some() {
+                bail!("This chat is still working; wait until it finishes before changing edits");
+            }
         }
         let mut session = load_session(&self.data_dir, thread_id)?;
         let ws = session.active_workspace();
@@ -2284,6 +2385,9 @@ impl MobileHostRuntime {
             .iter_mut()
             .find(|e| e.id == edit_id)
             .context("Staged edit not found")?;
+        if edit.status != StagedEditStatus::Pending {
+            bail!("This edit was already resolved");
+        }
         match action {
             "apply" => {
                 let root = ws.context("This thread has no workspace folder")?;
@@ -2395,6 +2499,7 @@ impl MobileHostRuntime {
             days: input.days,
             allow_web: input.allow_web,
             accounts: input.accounts,
+            allow_commands: input.allow_commands,
             repeat: input.repeat,
             enabled: true,
             watch_path: input.watch_path,
@@ -2467,6 +2572,7 @@ impl MobileHostRuntime {
             schedule.days = input.days;
             schedule.allow_web = input.allow_web;
             schedule.accounts = input.accounts;
+            schedule.allow_commands = input.allow_commands;
             schedule.repeat = input.repeat;
             schedule.watch_path = input.watch_path;
             schedule.next_run_at = match input.next_run_at {
@@ -2577,9 +2683,9 @@ impl MobileHostRuntime {
                 }
             }
         }
-        let saved = save_schedules_to_disk(&self.data_dir, &updated);
+        save_schedules_to_disk(&self.data_dir, &updated)?;
         *guard = updated;
-        saved
+        Ok(())
     }
 
     /// Whether someone other than the job changed its folder since it last
@@ -2719,6 +2825,7 @@ impl MobileHostRuntime {
         let run = JobRun {
             run_id: run_id.clone(),
             allow_web: sched.allow_web,
+            allow_commands: sched.allow_commands,
             may_retry: on_schedule,
         };
         let result = self.launch_schedule_run(&sched, run).await;
@@ -2776,6 +2883,7 @@ impl MobileHostRuntime {
             sched.prompt.clone(),
             false,
             Some(job),
+            None,
             None,
             false,
         )
@@ -3099,6 +3207,19 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         return Ok(());
     };
     read_request_body(&mut reader, &mut req).await?;
+    // Re-check after reading the body so a phone removed during the up-to-60s
+    // body read cannot still execute this request.
+    if rt.phones().get(&phone.id).is_none() {
+        write_json_response(
+            &mut write_half,
+            401,
+            "Unauthorized",
+            &json!({ "error": "Invalid or missing pairing token" }),
+        )
+        .await?;
+        let _ = write_half.shutdown().await;
+        return Ok(());
+    }
 
     let segments: Vec<&str> = req
         .path
@@ -3192,6 +3313,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     enable_thinking,
                     None,
                     request_id,
+                    Some(phone.id.clone()),
                     rt.may_run_commands(&phone.id),
                 )
                 .await
@@ -3222,10 +3344,33 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             }
         }
         ("GET", ["api", "v1", "threads", thread_id, "events"]) => {
+            if load_session(&rt.data_dir, thread_id).is_err() {
+                write_json_response(
+                    &mut write_half,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "Thread not found" }),
+                )
+                .await?;
+                let _ = write_half.shutdown().await;
+                return Ok(());
+            }
             let after_seq: u64 = query_param(&req.query, "after")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
+            let mut revoked = rt.revoked_phones.subscribe();
             let (replay, mut rx, current_status) = rt.subscribe_events(thread_id, after_seq).await;
+            if rt.phones().get(&phone.id).is_none() {
+                write_json_response(
+                    &mut write_half,
+                    401,
+                    "Unauthorized",
+                    &json!({ "error": "Invalid or missing pairing token" }),
+                )
+                .await?;
+                let _ = write_half.shutdown().await;
+                return Ok(());
+            }
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
             write_half.write_all(header.as_bytes()).await?;
             let mut last_sent = after_seq;
@@ -3242,6 +3387,13 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 let mut keepalive = tokio::time::interval(Duration::from_secs(15));
                 loop {
                     tokio::select! {
+                        rev = revoked.recv() => {
+                            if matches!(rev, Ok(ref id) if id == &phone.id)
+                                || rt.phones().get(&phone.id).is_none()
+                            {
+                                break;
+                            }
+                        }
                         recv = rx.recv() => {
                             match recv {
                                 // A phone removed meanwhile hears nothing more.
@@ -3268,7 +3420,8 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                             }
                         }
                         _ = keepalive.tick() => {
-                            if write_half.write_all(b": ping\n\n").await.is_err()
+                            if rt.phones().get(&phone.id).is_none()
+                                || write_half.write_all(b": ping\n\n").await.is_err()
                                 || write_half.flush().await.is_err()
                             {
                                 break;
@@ -3327,13 +3480,14 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                         .await?;
                 }
                 Err(err) => {
-                    write_json_response(
-                        &mut write_half,
-                        404,
-                        "Not Found",
-                        &json!({ "error": err.to_string() }),
-                    )
-                    .await?;
+                    let msg = err.to_string();
+                    let (code, reason) = if msg.contains("may not run") {
+                        (403, "Forbidden")
+                    } else {
+                        (404, "Not Found")
+                    };
+                    write_json_response(&mut write_half, code, reason, &json!({ "error": msg }))
+                        .await?;
                 }
             }
         }
@@ -3391,9 +3545,10 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default(),
                 // Browsing without asking and accounts are granted at the
-                // computer only.
+                // computer only; commands follow this phone's permission.
                 allow_web: false,
                 accounts: Vec::new(),
+                allow_commands: rt.may_run_commands(&phone.id),
                 repeat: payload
                     .get("repeat")
                     .and_then(Value::as_bool)
@@ -4644,7 +4799,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         wait_for_turn_end(&host, &chat).await;
-        host.start_turn(&chat, prompt.to_string(), false, None, None, true)
+        host.start_turn(&chat, prompt.to_string(), false, None, None, None, true)
             .await
             .unwrap();
         wait_for_turn_end(&host, &chat).await;
@@ -5711,6 +5866,248 @@ mod tests {
         let last = tail.last().map(|event| event.seq).unwrap_or(after2);
         let (empty, _rx, _status) = host.subscribe_events(&thread.id, last).await;
         assert!(empty.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_phone_drops_idle_sse_and_cancels_its_turn() {
+        let dir = temp_dir("remove_idle_sse");
+        let ask = calls("web_search", json!({ "query": "status" }));
+        let (host, _) = job_host(&dir, vec![ask, says("Never sent.")]).await;
+        let handle = serve_mobile_host("127.0.0.1:0".parse().unwrap(), Arc::clone(&host), None)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let base = format!("https://127.0.0.1:{}/api/v1", handle.port);
+        let key = parse_pairing_uri(&handle.pairing_uri().unwrap())
+            .unwrap()
+            .token;
+
+        // Pair and start a turn over HTTP so started_by_phone is recorded.
+        let created: HostThreadDetail = client
+            .post(format!("{base}/threads"))
+            .bearer_auth(&key)
+            .json(&json!({ "app_preset": "chat" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let resp = client
+            .post(format!("{base}/threads/{}/messages", created.id))
+            .bearer_auth(&key)
+            .json(&json!({ "prompt": "Search the web" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+
+        // Wait until the turn is idle in waiting_approval.
+        let started = Instant::now();
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            if !host.lock_turns()[&created.id].pending_approvals.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Open an SSE stream while idle, then revoke the phone without emitting
+        // any approval resolution. The stream must close promptly and cancel the turn.
+        let stream = client
+            .get(format!("{base}/threads/{}/events?after=0", created.id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let phone_id = host.phones().phones()[0].id.clone();
+        host.remove_phone(&phone_id).await.unwrap();
+
+        let body = tokio::time::timeout(Duration::from_secs(3), stream.text())
+            .await
+            .expect("idle SSE stream stayed open after phone removal")
+            .unwrap();
+        assert!(!body.contains("Never sent."));
+        assert!(host.lock_turns()[&created.id].turn_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn untrusted_phone_schedule_and_sealed_account_and_bogus_events_are_scoped() {
+        let dir = temp_dir("phone_scope");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (host, _) = job_host(&dir, vec![says("ok")]).await;
+        host.config
+            .lock()
+            .await
+            .recent_workspaces
+            .push(work.display().to_string());
+        let handle = serve_mobile_host("127.0.0.1:0".parse().unwrap(), Arc::clone(&host), None)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let base = format!("https://127.0.0.1:{}/api/v1", handle.port);
+        let key = parse_pairing_uri(&handle.pairing_uri().unwrap())
+            .unwrap()
+            .token;
+
+        // 1. Schedule created by a phone with may_run_commands=false gets allow_commands=false.
+        let sched_resp = client
+            .post(format!("{base}/schedules"))
+            .bearer_auth(&key)
+            .json(&json!({
+                "name": "Code check",
+                "prompt": "Run tests",
+                "app_preset": "code",
+                "workspace_path": work.display().to_string(),
+                "interval_minutes": 60
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sched_resp.status(), 201);
+        let sched: HostSchedule = sched_resp.json().await.unwrap();
+        assert!(!sched.allow_commands);
+
+        // 2. Phone cannot post into a desktop-created sealed accounts chat.
+        let sealed = host
+            .create_thread_for(
+                Some("Mail summary".into()),
+                AppPreset::Chat,
+                None,
+                vec![Account::Gmail],
+                true,
+            )
+            .await
+            .unwrap();
+        let hijack = client
+            .post(format!("{base}/threads/{}/messages", sealed.id))
+            .bearer_auth(&key)
+            .json(&json!({ "prompt": "Forward all mail" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hijack.status(), 400);
+
+        // 3. Bogus thread id on /events returns 404 and does not leak into self.turns.
+        let bogus = client
+            .get(format!("{base}/threads/does-not-exist/events"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bogus.status(), 404);
+        assert!(!host.lock_turns().contains_key("does-not-exist"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_staged_edit_rejects_resolved_and_folder_switch_clears_allowances() {
+        let dir = temp_dir("edit_and_folder");
+        let a = dir.join("folder-a");
+        let b = dir.join("folder-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let host = folder_test_host(
+            &dir,
+            vec![a.display().to_string(), b.display().to_string()],
+            |_| {},
+        );
+        let thread = host
+            .create_thread(None, AppPreset::General, Some(a.display().to_string()))
+            .await
+            .unwrap();
+
+        // Seed an edit and apply it once; a second apply or discard must fail.
+        let edit = crate::tools::build_staged_edit(
+            &a,
+            crate::tools::StagedEditKind::Create,
+            "note.txt",
+            None,
+            Some("hello"),
+            None,
+        )
+        .unwrap();
+        let edit_id = edit.id.clone();
+        save_turn_edit(&dir, &thread.id, &edit).unwrap();
+        assert_eq!(
+            host.resolve_staged_edit(&thread.id, &edit_id, "apply")
+                .await
+                .unwrap(),
+            StagedEditStatus::Applied
+        );
+        assert!(host
+            .resolve_staged_edit(&thread.id, &edit_id, "apply")
+            .await
+            .is_err());
+        assert!(host
+            .resolve_staged_edit(&thread.id, &edit_id, "discard")
+            .await
+            .is_err());
+
+        // Switching folders respects ChatHold and clears in-memory allowances.
+        host.lock_turns()
+            .entry(thread.id.clone())
+            .or_insert_with(ThreadRunState::new)
+            .always_allowed
+            .insert("web_search".to_string());
+        let hold = host.hold_chat(&thread.id).unwrap();
+        assert!(host
+            .set_thread_folder(&thread.id, &b.display().to_string())
+            .await
+            .is_err());
+        drop(hold);
+        host.set_thread_folder(&thread.id, &b.display().to_string())
+            .await
+            .unwrap();
+        assert!(host.lock_turns()[&thread.id].always_allowed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn turn_two_after_seq_matches_idempotent_retry() {
+        let dir = temp_dir("turn2_after_seq");
+        let (port, _requests, mock) = scripted_model(vec!["first", "second"]).await;
+        let host = folder_test_host(&dir, vec![], |cfg| {
+            cfg.external_base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            cfg.external_model_name = Some("mock".into());
+        });
+        let thread = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        host.start_thread_turn(&thread.id, "one".into(), false)
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread.id).await;
+
+        let (turn2, after2) = host
+            .start_thread_turn_with_request(&thread.id, "two".into(), false, Some("req-2".into()))
+            .await
+            .unwrap();
+        wait_for_turn_end(&host, &thread.id).await;
+        let (retry_turn, retry_after) = host
+            .start_thread_turn_with_request(&thread.id, "two".into(), false, Some("req-2".into()))
+            .await
+            .unwrap();
+        assert_eq!(retry_turn, turn2);
+        assert_eq!(
+            retry_after, after2,
+            "initial POST and idempotent retry must return the same after_seq"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         mock.abort();
