@@ -79,9 +79,10 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
   window.__photoSlides = window.__photoSlides || [];
   const deck={id:crypto.randomUUID(),title:(args.request?.slides?.[0]?.headline)||'Photo Slides',description:args.request?.description||'',html_path:args.request?.path||'photo-slides/demo.html',manifest_path:'photo-slides/demo.json',workspace_path:args.workspacePath,slide_count:(args.request?.slides||[]).length,slides:args.request?.slides||[],created_at:Date.now()/1000};
   window.__photoSlides.unshift(deck);
-  fileContent[deck.html_path]='<!doctype html><html><body><h1>'+deck.title+'</h1></body></html>';
+  fileContent[deck.html_path]='<!doctype html><html><head><style>.kicker{background:#ff8800}</style></head><body>'+deck.slides.map((s,i)=>'<section class="slide photo"><div class="photo-bg" style="background:#123"></div><div class="count">'+(i+1)+'/'+deck.slides.length+'</div><h1>'+s.headline+'</h1><p>'+s.body+'</p></section>').join('')+'</body></html>';
   result=deck; break;
  }
+ case 'save_slide_pictures':result=args.relPath.replace('.html','-pictures');break;
  case 'read_photo_slides_html':result=fileContent[args.relPath] || '<!doctype html><html><body><h1>Photo Slides</h1></body></html>';break;
  case 'generate_photo_slides_text':result=[{kind:'cover',headline:'Weekend in Porvoo',body:'Four stops worth the trip.'},{kind:'photo',headline:'Old town bridge',body:'Morning coffee by the river.'},{kind:'closing',headline:'Save for later',body:'Easy day trip from Helsinki.'}];break;
  case 'run_document_check': {
@@ -1541,6 +1542,24 @@ async def main(port):
         assert [(s['photo_path'], s['headline'], s['style']) for s in slides[1:3]] == [
             ('screenshot.png', 'Walking directions', 'screenshot'), ('lake.jpg', 'Lake outside town', 'photo')
         ], slides
+        # One picture for each slide, in the size that social media shows whole.
+        await page.locator('#slides-save-pictures').click()
+        await page.locator('#slides-show-pictures').wait_for()
+        saved = await page.evaluate("""async () => {
+            const {relPath, pictures} = window.__test.calls.find(c => c.cmd === 'save_slide_pictures').args;
+            const sizes = [];
+            for (const data of pictures) {
+                const image = new Image(); image.src = 'data:image/png;base64,' + data; await image.decode();
+                const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height;
+                const context = canvas.getContext('2d'); context.drawImage(image, 0, 0);
+                const pixels = context.getImageData(0, 0, image.width, image.height).data;
+                let accent = 0;
+                for (let i = 0; i < pixels.length; i += 4) accent += pixels[i] === 255 && pixels[i + 1] === 136 && pixels[i + 2] === 0;
+                sizes.push([image.width, image.height, accent > 500]);
+            }
+            return {relPath, sizes};
+        }""")
+        assert saved == {'relPath': 'photo-slides/weekend-trip-to-porvoo.html', 'sizes': [[1080, 1350, True]] * 4}, saved
         await page.screenshot(path=str(OUTPUT / 'tools-photo-slides.png'))
         await page.locator('[data-remove-photo="0"]').click()
         assert await page.locator('[data-slide-head="1"]').input_value() == 'Lake outside town'

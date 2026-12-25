@@ -569,6 +569,7 @@ fn main() {
             commands::build_photo_slides,
             commands::list_photo_slides,
             commands::read_photo_slides_html,
+            commands::save_slide_pictures,
             commands::generate_photo_slides_text,
             commands::run_document_check,
             commands::stop_document_check,

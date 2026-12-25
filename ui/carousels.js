@@ -1,5 +1,6 @@
 import { mountHtmlPreview } from "./preview.js";
 import { escapeHtml } from "./markdown.js";
+import { drawDeckPictures } from "./slide-pictures.js";
 import { shortPath } from "./state.js";
 
 /** Moves an item in an array earlier (-1) or later (+1) without mutating input. */
@@ -84,6 +85,8 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     changeDraft: "",
     busy: false,
     writing: false,
+    drawing: false,
+    pictures: "", // Folder of the pictures just saved from the deck on screen
   };
 
   function editDeck(deck) {
@@ -109,7 +112,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     const workspace = getWorkspace();
     const editingLocked = state.writing || state.busy;
     const folderPhotos = (getWorkspaceFiles ? getWorkspaceFiles() : []).filter((f) =>
-      /\.(png|jpe?g|webp|gif)$/i.test(f),
+      /\.(png|jpe?g|webp|gif)$/i.test(f) && !/-pictures(-\d+)?\/slide-\d+\.png$/.test(f),
     );
     const slideLabel = (s, idx) =>
       s.kind === "cover"
@@ -122,7 +125,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
       <div class="image-workspace">
         <section class="image-controls card">
           <div class="row"><h2>Photo Slides</h2><span class="capability-badge">Swipeable post</span></div>
-          <p class="muted">Turn photos and a short sentence into ready-to-share swipeable photo slides (like the multi-photo posts you swipe through on social media). Saves an offline file you can swipe through or save as PDF.</p>
+          <p class="muted">Turn photos and a short sentence into ready-to-share swipeable photo slides (like the multi-photo posts you swipe through on social media). Save them as pictures to post, or keep the file you can swipe through.</p>
 
           <label style="font-weight:600;color:var(--text)">1. Pick your photos (${state.photos.length}/8)</label>
           <div class="row" style="gap:8px">
@@ -179,9 +182,12 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
                 <input id="slides-change-input" class="input grow" value="${escapeHtml(state.changeDraft)}" placeholder="Describe a change… e.g. Make headlines punchier or funnier" />
                 <button type="button" id="slides-apply-change" class="btn btn-sm" ${state.writing || state.busy || !state.photos.length ? "disabled" : ""}>Rewrite</button>
               </div>
-              <div class="row" style="gap:8px">
+              <div class="row" style="gap:8px;flex-wrap:wrap">
+                <button type="button" id="slides-save-pictures" class="btn btn-sm btn-primary" ${state.drawing || editingLocked ? "disabled" : ""}>${state.drawing ? "Saving pictures…" : "Save as pictures"}</button>
+                ${state.pictures ? '<button type="button" id="slides-show-pictures" class="btn btn-sm">Show pictures</button>' : ""}
                 <button type="button" id="slides-copy-path" class="btn btn-sm btn-ghost">Copy file path</button>
               </div>
+              <p class="muted" style="margin:0;font-size:calc(12px * var(--text-scale))">${state.pictures ? `Saved in ${escapeHtml(state.pictures)}. Post them in this order.` : "One PNG for each slide, 1080 × 1350, ready for Instagram or LinkedIn."}</p>
             </article>
           ` : '<div class="image-empty"><p>Your swipeable photo slides will appear here.</p><p class="muted">Pick a few photos on the left, say what they are about, and click Build Photo Slides.</p></div>'}
 
@@ -332,6 +338,33 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
       };
     }
 
+    const picturesBtn = host.querySelector("#slides-save-pictures");
+    if (picturesBtn) {
+      picturesBtn.onclick = async () => {
+        const workspacePath = getWorkspace();
+        const relPath = state.activePreviewPath;
+        state.drawing = true;
+        renderInto(host);
+        try {
+          const pictures = await drawDeckPictures(state.activePreviewHtml);
+          const folder = await invoke("save_slide_pictures", { workspacePath, relPath, pictures });
+          if (relPath === state.activePreviewPath && workspacePath === getWorkspace()) state.pictures = folder;
+          notice(`Saved ${pictures.length} pictures in ${folder}.`);
+          if (refresh) await refresh();
+        } catch (err) {
+          notice(String(err?.message || err));
+        } finally {
+          state.drawing = false;
+          renderInto(host);
+        }
+      };
+    }
+    const showBtn = host.querySelector("#slides-show-pictures");
+    if (showBtn) {
+      showBtn.onclick = () => invoke("reveal_library_file", { workspacePath: getWorkspace(), relPath: `${state.pictures}/slide-01.png` })
+        .catch((err) => notice(String(err)));
+    }
+
     const copyBtn = host.querySelector("#slides-copy-path");
     if (copyBtn) {
       copyBtn.onclick = async () => {
@@ -362,6 +395,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
           workspacePath: getWorkspace(),
           relPath: deck.html_path,
         });
+        state.pictures = "";
         state.activePreviewHtml = html;
         state.activePreviewTitle = deck.title;
         state.activePreviewPath = deck.html_path;
@@ -402,6 +436,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     try {
       const html = await invoke("read_photo_slides_html", { workspacePath, relPath });
       if (workspacePath !== getWorkspace()) return;
+      state.pictures = "";
       const found = state.decks.find((deck) => deck.html_path === relPath);
       state.activePreviewHtml = html;
       state.activePreviewTitle = found?.title || relPath;
