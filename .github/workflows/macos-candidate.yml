@@ -46,6 +46,8 @@ jobs:
           prefix-key: signed-macos-candidate
       - name: Install Tauri CLI
         run: npm install --global @tauri-apps/cli@2.12.6
+      - name: Get the scan reader
+        run: ./scripts/fetch-scan-reader.sh
       - name: Sign and notarize the Apple Silicon disk image
         shell: bash
         env:

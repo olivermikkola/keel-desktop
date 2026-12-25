@@ -23,11 +23,15 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 dirs = "5"
 encoding_rs = "0.8"
 futures-util = "0.3"
+hayro = "0.10"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "tiff", "webp"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
 rusqlite = { version = "0.32", features = ["bundled", "limits"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"

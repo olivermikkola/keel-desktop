@@ -6,6 +6,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 echo "==> cargo fmt --check"
 cargo fmt --all -- --check
 
+echo "==> scan reader"
+./scripts/fetch-scan-reader.sh
+
 echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 

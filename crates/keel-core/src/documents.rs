@@ -3,7 +3,8 @@ use crate::spreadsheets;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
@@ -40,13 +41,6 @@ pub fn decode_text(bytes: &[u8]) -> Option<String> {
     Some(encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned())
 }
 
-/// The PDF library panics on some damaged files. One of those must not end the answer.
-fn extract_pdf(bytes: &[u8]) -> Result<String> {
-    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
-        .map_err(|_| anyhow::anyhow!("The PDF is damaged"))?
-        .map_err(Into::into)
-}
-
 pub fn is_image_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
@@ -65,88 +59,28 @@ fn image_mime(ext: &str) -> &'static str {
     }
 }
 
-fn find_tesseract() -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        "tesseract.exe"
-    } else {
-        "tesseract"
-    };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(exe);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    for extra in [
-        "/opt/homebrew/bin/tesseract",
-        "/usr/local/bin/tesseract",
-        "/usr/bin/tesseract",
-    ] {
-        let cand = PathBuf::from(extra);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-pub fn ocr_available() -> bool {
-    find_tesseract().is_some()
-}
-
-pub fn extract_image_ocr(path: &Path) -> Result<String> {
-    let bin = find_tesseract().context(
-        "Offline image reading needs Tesseract OCR installed locally (e.g. 'sudo apt install tesseract-ocr' or 'brew install tesseract').",
-    )?;
-    let output = crate::appimage::std_command(bin)
-        .arg(path)
-        .arg("stdout")
-        .args(["--psm", "6"])
-        .output()
-        .context("Could not start local Tesseract OCR")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("Could not read text from this image: {}", stderr.trim());
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if text.is_empty() {
-        bail!("No readable text found in this image.");
-    }
-    Ok(text)
-}
-
 const VISION_FALLBACK_CAPTION: &str =
     "(Image pixels attached for vision. No OCR text was extracted.)";
 
-fn image_text_with_optional_ocr(path: &Path, has_pixels: bool) -> Result<(String, bool)> {
-    match extract_image_ocr(path) {
-        Ok(text) => Ok((text, false)),
-        Err(_) if has_pixels => Ok((VISION_FALLBACK_CAPTION.to_string(), true)),
-        Err(err) => Err(err),
-    }
-}
+/// How long an attached or opened document may be read from pictures.
+const READING_TIME: Duration = Duration::from_secs(120);
 
-struct TempFileGuard(PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// "3", "3-7", or "3, 5-7": page numbers for a person.
+fn page_list(pages: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == page => run.1 = page,
+            _ => runs.push((page, page)),
+        }
     }
-}
-
-fn write_private_temp(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    runs.iter()
+        .map(|&(from, to)| match from == to {
+            true => from.to_string(),
+            false => format!("{from}-{to}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn import_document_base64(name: &str, base64_data: &str) -> Result<Document> {
@@ -209,6 +143,28 @@ pub(crate) fn is_text_extension(ext: &str) -> bool {
 }
 
 pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
+    import_within(name, bytes, Some(Instant::now() + READING_TIME)).map(|(document, _)| document)
+}
+
+pub fn import_document(path: &Path) -> Result<Document> {
+    import_file_within(path, Some(Instant::now() + READING_TIME)).map(|(document, _)| document)
+}
+
+/// Like `import_document`, but reads scans only until the given time. The second
+/// value is true when scanned pages are left.
+pub(crate) fn import_file_within(path: &Path, until: Option<Instant>) -> Result<(Document, bool)> {
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_FILE {
+        bail!(
+            "{} is larger than the 20 MB attachment limit",
+            path.display()
+        );
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    import_within(&name, &std::fs::read(path)?, until)
+}
+
+fn import_within(name: &str, bytes: &[u8], until: Option<Instant>) -> Result<(Document, bool)> {
     if (bytes.len() as u64) > MAX_FILE {
         bail!("{name} is larger than the 20 MB attachment limit");
     }
@@ -224,8 +180,23 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
         .to_lowercase();
     let mut image_data_url = None;
     let mut image_only = false;
+    let mut pages_left = false;
     let text = match kind.as_str() {
-        "pdf" => extract_pdf(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
+        "pdf" => {
+            let pdf = crate::scans::pdf_text(bytes, until)?;
+            let mut text = pdf.text;
+            if !pdf.unread.is_empty() {
+                pages_left = true;
+                let pages = page_list(&pdf.unread);
+                let why = if crate::scans::available() {
+                    "there was no time to read them yet. Open the file again to go on"
+                } else {
+                    "this version of Keel was built without its scan reader"
+                };
+                text = format!("[Not read: scanned pages {pages}; {why}.]\n{text}");
+            }
+            text
+        }
         "docx" => crate::word::to_text(bytes)?,
         ext if crate::powerpoint::is_extension(ext) => crate::powerpoint::to_text(bytes)?,
         "ppt" | "odp" => bail!(OTHER_PRESENTATION),
@@ -236,24 +207,31 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 image_data_url = Some(format!("data:{};base64,{encoded}", image_mime(ext)));
             }
-            let tmp = std::env::temp_dir().join(format!("keel_ocr_{}.{ext}", uuid::Uuid::new_v4()));
-            write_private_temp(&tmp, bytes)?;
-            let _guard = TempFileGuard(tmp.clone());
-            let (text, only_pixels) = image_text_with_optional_ocr(&tmp, image_data_url.is_some())?;
-            image_only = only_pixels;
-            text
+            match crate::scans::picture_text(bytes, until) {
+                Ok(Some(text)) if !text.is_empty() => text,
+                Ok(None) => {
+                    pages_left = true;
+                    String::new()
+                }
+                Ok(Some(_)) | Err(_) if image_data_url.is_some() => {
+                    image_only = true;
+                    VISION_FALLBACK_CAPTION.to_owned()
+                }
+                Ok(Some(_)) => bail!("No readable text found in this image."),
+                Err(error) => return Err(error),
+            }
         }
         ext if is_text_extension(ext) => {
             decode_text(bytes).context("This is not a text file.")?
         }
         _ => bail!("Attach a PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
-    if text.trim().is_empty() {
-        bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
+    if text.trim().is_empty() && !pages_left {
+        bail!("No readable text found in this file.");
     }
     let truncated = text.chars().count() > MAX_TEXT_CHARS;
     let text = text.chars().take(MAX_TEXT_CHARS).collect();
-    Ok(Document {
+    let document = Document {
         id: uuid::Uuid::new_v4().to_string(),
         name: clean_name,
         kind,
@@ -261,62 +239,8 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
         truncated,
         image_data_url,
         image_only,
-    })
-}
-
-pub fn import_document(path: &Path) -> Result<Document> {
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_FILE {
-        bail!(
-            "{} is larger than the 20 MB attachment limit",
-            path.display()
-        );
-    }
-    let bytes = std::fs::read(path)?;
-    let kind = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut image_data_url = None;
-    let mut image_only = false;
-    let text = match kind.as_str() {
-        "pdf" => extract_pdf(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
-        "docx" => crate::word::to_text(&bytes)?,
-        ext if crate::powerpoint::is_extension(ext) => crate::powerpoint::to_text(&bytes)?,
-        "ppt" | "odp" => bail!(OTHER_PRESENTATION),
-        "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(&bytes)?),
-        "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
-        ext if is_image_extension(ext) => {
-            if bytes.len() <= MAX_IMAGE_PREVIEW_BYTES {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                image_data_url = Some(format!("data:{};base64,{encoded}", image_mime(ext)));
-            }
-            let (text, only_pixels) = image_text_with_optional_ocr(path, image_data_url.is_some())?;
-            image_only = only_pixels;
-            text
-        }
-        ext if is_text_extension(ext) => decode_text(&bytes).context("This is not a text file.")?,
-        _ => bail!("Attach a PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
-    if text.trim().is_empty() {
-        bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
-    }
-    let truncated = text.chars().count() > MAX_TEXT_CHARS;
-    let text = text.chars().take(MAX_TEXT_CHARS).collect();
-    Ok(Document {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        kind,
-        text,
-        truncated,
-        image_data_url,
-        image_only,
-    })
+    Ok((document, pages_left))
 }
 
 fn is_stopword(word: &str) -> bool {

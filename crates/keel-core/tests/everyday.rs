@@ -267,7 +267,7 @@ fn image_ocr_imports_and_reads_from_workspace() {
         .image_data_url
         .as_deref()
         .is_some_and(|u| u.starts_with("data:image/bmp;base64,")));
-    if documents::ocr_available() {
+    if keel_core::scans::available() {
         assert!(doc.text.contains("OK"), "OCR text was: {:?}", doc.text);
         let ws_text =
             keel_core::tools::read_workspace_file(&root, "receipt.bmp", None, None).unwrap();
@@ -279,6 +279,24 @@ fn image_ocr_imports_and_reads_from_workspace() {
             doc.text
         );
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn search_finds_text_on_a_scanned_page() {
+    if !keel_core::scans::available() {
+        return;
+    }
+    let root = temp();
+    let scan = include_bytes!("../fixtures/scans/offer.pdf");
+    std::fs::write(root.join("offer.pdf"), scan).unwrap();
+    let found = keel_core::tools::search_workspace_files(&root, "Suodatin").unwrap();
+    assert!(
+        found.contains("offer.pdf:") && found.contains("12,50"),
+        "{found}"
+    );
+    let first_page = keel_core::tools::search_workspace_files(&root, "word processor").unwrap();
+    assert_eq!(first_page.matches("offer.pdf:").count(), 1, "{first_page}");
     std::fs::remove_dir_all(root).unwrap();
 }
 

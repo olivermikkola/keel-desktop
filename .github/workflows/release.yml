@@ -61,6 +61,10 @@ jobs:
       - name: Install Tauri CLI
         run: npm install -g @tauri-apps/cli@2.12.6
 
+      - name: Get the scan reader
+        shell: bash
+        run: ./scripts/fetch-scan-reader.sh
+
       - name: Read the release notes
         id: notes
         # Windows runners default to PowerShell; this step is bash.
@@ -85,6 +89,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          KEEL_REQUIRE_SCAN_READER: "1"
         with:
           projectPath: "."
           tauriScript: tauri

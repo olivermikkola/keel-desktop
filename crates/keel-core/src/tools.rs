@@ -506,6 +506,8 @@ pub fn search_workspace_files_in(
         other_case: Vec::new(),
         named: Vec::new(),
         skipped: Vec::new(),
+        scans: Vec::new(),
+        pictures: start.is_file() || !canon_root.join(".git").exists(),
         started: std::time::Instant::now(),
         out_of_time: false,
     };
@@ -514,6 +516,7 @@ pub fn search_workspace_files_in(
     } else {
         search.dir(&start);
     }
+    search.read_scans();
     Ok(search.report(pattern))
 }
 
@@ -530,6 +533,10 @@ struct Search<'a> {
     named: Vec<String>,
     /// Documents that were not searched, or only partly, and why.
     skipped: Vec<String>,
+    /// Pictures and scanned PDFs. They take a second a page, so everything else goes first.
+    scans: Vec<PathBuf>,
+    /// Pictures in a code project are icons and screenshots.
+    pictures: bool,
     started: std::time::Instant,
     out_of_time: bool,
 }
@@ -604,18 +611,31 @@ impl Search<'_> {
                 .push(format!("{rel} (Keel cannot read .{extension} files)"));
             return;
         }
+        let picture = crate::documents::is_image_extension(&extension);
+        if picture && !self.pictures {
+            return;
+        }
         if meta.len() > limit {
-            if workbook || document || crate::documents::is_text_extension(&extension) {
+            if workbook || document || picture || crate::documents::is_text_extension(&extension) {
                 self.skipped
                     .push(format!("{rel} (larger than {} MB)", limit / 1024 / 1024));
             }
+            return;
+        }
+        if picture {
+            self.scans.push(path.to_owned());
             return;
         }
         let content = if workbook {
             crate::spreadsheets::read_workbook_file(path)
                 .map(|sheets| crate::spreadsheets::to_text(&sheets))
         } else if document {
-            crate::documents::import_document(path).map(|document| {
+            let now = std::time::Instant::now();
+            crate::documents::import_file_within(path, Some(now)).map(|(document, pages_left)| {
+                if pages_left && crate::scans::available() {
+                    self.scans.push(path.to_owned());
+                    return String::new();
+                }
                 if document.truncated {
                     self.skipped
                         .push(format!("{rel} (only its first part was searched)"));
@@ -636,6 +656,56 @@ impl Search<'_> {
                 return;
             }
         };
+        self.lines(&rel, &content, workbook);
+    }
+
+    /// Pictures and scanned pages, as far as the time goes. Keel remembers the
+    /// pages it has read, so the next search goes on from there.
+    fn read_scans(&mut self) {
+        let mut left = 0;
+        for path in std::mem::take(&mut self.scans) {
+            if self.matches.len() >= MAX_SEARCH_MATCHES {
+                return;
+            }
+            let picture = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(crate::documents::is_image_extension);
+            if picture && !self.may_hold_text(&path) {
+                continue;
+            }
+            let until = self.started + MAX_SEARCH_TIME;
+            let Ok((document, pages_left)) =
+                crate::documents::import_file_within(&path, Some(until))
+            else {
+                continue;
+            };
+            left += usize::from(pages_left);
+            if !document.image_only {
+                let rel = path
+                    .strip_prefix(self.root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                self.lines(&rel, &document.text, false);
+            }
+        }
+        if left > 0 {
+            self.skipped.push(format!(
+                "{left} scanned files or pictures, at least in part (reading them takes longer; the same search again goes on where this one stopped)"
+            ));
+        }
+    }
+
+    /// Icons and other small pictures are not worth a second each.
+    fn may_hold_text(&self, path: &Path) -> bool {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| crate::scans::picture_size(&bytes))
+            .is_some_and(|(w, h)| w.max(h) >= 600 && w.min(h) >= 200)
+    }
+
+    fn lines(&mut self, rel: &str, content: &str, workbook: bool) {
         let mut sheet = "";
         for (index, line) in content.lines().enumerate() {
             if workbook {
@@ -1801,7 +1871,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a workspace file with line numbers (defaults to first 250 lines; pass start_line/end_line to read later sections). Use a relative path such as src/app.js, never an absolute path.",
+                "description": "Read a workspace file with line numbers, also the text of PDF, Office files, scanned papers and photos (defaults to first 250 lines; pass start_line/end_line to read later sections). Use a relative path such as src/app.js, never an absolute path.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1817,7 +1887,7 @@ pub fn openai_tool_schemas(
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "Search the text of workspace files, including PDF, Word and Excel files, for text or a regex pattern. Pass optional `path` to restrict search to one subfolder or file.",
+                "description": "Search the text of workspace files, including PDF, Word, Excel and PowerPoint files, scanned papers and photos, for text or a regex pattern. Pass optional `path` to restrict search to one subfolder or file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
