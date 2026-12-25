@@ -29,9 +29,9 @@ Built with **Tauri 2**, **Rust**, and **llama.cpp** (`llama-server`), carrying t
 
 ### Everyday assistant — Chat & Work
 
-- **Document chat:** Drag and drop files, paste images from the clipboard, or attach text-based PDFs, DOCX, Excel (`.xlsx`), text, Markdown, CSV, and code. Inspect the extracted source and ask follow-up questions. Large documents use labeled excerpts. Run OCR on scanned PDFs before importing them. In Chat, attached images are sent as pixels so a vision-capable model can describe what it sees.
+- **Document chat:** Drag and drop files, paste images from the clipboard, or attach PDFs, DOCX, Excel (`.xlsx`), text, Markdown, CSV, and code. Inspect the extracted source and ask follow-up questions. Large documents use labeled excerpts. In Chat, attached images are sent as pixels so a vision-capable model can describe what it sees.
 - **Web search:** Chat and Work can look up current public facts with `web_search` after you approve the request. It works without a key or an account: the search text goes to [Exa](https://exa.ai/privacy-policy), then to [Tavily](https://www.tavily.com/privacy) and last to DuckDuckGo, each only if the one before does not answer. Exa and Tavily may use it to improve their services; Exa also trains its models on it. With your own Exa, Tavily or Brave key (optional, on Connectors) searches go to that company only. Answers still come from your local (or connected) model.
-- **Offline image text:** Optional local Tesseract OCR supplies a text caption for images and workspace files when pixels are not enough. You can install Tesseract with `sudo apt install tesseract-ocr`, `sudo dnf install tesseract`, or `brew install tesseract`.
+- **Scans and photos:** Keel reads the text on scanned PDF pages, faxes, photos of papers, and screenshots by itself, on your computer, with nothing to install. Crooked, sideways, and upside-down pages are fine. Search looks inside them too. It reads languages with Latin letters, not handwriting, and a letter or digit can be wrong (“5 l” may become “51”), so check important numbers. The reader is two small [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) models (Apache 2.0).
 - **Projects:** Reusable instructions, reference documents, an optional working folder, and conversations grouped around the same work.
 - **Memory:** Editable local context for future conversations. Open it from the sidebar or Settings, or explicitly ask “Remember that …”; ordinary conversation is not automatically mined for memories.
 - **Conversation tools:** Search message text and titles, tidy automatic titles, empty-chat reuse, rename, pin, export to Markdown, edit a prompt in a copy, retry a text answer, one-click **Continue** on interrupted replies, live context-window memory meter (`>= 75%` compaction highlight), drafts, undo deletion, and keyboard shortcuts (`Ctrl/Cmd+N/K/B/,/1/2/3`, `Esc` to stop). Interrupted replies keep partial answers and proposed edits.
@@ -109,6 +109,14 @@ Creates `~/.local/bin/keel-desktop`, `~/.local/bin/keel-desktop-cli`, and a desk
 - Node.js (`20+`, for `ui/tests/*.test.mjs`)
 - On Linux: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`
 - Local inference: guided setup installs a pinned `llama-server`; an existing executable on `PATH` or a custom path in Settings can also be used.
+
+### Get the scan reader
+
+```sh
+./scripts/fetch-scan-reader.sh
+```
+
+This downloads two small models (10 MB, checked) that are built into the app. Without them Keel builds, but cannot read scans. `check.sh` does this by itself.
 
 ### Run checks
 

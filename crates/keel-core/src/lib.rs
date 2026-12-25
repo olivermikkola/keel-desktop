@@ -27,6 +27,7 @@ pub mod plan;
 pub mod powerpoint;
 pub mod remote;
 pub mod runtime;
+pub mod scans;
 pub mod sessions;
 pub mod spreadsheets;
 pub mod sql_sandbox;

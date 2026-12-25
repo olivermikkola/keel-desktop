@@ -642,6 +642,7 @@ async function init() {
     await events.listen("keel://image-job", (ev) => images.onJob(ev.payload));
     await events.listen("keel://video-job", () => images.onVideoJob());
     await events.listen("keel://document-check-progress", (ev) => images.onDocumentCheckProgress(ev.payload));
+    await events.listen("keel://reading-document", (ev) => showReading(ev.payload));
     await events.listen("keel://agent-event", (ev) => handleAgentEvent(ev.payload));
     await events.listen("tauri://drag-enter", () => {
       document.querySelector(".models-drop-zone")?.classList.add("drop-active");
@@ -1320,9 +1321,8 @@ function renderHeader() {
     : activeProj ? activeProj.name : "Open folder";
   const attachBtn = document.getElementById("attach-docs-btn");
   if (attachBtn) {
-    attachBtn.title = b.ocr_available
-      ? "Attach or drop/paste PDF, Word, Excel, PowerPoint, text, CSV, code, or image (vision models see image pixels; OCR ready as fallback)"
-      : "Attach or drop/paste PDF, Word, Excel, PowerPoint, text, CSV, code, or image (vision models see image pixels; install Tesseract for OCR captions)";
+    attachBtn.title =
+      "Attach, drop or paste PDF, Word, Excel, PowerPoint, text, CSV, code, scans or photos. Keel reads the text on this computer; vision models also see the picture.";
   }
 
   const harness = b.harnesses.find((h) => h.id === b.config.harness_mode);
@@ -5148,8 +5148,27 @@ function showToast(message) {
   const toast = document.getElementById("global-notice");
   toast.textContent = message;
   toast.classList.remove("hidden");
+  readingShown = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toast.classList.add("hidden"), 8000);
+}
+
+// Most files are read at once. A long scan is not, so say what is going on.
+let readingTimer = null;
+let readingShown = false;
+function showReading(name) {
+  clearTimeout(readingTimer);
+  const toast = document.getElementById("global-notice");
+  if (!name) {
+    if (readingShown) toast.classList.add("hidden");
+    readingShown = false;
+    return;
+  }
+  readingTimer = setTimeout(() => {
+    showToast(`Reading ${name}… Scanned pages take about a second each.`);
+    clearTimeout(toastTimer);
+    readingShown = true;
+  }, readingShown ? 0 : 700);
 }
 
 function clearNotice() {

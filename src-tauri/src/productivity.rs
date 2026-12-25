@@ -14,10 +14,19 @@ pub struct DocumentImport {
     errors: Vec<String>,
 }
 
-fn import_documents(paths: impl IntoIterator<Item = Result<PathBuf, String>>) -> DocumentImport {
+/// Tells the window which file is being read. A long scan takes a second a page.
+fn now_reading(app: &AppHandle, name: Option<&str>) {
+    let _ = app.emit("keel://reading-document", name);
+}
+
+fn import_documents(
+    paths: impl IntoIterator<Item = Result<PathBuf, String>>,
+    reading: impl Fn(Option<&str>),
+) -> DocumentImport {
     let mut batch = DocumentImport::default();
     for path in paths {
         let imported = path.and_then(|path| {
+            reading(path.file_name().and_then(|name| name.to_str()));
             keel_core::documents::import_document(&path).map_err(|error| {
                 format!(
                     "{}: {error}",
@@ -30,6 +39,7 @@ fn import_documents(paths: impl IntoIterator<Item = Result<PathBuf, String>>) ->
             Err(error) => batch.errors.push(error),
         }
     }
+    reading(None);
     batch
 }
 
@@ -54,9 +64,10 @@ pub async fn pick_documents(app: AppHandle) -> Result<DocumentImport, String> {
         if files.len() > 8 {
             return Err("Choose up to 8 documents at a time".to_string());
         }
-        Ok(import_documents(files.into_iter().map(|file| {
-            file.into_path().map_err(|error| error.to_string())
-        })))
+        let paths = files
+            .into_iter()
+            .map(|file| file.into_path().map_err(|error| error.to_string()));
+        Ok(import_documents(paths, |name| now_reading(&app, name)))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -68,12 +79,16 @@ pub async fn is_directory(path: String) -> bool {
 }
 
 #[tauri::command]
-pub async fn import_documents_from_paths(paths: Vec<String>) -> Result<DocumentImport, String> {
+pub async fn import_documents_from_paths(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<DocumentImport, String> {
     if paths.len() > 8 {
         return Err("Drop up to 8 documents at a time".to_string());
     }
     tokio::task::spawn_blocking(move || {
-        import_documents(paths.into_iter().map(|path| Ok(path.into())))
+        let paths = paths.into_iter().map(|path| Ok(path.into()));
+        import_documents(paths, |name| now_reading(&app, name))
     })
     .await
     .map_err(|error| error.to_string())
@@ -652,12 +667,16 @@ pub async fn export_html_file(
 
 #[tauri::command]
 pub async fn import_document_from_bytes(
+    app: AppHandle,
     name: String,
     base64_data: String,
 ) -> Result<Document, String> {
     tokio::task::spawn_blocking(move || {
-        keel_core::documents::import_document_base64(&name, &base64_data)
-            .map_err(|e| format!("{name}: {e}"))
+        now_reading(&app, Some(&name));
+        let document = keel_core::documents::import_document_base64(&name, &base64_data)
+            .map_err(|e| format!("{name}: {e}"));
+        now_reading(&app, None);
+        document
     })
     .await
     .map_err(|e| e.to_string())?
@@ -775,7 +794,7 @@ mod document_import_tests {
         std::fs::write(&first, "First document").unwrap();
         std::fs::write(&last, "Last document").unwrap();
 
-        let batch = import_documents([first, missing, last].into_iter().map(Ok));
+        let batch = import_documents([first, missing, last].into_iter().map(Ok), |_| ());
         std::fs::remove_dir_all(dir).unwrap();
         let imported: Vec<_> = batch
             .documents

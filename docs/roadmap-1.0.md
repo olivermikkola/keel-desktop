@@ -49,7 +49,7 @@ Fixes that came out of this round:
 | **Photo Slides** | Promises social media posts but saves a web page. Instagram and the others need pictures. |
 | **Library** | Empty after a month of use, because it shows only files approved in Keel. |
 | **Connectors** | A folder, spreadsheets, read-only Gmail and GitHub for Keelbot jobs, and custom tools for developers. No calendar or cloud drive, and nothing that sends. |
-| **Scanned papers** | Need a separate program (Tesseract), and search does not read them. |
+| **Scanned papers** | Read without installing anything, also in search. No handwriting, only Latin letters, and “5 l” can become “51”. |
 
 ## Not tested in this round
 
@@ -102,7 +102,7 @@ Still to do:
 - Excel: insert rows and add sheets to an existing file: done. Keel itself cannot calculate `SUMIF` yet, so such a cell shows its value first in Excel.
 - Photo Slides: save as PNG pictures: done, 1080 × 1350.
 - Read PowerPoint: done, with tables, chart numbers and speaker notes. Text inside pictures is not read.
-- Read scanned papers without installing anything.
+- Read scanned papers without installing anything: done, also sideways and upside-down pages, faxes and photos of papers. No handwriting, and only Latin letters.
 
 *Done when:* a letter, an offer, and a report can be made, changed, and opened in Word without broken formatting.
 

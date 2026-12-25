@@ -11,3 +11,13 @@ license = "MIT"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The scan reader's arithmetic is ten times slower without this, also in tests.
+[profile.dev.package]
+rten = { opt-level = 3 }
+rten-base = { opt-level = 3 }
+rten-gemm = { opt-level = 3 }
+rten-simd = { opt-level = 3 }
+rten-tensor = { opt-level = 3 }
+rten-vecmath = { opt-level = 3 }
+image = { opt-level = 3 }
