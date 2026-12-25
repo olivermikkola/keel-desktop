@@ -452,9 +452,9 @@ const CREATIVE_SAVE_LABELS = {
   slides: "Save presentation",
 };
 
-/** An Excel edit holds changed cells instead of the whole new text. */
+/** An Excel edit holds changed cells, rows and sheets instead of the whole new text. */
 function hasNewContent(edit) {
-  return typeof edit.new_content === "string" || edit.cells?.length > 0;
+  return typeof edit.new_content === "string" || edit.cells?.length > 0 || edit.shapes?.length > 0;
 }
 
 function previewableDraft(edit, preset = appState.session?.app_preset) {

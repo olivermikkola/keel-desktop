@@ -615,6 +615,7 @@ fn continue_history_includes_pending_proposed_edits() {
         cells: Vec::new(),
         saved_sha256: None,
         word_undo: None,
+        shapes: Vec::new(),
         status: StagedEditStatus::Pending,
     });
 

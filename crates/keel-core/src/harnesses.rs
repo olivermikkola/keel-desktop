@@ -912,6 +912,7 @@ fn staged_edit_from_cli_file_edit(
         cells: Vec::new(),
         saved_sha256: None,
         word_undo: None,
+        shapes: Vec::new(),
         status: if shadow {
             StagedEditStatus::Pending
         } else {
