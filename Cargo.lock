@@ -2701,7 +2701,7 @@ dependencies = [
 
 [[package]]
 name = "keel-core"
-version = "0.8.19"
+version = "0.8.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "keel-desktop"
-version = "0.8.19"
+version = "0.8.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
