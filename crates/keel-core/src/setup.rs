@@ -110,7 +110,9 @@ pub fn plan(data: &Path, explicit: Option<&str>) -> SetupPlan {
         platform: platform.clone(),
         runtime_asset,
         runtime_path: runtime_path.map(|p| p.to_string_lossy().into_owned()),
-        recommended_model: find(recommended).unwrap(),
+        recommended_model: find(recommended)
+            .or_else(|| crate::models::default_catalog().into_iter().next())
+            .expect("default model catalog is non-empty"),
         fast_model: crate::hardware::lighter_model_id(recommended).and_then(find),
         partial_runner,
         partial_model_ids,
@@ -360,19 +362,22 @@ pub fn require_download_space(destination: &Path, bytes: u64, reserve: u64) -> R
 }
 
 pub fn unpack_runtime(archive: &Path, destination: &Path) -> Result<()> {
+    use std::io::Read;
     if archive.extension().and_then(|e| e.to_str()) == Some("zip") {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
         let mut total = 0u64;
         for i in 0..zip.len() {
-            let mut file = zip.by_index(i)?;
+            let file = zip.by_index(i)?;
             let name = file
                 .enclosed_name()
                 .context("Invalid path in runtime package")?;
             if file.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
                 bail!("Unexpected symbolic link in ZIP runtime");
             }
-            total += file.size();
-            if total > MAX_RUNTIME_UNPACK_BYTES {
+            let declared_total = total
+                .checked_add(file.size())
+                .context("Runtime package is too large")?;
+            if declared_total > MAX_RUNTIME_UNPACK_BYTES {
                 bail!("Runtime package is too large");
             }
             let path = destination.join(name);
@@ -382,7 +387,16 @@ pub fn unpack_runtime(archive: &Path, destination: &Path) -> Result<()> {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::io::copy(&mut file, &mut std::fs::File::create(path)?)?;
+                let remaining = MAX_RUNTIME_UNPACK_BYTES.saturating_sub(total);
+                let mut limited = file.take(remaining.saturating_add(1));
+                let written = std::io::copy(&mut limited, &mut std::fs::File::create(&path)?)?;
+                total = total
+                    .checked_add(written)
+                    .context("Runtime package is too large")?;
+                if total > MAX_RUNTIME_UNPACK_BYTES {
+                    let _ = std::fs::remove_file(&path);
+                    bail!("Runtime package is too large");
+                }
             }
         }
     } else {
@@ -391,7 +405,9 @@ pub fn unpack_runtime(archive: &Path, destination: &Path) -> Result<()> {
         let mut total = 0u64;
         for entry in tar.entries()? {
             let mut entry = entry?;
-            total += entry.size();
+            total = total
+                .checked_add(entry.size())
+                .context("Runtime package is too large")?;
             if total > MAX_RUNTIME_UNPACK_BYTES {
                 bail!("Runtime package is too large");
             }

@@ -287,6 +287,7 @@ pub fn recalculate(
             let value = Parser {
                 tokens: &formula.tokens,
                 next: 0,
+                depth: 0,
                 sheet: formula.sheet,
                 by_name: &by_name,
                 grids,
@@ -354,9 +355,12 @@ fn touches(cells: &BTreeSet<Cell>, sheet: usize, area: &Area) -> bool {
         .any(|(_, (_, column))| (area.columns.0..=area.columns.1).contains(column))
 }
 
+const MAX_PARSER_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: &'a [Token],
     next: usize,
+    depth: usize,
     sheet: usize,
     by_name: &'a HashMap<String, usize>,
     grids: &'a [Grid],
@@ -403,6 +407,16 @@ impl Parser<'_> {
     }
 
     fn factor(&mut self) -> Option<f64> {
+        if self.depth >= MAX_PARSER_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.factor_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn factor_inner(&mut self) -> Option<f64> {
         if self.sign('-') {
             return Some(-self.factor()?);
         }
@@ -642,5 +656,24 @@ mod tests {
         assert_eq!(parse_area("SUMMA"), None);
         assert_eq!(round(1.005, 2.0), Some(1.01));
         assert_eq!(round(-2.5, 0.0), Some(-3.0));
+    }
+
+    #[test]
+    fn deeply_nested_formula_returns_none_instead_of_overflowing_stack() {
+        let mut cells = Grid::new();
+        let nested = format!("{}1{}", "(".repeat(2_000), ")".repeat(2_000));
+        cells.entry(0).or_default().insert(
+            0,
+            Entry {
+                value: Value::Unknown,
+                formula: Some(nested),
+            },
+        );
+        let names = ["Sheet1".to_string()];
+        let mut grids = vec![cells];
+        let mut changed = BTreeSet::new();
+        changed.insert((0, (0, 0)));
+        let res = recalculate(&names, &mut grids, &changed);
+        assert_eq!(res.get(&(0, (0, 0))), Some(&None));
     }
 }

@@ -9,7 +9,7 @@ pub struct DocumentCheckControl {
 
 impl DocumentCheckControl {
     pub fn begin(&self, id: String) -> Result<DocumentCheckRun<'_>, String> {
-        let mut active = self.active.lock().expect("document check lock poisoned");
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return Err("A document check is already running.".into());
         }
@@ -22,7 +22,7 @@ impl DocumentCheckControl {
     }
 
     pub fn stop(&self, id: &str) -> bool {
-        let active = self.active.lock().expect("document check lock poisoned");
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         active
             .as_ref()
             .is_some_and(|(active_id, stop)| active_id == id && stop.send(true).is_ok())
@@ -53,7 +53,7 @@ impl Drop for DocumentCheckRun<'_> {
         self.control
             .active
             .lock()
-            .expect("document check lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take();
     }
 }

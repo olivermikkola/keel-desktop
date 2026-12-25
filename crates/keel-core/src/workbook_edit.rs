@@ -782,10 +782,18 @@ impl Styles {
         self.xml = count
             .replace(&self.xml, |c: &regex::Captures| format!("{}{total}", &c[1]))
             .into_owned();
-        // The count stands before every format, so a longer number moves them all.
-        let moved = self.xml.len() - before;
-        for (span, _) in &mut self.formats {
-            *span = (span.0 + moved, span.1 + moved);
+        // The count stands before every format, so changing its width moves them all.
+        let after = self.xml.len();
+        if after >= before {
+            let moved = after - before;
+            for (span, _) in &mut self.formats {
+                *span = (span.0 + moved, span.1 + moved);
+            }
+        } else {
+            let moved = before - after;
+            for (span, _) in &mut self.formats {
+                *span = (span.0.saturating_sub(moved), span.1.saturating_sub(moved));
+            }
         }
         self.changed = true;
         Ok(total - 1)
@@ -833,6 +841,10 @@ pub(crate) fn part(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> 
         .with_context(|| format!("The workbook has no {name}"))?
         .read_to_string(&mut text)
         .with_context(|| format!("{name} is not readable text"))?;
+    // quick-xml strips a leading UTF-8 BOM without shifting buffer_position().
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     Ok(text)
 }
 
@@ -1707,5 +1719,32 @@ mod tests {
             assert!(text.contains(line), "missing {line} in\n{text}");
         }
         assert!(create_workbook("  \n").is_err());
+    }
+
+    #[test]
+    fn part_strips_utf8_bom_and_add_format_handles_shrinking_count() {
+        // 1. UTF-8 BOM in styles/sheet XML must be stripped by `part()`.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file("xl/styles.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, "\u{feff}<styleSheet/>".as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let raw = cursor.into_inner();
+        let mut archive = zip::ZipArchive::new(Cursor::new(raw.as_slice())).unwrap();
+        assert_eq!(
+            part(&mut archive, "xl/styles.xml").unwrap(),
+            "<styleSheet/>"
+        );
+
+        // 2. Stale cellXfs count="100" shrinking to "2" must not underflow.
+        let stale_styles =
+            r#"<styleSheet><cellXfs count="100"><xf numFmtId="0"/></cellXfs></styleSheet>"#;
+        let mut styles = Styles::parse(stale_styles.to_string()).unwrap();
+        let added = styles.date_format(Some(0)).unwrap();
+        assert_eq!(added, Some(1));
+        assert!(styles.xml.contains(r#"count="2""#), "{}", styles.xml);
     }
 }
