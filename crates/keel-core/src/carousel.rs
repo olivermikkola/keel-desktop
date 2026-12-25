@@ -15,6 +15,7 @@ pub const MAX_HEADLINE_WORDS: usize = 8;
 pub const MAX_BODY_WORDS: usize = 24;
 pub const MAX_DESCRIPTION_CHARS: usize = 600;
 pub const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PICTURE_BYTES: usize = 20 * 1024 * 1024;
 pub const DEFAULT_ACCENT: &str = "#2bd4a3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +529,59 @@ pub fn build_carousel_deck(
     Ok(summary)
 }
 
+/// Saves the slides of a deck as pictures, in a folder next to it: `trip-pictures/slide-01.png`.
+/// Pictures saved earlier stay, so a changed deck gets another folder.
+pub fn save_slide_pictures(root: &Path, html_rel: &str, pictures: &[String]) -> Result<String> {
+    let html_rel = html_rel.trim();
+    if !is_valid_output_path(html_rel) || !crate::tools::confine_path(root, html_rel)?.is_file() {
+        bail!("These slides are not saved in your folder any more. Build them again first.");
+    }
+    if pictures.is_empty() || pictures.len() > MAX_PHOTOS + 2 {
+        bail!("Photo Slides need between 1 and {} slides.", MAX_PHOTOS + 2);
+    }
+    let pictures = pictures
+        .iter()
+        .map(|picture| {
+            let bytes = STANDARD
+                .decode(picture)
+                .context("A slide could not be drawn")?;
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() > MAX_PICTURE_BYTES {
+                bail!("A slide could not be drawn as a picture.");
+            }
+            Ok(bytes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let name = |index: usize| format!("slide-{:02}.png", index + 1);
+    let stem = &html_rel[..html_rel.len() - ".html".len()];
+    for number in 1..1000 {
+        let folder = match number {
+            1 => format!("{stem}-pictures"),
+            _ => format!("{stem}-pictures-{number}"),
+        };
+        let full = crate::tools::confine_path(root, &folder)?;
+        if std::fs::symlink_metadata(&full).is_ok() {
+            let same =
+                pictures.iter().enumerate().all(|(i, bytes)| {
+                    std::fs::read(full.join(name(i))).is_ok_and(|old| old == *bytes)
+                }) && !full.join(name(pictures.len())).exists();
+            if same {
+                return Ok(folder);
+            }
+            continue;
+        }
+        std::fs::create_dir_all(&full)?;
+        for (i, bytes) in pictures.iter().enumerate() {
+            if let Err(error) = std::fs::write(full.join(name(i)), bytes) {
+                // Half a set would look finished.
+                let _ = std::fs::remove_dir_all(&full);
+                return Err(error).context("The pictures could not be saved");
+            }
+        }
+        return Ok(folder);
+    }
+    bail!("There are too many picture folders for these slides. Remove some first.")
+}
+
 /// Lists saved Photo Slides manifests inside `<workspace>/photo-slides/`.
 pub fn list_workspace_carousels(workspace_root: &Path) -> Vec<CarouselDeckSummary> {
     let Ok(dir) = crate::tools::confine_path(workspace_root, "photo-slides") else {
@@ -669,6 +723,35 @@ mod tests {
         assert!(html.contains("Swipe →"));
         assert!(html.contains("<div class=\"device\""));
         assert!(html.contains("Content-Security-Policy"));
+    }
+
+    #[test]
+    fn pictures_never_replace_earlier_ones() {
+        let root = std::env::temp_dir().join(format!("keel-slides-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("photo-slides")).unwrap();
+        let picture =
+            |text: &str| STANDARD.encode([b"\x89PNG\r\n\x1a\n", text.as_bytes()].concat());
+        let deck = "photo-slides/trip.html";
+        let save = |pictures: &[String]| save_slide_pictures(&root, deck, pictures);
+        assert!(save(&[picture("a")]).is_err(), "no deck yet");
+        std::fs::write(root.join(deck), "x").unwrap();
+
+        let both = [picture("a"), picture("b")];
+        assert_eq!(save(&both).unwrap(), "photo-slides/trip-pictures");
+        assert_eq!(save(&both).unwrap(), "photo-slides/trip-pictures");
+        // Fewer slides or other slides: a folder of their own.
+        assert_eq!(save(&both[..1]).unwrap(), "photo-slides/trip-pictures-2");
+        let first = std::fs::read(root.join("photo-slides/trip-pictures/slide-02.png")).unwrap();
+        assert!(first.ends_with(b"b"));
+        for bad in [
+            vec![],
+            vec!["bm90IGEgcG5n".to_string()],
+            vec![picture("a"); 11],
+        ] {
+            assert!(save(&bad).is_err());
+        }
+        assert!(save_slide_pictures(&root, "../trip.html", &both).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

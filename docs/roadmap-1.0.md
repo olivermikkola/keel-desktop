@@ -100,7 +100,7 @@ Still to do:
 
 - Write and edit Word files, with the same preview and undo as Excel: done. Not yet opened in Microsoft Word itself, only in LibreOffice.
 - Excel: insert rows and add sheets to an existing file: done. Keel itself cannot calculate `SUMIF` yet, so such a cell shows its value first in Excel.
-- Photo Slides: save as PNG pictures.
+- Photo Slides: save as PNG pictures: done, 1080 × 1350.
 - Read PowerPoint. Read scanned papers without installing anything.
 
 *Done when:* a letter, an offer, and a report can be made, changed, and opened in Word without broken formatting.

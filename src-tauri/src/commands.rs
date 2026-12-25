@@ -3437,6 +3437,21 @@ pub async fn list_photo_slides(
 }
 
 #[tauri::command]
+pub async fn save_slide_pictures(
+    workspace_path: String,
+    rel_path: String,
+    pictures: Vec<String>,
+) -> Result<String, String> {
+    let root = Path::new(&workspace_path).to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        keel_core::carousel::save_slide_pictures(&root, &rel_path, &pictures)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn read_photo_slides_html(
     workspace_path: String,
     rel_path: String,
