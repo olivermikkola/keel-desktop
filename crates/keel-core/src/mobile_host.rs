@@ -5218,7 +5218,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // The agent shows the model the resolved path (/private/var/... on
-        // macOS, \\?\C:\... on Windows), escaped once more inside JSON.
+        // macOS), escaped once more inside JSON.
         let shown = crate::tools::validate_workspace_root(&project)
             .unwrap()
             .display()

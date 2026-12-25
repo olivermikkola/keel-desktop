@@ -175,7 +175,7 @@ pub fn confine_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("Workspace folder does not exist: {}", root.display()))?;
-    let candidate = canonical_root.join(&clean);
+    let candidate = plain_path(canonical_root.clone()).join(&clean);
 
     // Validate the nearest existing ancestor, including broken symlinks. A new
     // nested file must not bypass confinement through an earlier linked folder.
@@ -192,6 +192,38 @@ pub fn confine_path(root: &Path, rel: &str) -> Result<PathBuf> {
     }
 
     Ok(candidate)
+}
+
+/// A resolved path the way people and programs write it. Windows resolves to
+/// `\\?\C:\Bills`; `cmd` does not accept that as its folder and starts in
+/// `C:\Windows` instead. Compare resolved paths with each other first, and use
+/// this for a path that is shown, saved, or given to a program.
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(share) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        // Keeps the long form where Windows needs it, as for very long paths.
+        dunce::simplified(&path).to_path_buf()
+    }
+    #[cfg(not(windows))]
+    path
+}
+
+/// Reads a folder saved before [`plain_path`] was used.
+pub(crate) fn read_plain_path<'de, D>(input: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved: Option<String> = serde::Deserialize::deserialize(input)?;
+    Ok(saved.map(plain_path_text))
+}
+
+pub(crate) fn plain_path_text(path: String) -> String {
+    plain_path(PathBuf::from(path))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Checks if a workspace path is safe (never `/` or user home root directly).
@@ -214,7 +246,7 @@ pub fn validate_workspace_root(root: &Path) -> Result<PathBuf> {
             }
         }
     }
-    Ok(canon)
+    Ok(plain_path(canon))
 }
 
 pub fn list_workspace_files(root: &Path, subdir: Option<&str>) -> Result<String> {
@@ -241,7 +273,7 @@ pub fn list_workspace_files_bounded(
         }
         bail!("There is no folder `{asked}` in the workspace. List `.` to see what is there.");
     }
-    let canon_root = root.canonicalize()?;
+    let canon_root = plain_path(root.canonicalize()?);
     let start_is_root = start == canon_root;
     let limit = max_entries.max(1);
     let mut files = Vec::new();
@@ -1781,11 +1813,10 @@ pub async fn run_shell_command(root: &Path, command: &str) -> Result<String> {
         bail!("Blocked destructive command ({reason}): {command}");
     }
 
-    let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = crate::appimage::tokio_command("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
+    #[cfg(windows)]
+    let mut cmd: tokio::process::Command = crate::appimage::cmd_line(command).into();
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = crate::appimage::tokio_command("sh");
         c.args(["-lc", command]);
         c
@@ -2768,5 +2799,71 @@ mod tests {
         );
         assert!(renamed.unwrap_err().to_string().contains("a Word file"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_folder_tests {
+    use super::*;
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("Käyttäjän bills {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("my file.txt"), "total 84.20").unwrap();
+        std::fs::write(dir.join("sub").join("deep.txt"), "x").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn commands_run_in_the_open_folder() {
+        let dir = folder();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let out = run_shell_command(&dir, "cd").await.unwrap();
+        assert!(out.contains(&name), "ran somewhere else: {out}");
+        // The resolved form reaches this function from a saved chat too.
+        let resolved = dir.canonicalize().unwrap();
+        let out = run_shell_command(&resolved, "cd").await.unwrap();
+        assert!(out.contains(&name), "ran somewhere else: {out}");
+        let out = run_shell_command(&dir, "type \"my file.txt\" && echo \"a b\"")
+            .await
+            .unwrap();
+        assert!(out.contains("exit code: 0"), "{out}");
+        assert!(
+            out.contains("total 84.20") && out.contains("\"a b\""),
+            "{out}"
+        );
+        let out = run_shell_command(&dir, "exit 3").await.unwrap();
+        assert!(out.contains("exit code: 3"), "{out}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_are_written_the_ordinary_way() {
+        let dir = folder();
+        let root = validate_workspace_root(&dir).unwrap();
+        assert!(!root.to_string_lossy().starts_with(r"\\?"), "{root:?}");
+        let file = confine_path(&root, "sub/deep.txt").unwrap();
+        assert!(file.starts_with(&root) && file.is_file(), "{file:?}");
+        let listed = list_workspace_files(&root, None).unwrap();
+        assert_eq!(listed, "my file.txt\nsub/\nsub/deep.txt");
+        assert!(confine_path(&root, "../x").is_err());
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\UNC\server\share\a")),
+            PathBuf::from(r"\\server\share\a")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn very_long_paths_still_work() {
+        let dir = folder();
+        let long = ["a-rather-long-folder-name-for-testing"; 8].join("/");
+        let rel = format!("{long}/note.txt");
+        let file = confine_path(&dir, &rel).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "far away").unwrap();
+        let again = confine_path(&dir, &rel).unwrap();
+        assert_eq!(std::fs::read_to_string(again).unwrap(), "far away");
+        std::fs::remove_dir_all(dir.canonicalize().unwrap()).unwrap();
     }
 }

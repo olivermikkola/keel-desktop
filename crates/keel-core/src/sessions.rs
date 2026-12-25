@@ -115,10 +115,11 @@ impl Default for DesktopConfig {
 
 impl DesktopConfig {
     pub fn normalize_workspace_key(workspace: &Path) -> String {
-        std::fs::canonicalize(workspace)
-            .unwrap_or_else(|_| workspace.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
+        crate::tools::plain_path(
+            std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+        )
+        .to_string_lossy()
+        .into_owned()
     }
 
     pub fn is_mcp_workspace_trusted(&self, workspace: &Path) -> bool {
@@ -187,6 +188,7 @@ pub struct ChatSession {
     #[serde(default)]
     pub pinned: bool,
     pub app_preset: AppPreset,
+    #[serde(default, deserialize_with = "crate::tools::read_plain_path")]
     pub workspace_path: Option<String>,
     #[serde(default)]
     pub keel_session_log: Option<PathBuf>,
@@ -204,6 +206,7 @@ pub struct ChatSession {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::tools::read_plain_path")]
     pub allowed_tools_workspace: Option<String>,
     /// Accounts this chat may read. Such a chat stays sealed for good: see
     /// [`crate::accounts`].
@@ -256,6 +259,7 @@ pub struct SessionSummary {
     #[serde(default)]
     pub pinned: bool,
     pub app_preset: AppPreset,
+    #[serde(default, deserialize_with = "crate::tools::read_plain_path")]
     pub workspace_path: Option<String>,
     pub message_count: usize,
     pub updated_at: u64,
@@ -358,6 +362,11 @@ pub fn load_config(config_dir: &Path) -> DesktopConfig {
         Err(_) => DesktopConfig::default(),
     };
     migrate_selected_model(&mut cfg);
+    for saved in [&mut cfg.recent_workspaces, &mut cfg.trusted_mcp_workspaces] {
+        for folder in saved.iter_mut() {
+            *folder = crate::tools::plain_path_text(std::mem::take(folder));
+        }
+    }
     join_memories(&mut cfg);
     cfg
 }
@@ -452,6 +461,7 @@ struct SessionIndexEntry {
     project_id: Option<String>,
     pinned: bool,
     app_preset: AppPreset,
+    #[serde(default, deserialize_with = "crate::tools::read_plain_path")]
     workspace_path: Option<String>,
     message_count: usize,
     updated_at: u64,
@@ -822,6 +832,38 @@ pub fn recover_interrupted(data: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn folders_saved_in_the_resolved_form_read_as_ordinary_ones() {
+        let dir = std::env::temp_dir().join(format!("keel-plain-{}", uuid::Uuid::new_v4()));
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(sessions_dir(&dir)).unwrap();
+        let old = serde_json::json!({
+            "id": id, "title": "t", "app_preset": "general",
+            "workspace_path": r"\\?\C:\Bills", "allowed_tools_workspace": r"\\?\C:\Bills",
+            "messages": [], "staged_edits": [], "updated_at": 1
+        });
+        std::fs::write(
+            sessions_dir(&dir).join(format!("{id}.json")),
+            old.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({"recent_workspaces": [r"\\?\C:\Bills"]}).to_string(),
+        )
+        .unwrap();
+        let session = load_session(&dir, &id).unwrap();
+        assert_eq!(session.workspace_path.as_deref(), Some(r"C:\Bills"));
+        assert_eq!(session.allowed_tools_workspace, session.workspace_path);
+        assert_eq!(
+            list_sessions(&dir)[0].workspace_path.as_deref(),
+            Some(r"C:\Bills")
+        );
+        assert_eq!(load_config(&dir).recent_workspaces, [r"C:\Bills"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn allow_for_this_chat_survives_a_reload_but_not_a_new_folder() {

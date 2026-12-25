@@ -75,6 +75,17 @@ pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
     command
 }
 
+/// A line for the Windows command prompt, passed on as it is written. The usual
+/// `args` would put a backslash before each quote, which `cmd` does not read.
+/// `chcp 65001` makes `cmd` answer in UTF-8, so names with ä and ö stay whole.
+#[cfg(windows)]
+pub fn cmd_line(line: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std_command("cmd");
+    command.raw_arg(format!("/S /C \"chcp 65001>nul&{line}\""));
+    command
+}
+
 /// [`std_command`] for async code.
 pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     std_command(program).into()

@@ -41,7 +41,7 @@ pub struct PublishResult {
 
 pub fn inspect_repo(folder: &Path) -> Result<PublishStatus> {
     let folder = crate::tools::validate_workspace_root(folder)?;
-    let root = normalize_path(
+    let root = crate::tools::plain_path(
         PathBuf::from(text(&folder, ["rev-parse", "--show-toplevel"])?.trim_end())
             .canonicalize()?,
     );
@@ -275,21 +275,6 @@ fn redact_credentials_in_text(text: &str) -> String {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn normalize_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(s) = path.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
-            }
-        }
-    }
-    path
 }
 
 fn git(folder: &Path) -> Command {
