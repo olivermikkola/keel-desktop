@@ -24,7 +24,7 @@ const MAX_SKIPPED_LISTED: usize = 8;
 const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
 const SHELL_TIMEOUT_SECS: u64 = 45;
 
-fn is_ignored_dir_name(name: &str) -> bool {
+pub(crate) fn is_ignored_dir_name(name: &str) -> bool {
     matches!(
         name,
         ".git"
@@ -486,6 +486,7 @@ pub fn search_workspace_files_in(
         any_case: build(true),
         matches: Vec::new(),
         other_case: Vec::new(),
+        named: Vec::new(),
         skipped: Vec::new(),
         started: std::time::Instant::now(),
         out_of_time: false,
@@ -498,6 +499,8 @@ pub fn search_workspace_files_in(
     Ok(search.report(pattern))
 }
 
+const MAX_NAMED_FILES: usize = 10;
+
 struct Search<'a> {
     root: &'a Path,
     exact: Regex,
@@ -505,6 +508,8 @@ struct Search<'a> {
     matches: Vec<String>,
     /// Lines that match only when capitals are ignored, shown when nothing else is found.
     other_case: Vec<String>,
+    /// Files whose name matches. Models search for "notes.txt" to find that file.
+    named: Vec<String>,
     /// Documents that were not searched, or only partly, and why.
     skipped: Vec<String>,
     started: std::time::Instant,
@@ -561,6 +566,9 @@ impl Search<'_> {
             .is_some_and(|name| name.to_string_lossy().starts_with("~$"))
         {
             return;
+        }
+        if self.named.len() < MAX_NAMED_FILES && self.any_case.is_match(&rel) {
+            self.named.push(rel.clone());
         }
         let workbook = crate::spreadsheets::is_workbook(path);
         let limit = if workbook {
@@ -645,7 +653,14 @@ impl Search<'_> {
             (self.matches, String::new())
         };
         let mut out = if lines.is_empty() {
-            format!("No matches found for `{pattern}`.")
+            let mut none = format!("No matches found for `{pattern}`.");
+            if !self.named.is_empty() {
+                none.push_str(&format!(
+                    " That is the text inside files. These files have it in their name: {}. Open them with read_file.",
+                    self.named.join(", ")
+                ));
+            }
+            none
         } else {
             note + &lines.join("\n")
         };

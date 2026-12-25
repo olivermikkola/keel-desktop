@@ -71,10 +71,10 @@ This changes today's rule that such programs [stay user-managed](ai-hub.md). It 
 ### 2. Jobs you can trust
 
 - Show progress: done. A running job shows the part of its plan, the steps done, and the time used. A model that makes no plan shows only steps and time.
-- Check the finished job against the request where Keel can: number of rows, columns, files that were meant to be read.
+- Check the finished job against the request where Keel can: done for files that were meant to be read or made, and for the rows and columns of a new CSV table. The model gets one chance to fix it; what is still missing stands under the answer. An answer that leaves out a question is not noticed.
 - A clear message when a tool call was cut off, instead of a JSON error: done.
 - Tell the model when it repeats the same search: done.
-- Better names for conversations. One was called "The test".
+- Better names for conversations: done.
 
 *Done when:* the business test set runs on the recommended local model with no silent mistakes, and every stop explains itself.
 

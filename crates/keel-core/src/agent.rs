@@ -521,6 +521,18 @@ where
         .find(|m| m.role == "user")
         .map(|m| m.content.clone())
         .unwrap_or_default();
+    // Code has its own tests to prove a job; elsewhere Keel compares the result
+    // with the request.
+    let checked_folder = (params.app_preset != AppPreset::Code)
+        .then(|| validated_ws.clone())
+        .flatten();
+    let earlier: String = params
+        .history
+        .iter()
+        .rev()
+        .skip(1)
+        .map(|m| format!("{}\n", m.content))
+        .collect();
     messages.extend(params.history);
 
     let mcp_schemas = if params.app_preset == AppPreset::Chat {
@@ -612,8 +624,9 @@ where
     let steps = params.max_steps.max(1);
     let mut out_of_steps = true;
     let mut unfinished = None;
+    let mut asked_to_fix = false;
 
-    for _step in 0..steps {
+    for step in 0..steps {
         let mut shorter_tries = 0;
         let resp = loop {
             let budget = length.budget();
@@ -687,6 +700,37 @@ where
             } else {
                 mark_if_cut(visible_text, resp.cut_off)
             };
+            // Only a job that did something is compared: a plain answer, or a
+            // question back, is not a job.
+            let problems = match &checked_folder {
+                Some(root) if !tool_logs.is_empty() && !resp.cut_off => crate::job_check::problems(
+                    &latest_request,
+                    &earlier,
+                    root,
+                    &tool_logs,
+                    &staged_edits,
+                ),
+                _ => Vec::new(),
+            };
+            if !problems.is_empty() && !asked_to_fix && step + 1 < steps {
+                asked_to_fix = true;
+                messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
+                messages.push(ChatTurnMessage::text(
+                    "user",
+                    format!(
+                        "Keel compared the work with the request. {} If that is a mistake, fix it now. Then write the whole answer again. If it is right as it is, repeat the answer and say why in one sentence.",
+                        problems.join(" ")
+                    ),
+                ));
+                continue;
+            }
+            if !problems.is_empty() && !final_content.trim().is_empty() {
+                final_content = format!(
+                    "{}\n\n*Keel compared this with your request. {}*",
+                    close_code_block(&final_content),
+                    problems.join(" ")
+                );
+            }
             out_of_steps = false;
             break;
         }
@@ -1825,12 +1869,10 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_loopback_error_never_leaks_http_endpoint_details() {
-        // Bind and immediately drop a loopback port so nothing is listening there.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Taken but not listening. A freed port could go to another test's server.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = closed.local_addr().unwrap().port();
         let params = TurnParams {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             model_name: "bonsai-4b".into(),
@@ -1925,43 +1967,111 @@ mod tests {
 
     /// Serves one streamed chat reply and hands back the request it got.
     async fn answer_once(reply: &'static str) -> (u16, tokio::task::JoinHandle<Value>) {
+        let (port, server) = answer_each(vec![reply.to_string()]).await;
+        (
+            port,
+            tokio::spawn(async move { server.await.unwrap().remove(0) }),
+        )
+    }
+
+    /// Serves these streamed replies in turn and hands back the requests it got.
+    async fn answer_each(replies: Vec<String>) -> (u16, tokio::task::JoinHandle<Vec<Value>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                let read = socket.read(&mut chunk).await.unwrap();
-                request.extend_from_slice(&chunk[..read]);
-                let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
-                    continue;
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body = loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "the request ended early");
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&request[end + 4..]) {
+                        break body;
+                    }
                 };
-                let head = String::from_utf8_lossy(&request[..end]);
-                let body = &request[end + 4..];
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                if read == 0 || body.len() >= length {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        reply.len()
-                    );
-                    socket.write_all(head.as_bytes()).await.unwrap();
-                    socket.write_all(reply.as_bytes()).await.unwrap();
-                    return serde_json::from_slice::<Value>(body).unwrap();
-                }
+                requests.push(body);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(reply.as_bytes()).await.unwrap();
             }
+            requests
         });
         (port, server)
+    }
+
+    #[tokio::test]
+    async fn a_job_that_missed_a_file_gets_one_chance_and_then_says_so() {
+        fn read(path: &str) -> String {
+            format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"1\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"{path}\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n")
+        }
+        fn say(text: &str) -> String {
+            format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n")
+        }
+        let folder = std::env::temp_dir().join(format!("keel_missed_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "5").unwrap();
+        std::fs::write(folder.join("b.txt"), "7").unwrap();
+        for (replies, expected) in [
+            // It opens the missing file when told.
+            (
+                vec![
+                    read("a.txt"),
+                    say("It is 5."),
+                    read("b.txt"),
+                    say("It is 12."),
+                ],
+                "It is 12.",
+            ),
+            // It does not, so the person is told. It is asked only once.
+            (
+                vec![read("a.txt"), say("It is 5."), say("It is 5.")],
+                "It is 5.\n\n*Keel compared this with your request. Not opened: b.txt.*",
+            ),
+        ] {
+            let (port, server) = answer_each(replies).await;
+            let outcome = run_agent_turn(
+                TurnParams {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model_name: "small".into(),
+                    context_size: 32768,
+                    app_preset: AppPreset::General,
+                    custom_instructions: String::new(),
+                    workspace_root: Some(folder.clone()),
+                    auto_apply_edits: false,
+                    enable_thinking: false,
+                    history: vec![ChatTurnMessage::text("user", "Add up a.txt and b.txt")],
+                    waiting_edits: vec![],
+                    mcp_config: McpConfigFile::default(),
+                    mcp_tools: vec![],
+                    max_steps: 8,
+                    api_key: None,
+                    accounts: Default::default(),
+                    allow_commands: false,
+                },
+                &mut HashSet::new(),
+                |_| {},
+                |_, _, _, _| async { ApprovalDecision::Deny },
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.content, expected);
+            let requests = server.await.unwrap();
+            let asked = requests[2]["messages"].as_array().unwrap().last().unwrap();
+            assert!(asked.to_string().contains("Not opened: b.txt."), "{asked}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[tokio::test]

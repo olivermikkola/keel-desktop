@@ -177,6 +177,12 @@ fn documents_extract_text_docx_and_pdf_without_external_programs() {
     assert!(other_case.contains("brief.docx:1:"), "{other_case}");
     let none = search("nowhere");
     assert!(none.starts_with("No matches found"), "{none}");
+    assert!(!none.contains("in their name"), "{none}");
+    // Asked for a file by its name: it is there, so the answer says so.
+    std::fs::write(root.join("Muistio.txt"), "Osta maitoa").unwrap();
+    let named = search("muistio.txt");
+    assert!(named.starts_with("No matches found"), "{named}");
+    assert!(named.contains("in their name: Muistio.txt."), "{named}");
     assert!(none.contains("scan.pdf (no readable text)"), "{none}");
     assert!(
         none.contains("old.doc (Keel cannot read .doc files)"),
