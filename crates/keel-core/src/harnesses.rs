@@ -1155,12 +1155,6 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Avoid flashing a console window when Desktop (GUI) spawns the CLI.
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     match std::fs::metadata(turn.log) {
         Ok(meta) if !meta.is_file() || meta.len() == 0 => {
             bail!("Keel's session log is empty or invalid")
@@ -1318,11 +1312,6 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = command.spawn().context("Starting the Keel CLI")?;
     let mut stdin = child
         .stdin

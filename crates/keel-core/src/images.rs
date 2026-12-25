@@ -419,8 +419,6 @@ impl ImageService {
         std::fs::create_dir_all(&out_dir)?;
         let _cleanup = RemoveOnDrop(out_dir);
         let mut command = crate::appimage::tokio_command(program);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // no console window
         let mut child = command
             .args(&args)
             .stdin(std::process::Stdio::null())

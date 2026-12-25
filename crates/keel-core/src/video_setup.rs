@@ -43,12 +43,6 @@ fn check_program(home: &Path) -> Result<()> {
         anyhow::Context::context(whole, "The video download was incomplete. Try again.")?;
     }
     let mut command = crate::appimage::std_command(&program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let started = command
         .arg("-version")
         .stdin(std::process::Stdio::null())
