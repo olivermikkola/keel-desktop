@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+const OTHER_PRESENTATION: &str = "Keel reads .pptx presentations. Open this one in PowerPoint or LibreOffice and save it as .pptx.";
 pub const MAX_TEXT_CHARS: usize = 300_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +227,8 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
     let text = match kind.as_str() {
         "pdf" => extract_pdf(bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => crate::word::to_text(bytes)?,
+        ext if crate::powerpoint::is_extension(ext) => crate::powerpoint::to_text(bytes)?,
+        "ppt" | "odp" => bail!(OTHER_PRESENTATION),
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
@@ -243,7 +246,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
         ext if is_text_extension(ext) => {
             decode_text(bytes).context("This is not a text file.")?
         }
-        _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
@@ -280,6 +283,8 @@ pub fn import_document(path: &Path) -> Result<Document> {
     let text = match kind.as_str() {
         "pdf" => extract_pdf(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => crate::word::to_text(&bytes)?,
+        ext if crate::powerpoint::is_extension(ext) => crate::powerpoint::to_text(&bytes)?,
+        "ppt" | "odp" => bail!(OTHER_PRESENTATION),
         "xlsx" | "xlsm" => spreadsheets::to_text(&spreadsheets::read_workbook(&bytes)?),
         "xls" | "xlsb" | "ods" => bail!(spreadsheets::OTHER_SPREADSHEET),
         ext if is_image_extension(ext) => {
@@ -292,7 +297,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
             text
         }
         ext if is_text_extension(ext) => decode_text(&bytes).context("This is not a text file.")?,
-        _ => bail!("Attach a PDF, DOCX, Excel (.xlsx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");

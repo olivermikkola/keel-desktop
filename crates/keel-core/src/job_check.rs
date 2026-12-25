@@ -23,7 +23,7 @@ fn pattern(text: &str) -> Regex {
 /// "v1.2" and "example.com" are not files.
 static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"(?i)[\p{L}\p{N}_./\\-]*[\p{L}\p{N}_-]\.(?:txt|md|csv|tsv|xlsx|docx|pdf|html|json|png|jpe?g)\b",
+        r"(?i)[\p{L}\p{N}_./\\-]*[\p{L}\p{N}_-]\.(?:txt|md|csv|tsv|xlsx|docx|pptx|pdf|html|json|png|jpe?g)\b",
     )
 });
 /// "bill1.txt:3: …", or "sales.xlsx/Sheet1: …" for a workbook.

@@ -371,6 +371,8 @@ pub fn read_workspace_file_or_draft(
     let (lines_out, total_lines, shown_end, hit_byte_cap, extracted_truncated) = if extension
         .eq_ignore_ascii_case("pdf")
         || extension.eq_ignore_ascii_case("docx")
+        || crate::powerpoint::is_extension(extension)
+        || matches!(extension.to_ascii_lowercase().as_str(), "ppt" | "odp")
         || workbook
         || crate::spreadsheets::is_other_spreadsheet(&path)
         || crate::documents::is_image_extension(extension)
@@ -592,10 +594,11 @@ impl Search<'_> {
         } else {
             crate::documents::MAX_FILE
         };
-        let document = matches!(extension.as_str(), "pdf" | "docx");
+        let document = matches!(extension.as_str(), "pdf" | "docx")
+            || crate::powerpoint::is_extension(&extension);
         if matches!(
             extension.as_str(),
-            "doc" | "odt" | "rtf" | "ppt" | "pptx" | "odp" | "xls" | "xlsb" | "ods"
+            "doc" | "odt" | "rtf" | "ppt" | "odp" | "xls" | "xlsb" | "ods"
         ) {
             self.skipped
                 .push(format!("{rel} (Keel cannot read .{extension} files)"));
@@ -767,7 +770,7 @@ fn ensure_text_file(rel: &str) -> Result<()> {
     let instead = match ext.as_str() {
         "xlsm" | "xls" | "xlsb" | "ods" => ".xlsx",
         "doc" | "docm" | "odt" | "rtf" | "pdf" => ".docx",
-        "pptx" | "ppt" | "odp" => ".html",
+        "pptx" | "pptm" | "ppsx" | "ppt" | "odp" => ".html",
         _ => return Ok(()),
     };
     bail!("Keel cannot write .{ext} files yet. Nothing was changed. Save a new file as {instead}, and tell the user.");
@@ -2449,6 +2452,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created, "hello\nworld\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presentations_are_read_and_searched_and_never_overwritten_with_text() {
+        let dir = std::env::temp_dir().join(format!("keel_pptx_tools_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::powerpoint::tests::offer();
+        std::fs::write(dir.join("Tarjous.pptx"), &file).unwrap();
+        std::fs::write(dir.join("vanha.ppt"), "x").unwrap();
+
+        let text = read_workspace_file(&dir, "Tarjous.pptx", None, None).unwrap();
+        assert!(text.contains("   1: ## Slide 1: Tarjous\n"), "{text}");
+        let found = search_workspace_files(&dir, "kahvit").unwrap();
+        assert!(found.starts_with("Tarjous.pptx:"), "{found}");
+        assert!(found.contains("vanha.ppt (Keel cannot read .ppt files)"));
+        let old = read_workspace_file(&dir, "vanha.ppt", None, None).unwrap_err();
+        assert!(format!("{old:#}").contains("save it as .pptx"), "{old:#}");
+        for (kind, target) in [
+            (StagedEditKind::Edit, Some("Remontti")),
+            (StagedEditKind::Create, None),
+        ] {
+            let error = build_staged_edit(&dir, kind, "Tarjous.pptx", target, Some("x"), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cannot write .pptx"), "{error}");
+        }
+        assert_eq!(std::fs::read(dir.join("Tarjous.pptx")).unwrap(), file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

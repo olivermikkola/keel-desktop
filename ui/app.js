@@ -1321,8 +1321,8 @@ function renderHeader() {
   const attachBtn = document.getElementById("attach-docs-btn");
   if (attachBtn) {
     attachBtn.title = b.ocr_available
-      ? "Attach or drop/paste PDF, DOCX, Excel, text, CSV, code, or image (vision models see image pixels; OCR ready as fallback)"
-      : "Attach or drop/paste PDF, DOCX, Excel, text, CSV, code, or image (vision models see image pixels; install Tesseract for OCR captions)";
+      ? "Attach or drop/paste PDF, Word, Excel, PowerPoint, text, CSV, code, or image (vision models see image pixels; OCR ready as fallback)"
+      : "Attach or drop/paste PDF, Word, Excel, PowerPoint, text, CSV, code, or image (vision models see image pixels; install Tesseract for OCR captions)";
   }
 
   const harness = b.harnesses.find((h) => h.id === b.config.harness_mode);

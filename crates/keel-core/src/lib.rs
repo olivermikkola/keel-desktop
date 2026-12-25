@@ -24,6 +24,7 @@ pub mod packs;
 pub mod phone_keys;
 pub mod picture_setup;
 pub mod plan;
+pub mod powerpoint;
 pub mod remote;
 pub mod runtime;
 pub mod sessions;

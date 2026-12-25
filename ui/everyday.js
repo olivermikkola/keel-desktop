@@ -15,7 +15,7 @@ export function libraryCategoryFor(item) {
   if (["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(kind)) return "images";
   if (["html", "htm", "slides"].includes(kind)) return "pages";
   if (["csv", "tsv", "xlsx", "xlsm"].includes(kind)) return "tables";
-  if (["md", "txt", "pdf", "docx"].includes(kind)) return "docs";
+  if (["md", "txt", "pdf", "docx", "pptx"].includes(kind)) return "docs";
   return "other";
 }
 
@@ -27,7 +27,7 @@ export function libraryBadgeLabel(item) {
   if (["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(kind)) return "PICTURE";
   if (["html", "htm"].includes(kind)) return "WEB PAGE";
   if (["csv", "tsv", "xlsx", "xlsm"].includes(kind)) return "SPREADSHEET";
-  if (["md", "txt", "pdf", "docx"].includes(kind)) return "DOCUMENT";
+  if (["md", "txt", "pdf", "docx", "pptx"].includes(kind)) return "DOCUMENT";
   return kind ? kind.toUpperCase() : "FILE";
 }
 

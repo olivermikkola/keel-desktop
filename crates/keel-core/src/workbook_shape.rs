@@ -631,7 +631,7 @@ fn move_note_shapes(xml: &str, moved: &Move) -> String {
 }
 
 /// `xl/worksheets/../tables/table1.xml` without the detour.
-fn plain_path(path: &str) -> String {
+pub(crate) fn plain_path(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for step in path.split('/') {
         match step {
