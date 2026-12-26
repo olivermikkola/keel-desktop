@@ -6,7 +6,7 @@ Keel Desktop can open a local [Keel Arena](https://github.com/olivermikkola/keel
 
 | Owner | Responsibility |
 | --- | --- |
-| **Desktop (host)** | Sidebar **Arena** view, file picker, Compare / Dashboard / Overview tabs, iframe chrome |
+| **Desktop (host)** | **Models → Compare test runs**, file picker, Compare / Dashboard / Overview tabs, iframe chrome |
 | **Arena** | `load` / `summarize` / `write_cards` / `view` — validation, metrics, HTML cards |
 
 Desktop shells out to:
@@ -21,7 +21,7 @@ then loads `index.html`, `cards/dashboard.html`, and `cards/overview.svg` from t
 
 1. Install Arena so `python3 -m keel_arena` works (`pip install -e .` from the Arena checkout).
 2. Build and run Desktop from this repo (`cargo tauri dev` or your usual installer build).
-3. In the sidebar, open **Arena**.
+3. Open **Models → Compare test runs**.
 4. Choose a results JSON — public demo: Arena’s `examples/synthetic-gauntlet-results.json` (`purpose: demonstration`).
 5. Click **Open compare**. Use the **Compare**, **Dashboard**, and **Overview** tabs.
 

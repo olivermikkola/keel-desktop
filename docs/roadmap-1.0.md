@@ -45,9 +45,9 @@ Fixes that came out of this round:
 | **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
 | **Short Videos** | Needs FFmpeg. One button gets it on Windows and Mac; on Linux the user must install it. |
 | **Keel Code engine** | Must be installed separately; without it, Code falls back to a simpler built-in engine. |
-| **Word** | Text in headers, footers, footnotes, and text boxes is not changed, and Word's "track changes" is not used. Old `.doc`/`.xls` and PowerPoint are not supported. |
-| **Photo Slides** | Promises social media posts but saves a web page. Instagram and the others need pictures. |
-| **Library** | Empty after a month of use, because it shows only files approved in Keel. |
+| **Word** | Text in headers, footers, footnotes, and text boxes is not changed, and Word's "track changes" is not used. Old `.doc`/`.xls` are not supported, and PowerPoint files can be read but not made or changed. |
+| **Photo Slides** | Saves both a web page and 1080 × 1350 PNG pictures; direct posting to social media accounts is not built. |
+| **Library** | Shows approved edits, generated pictures, short videos, and Photo Slides, but misses files created or changed outside Keel's approval flow and direct exports. |
 | **Connectors** | A folder, spreadsheets, read-only Gmail and GitHub for Keelbot jobs, and custom tools for developers. No calendar or cloud drive, and nothing that sends. |
 | **Scanned papers** | Read without installing anything, also in search. No handwriting, only Latin letters, and “5 l” can become “51”. |
 
