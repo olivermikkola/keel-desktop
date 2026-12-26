@@ -153,6 +153,8 @@ pub struct RuntimeStatus {
     pub active_model_path: Option<String>,
     #[serde(default)]
     pub active_context_size: Option<u32>,
+    #[serde(default)]
+    pub active_vision: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_backend: Option<String>,
     pub llama_server_bin: Option<String>,
@@ -175,6 +177,8 @@ pub struct LoadedLaunch {
     pub offload_args: Vec<String>,
     /// The engine path from Settings, not the build that was actually launched.
     pub settings_bin: Option<String>,
+    /// Paired multimodal projector (`--mmproj`), when loaded with vision enabled.
+    pub mmproj_path: Option<String>,
 }
 
 pub fn same_loaded_launch(live: bool, current: &LoadedLaunch, next: &LoadedLaunch) -> bool {
@@ -270,6 +274,7 @@ pub struct ModelLaunch<'a> {
     pub run_where: &'a str,
     pub graphics_share: &'a str,
     pub settings_bin: Option<&'a str>,
+    pub mmproj_path: Option<&'a Path>,
 }
 
 pub struct RuntimeManager {
@@ -346,7 +351,8 @@ impl RuntimeManager {
     }
 
     /// True when the managed runner is already serving this model, context,
-    /// placement, and (when the person set one) engine path.
+    /// placement, projector, and (when the person set one) engine path.
+    #[allow(clippy::too_many_arguments)]
     pub fn still_loaded(
         &mut self,
         model_id: &str,
@@ -355,6 +361,7 @@ impl RuntimeManager {
         run_where: &str,
         graphics_share: &str,
         settings_bin: Option<&str>,
+        mmproj_path: Option<&Path>,
     ) -> bool {
         if self.status().state != "running" {
             return false;
@@ -363,12 +370,16 @@ impl RuntimeManager {
             return false;
         };
         let wanted_bin = settings_bin.filter(|bin| !bin.trim().is_empty());
+        let wanted_mmproj = mmproj_path
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned());
         loaded.model_id == model_id
             && loaded.model_path == model_path
             && loaded.context_size == context_size
             && loaded.run_where == run_where
             && loaded.graphics_share == graphics_share
             && loaded.settings_bin.as_deref() == wanted_bin
+            && loaded.mmproj_path == wanted_mmproj
     }
 
     /// Stops the model Keel runs now, and then looks at the graphics chips. While it
@@ -382,12 +393,35 @@ impl RuntimeManager {
     }
 
     pub async fn start_model(&mut self, launch: ModelLaunch<'_>) -> Result<RuntimeStatus> {
+        let initial_mmproj = launch.mmproj_path.filter(|p| p.is_file());
+        match self.start_model_once(&launch, initial_mmproj).await {
+            Ok(status) => Ok(status),
+            Err(err) => {
+                let newer_engine = err.to_string().to_ascii_lowercase().contains("newer");
+                if initial_mmproj.is_some() && !newer_engine {
+                    eprintln!(
+                        "Vision projector failed to load ({err}); retrying without --mmproj."
+                    );
+                    self.start_model_once(&launch, None).await
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn start_model_once(
+        &mut self,
+        launch: &ModelLaunch<'_>,
+        mmproj_path: Option<&Path>,
+    ) -> Result<RuntimeStatus> {
         if !launch.model_path.is_file() {
             bail!("This model isn't downloaded yet. Download it in Models first.");
         }
         let bin = find_llama_server(launch.custom_bin).context(
             "Keel's built-in AI engine isn't installed yet. Open Models and click Set it up for me.",
         )?;
+        let mmproj_owned = mmproj_path.map(|p| p.to_string_lossy().into_owned());
         let next = LoadedLaunch {
             model_id: launch.model_id.to_string(),
             model_path: launch.model_path.to_string_lossy().into_owned(),
@@ -400,6 +434,7 @@ impl RuntimeManager {
                 .settings_bin
                 .filter(|bin| !bin.trim().is_empty())
                 .map(str::to_string),
+            mmproj_path: mmproj_owned,
         };
         let live = self.status().state == "running";
         if live {
@@ -441,6 +476,9 @@ impl RuntimeManager {
             .arg("--alias")
             .arg(launch.model_id)
             .arg("--jinja");
+        if let Some(mmproj) = mmproj_path {
+            command.arg("--mmproj").arg(mmproj);
+        }
         // Quantize KV cache to Q8_0 for 32K+ context windows so long sessions fit in
         // VRAM/RAM with half the memory footprint and negligible quality loss.
         if launch.context_size >= 32_768 {
@@ -597,6 +635,11 @@ impl RuntimeManager {
             active_model_id: self.active_model_id.clone(),
             active_model_path: self.active_model_path.clone(),
             active_context_size: self.active_context_size,
+            active_vision: state == "running"
+                && self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|l| l.mmproj_path.is_some()),
             external_backend: if state == "external" {
                 self.external_backend.clone()
             } else {
@@ -1011,6 +1054,7 @@ mod tests {
                 "all".into(),
             ],
             settings_bin: None,
+            mmproj_path: None,
         };
         assert!(same_loaded_launch(true, &current, &current.clone()));
         assert!(!same_loaded_launch(false, &current, &current.clone()));
@@ -1042,6 +1086,7 @@ mod tests {
                 "all".into(),
             ],
             settings_bin: None,
+            mmproj_path: None,
         }
     }
 
@@ -2005,6 +2050,13 @@ pub fn headless_model_starter(
                 let Some(path_str) = cand.local_path.as_deref() else {
                     continue;
                 };
+                let mmproj = crate::models::find_mmproj_for_model(Path::new(path_str));
+                let mmproj_bytes = mmproj
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let total_bytes = cand.bytes.saturating_add(mmproj_bytes);
                 let started = {
                     let mut rt = runtime.lock().await;
                     if matches!(rt.status().state.as_str(), "running" | "external") {
@@ -2015,7 +2067,7 @@ pub fn headless_model_starter(
                         &machine,
                         &cfg.run_where,
                         &cfg.graphics_share,
-                        cand.bytes,
+                        total_bytes,
                         &devices,
                     );
                     let ctx_size = crate::setup::effective_context_size(
@@ -2032,6 +2084,7 @@ pub fn headless_model_starter(
                         run_where: &cfg.run_where,
                         graphics_share: &cfg.graphics_share,
                         settings_bin,
+                        mmproj_path: mmproj.as_deref(),
                     })
                     .await
                 };

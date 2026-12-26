@@ -17,6 +17,7 @@ async fn main() -> Result<()> {
             run_where: "processor",
             graphics_share: "auto",
             settings_bin: None,
+            mmproj_path: None,
         })
         .await?;
     anyhow::ensure!(status.state == "running", "Expected a live managed runtime");

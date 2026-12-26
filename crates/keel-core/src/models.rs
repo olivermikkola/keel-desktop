@@ -1237,6 +1237,9 @@ pub fn model_total_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+const MMPROJ_REASON: &str =
+    "This is the picture-reading part of another model. Choose the main model file instead.";
+
 /// Why a `.gguf` file cannot be chatted with, or `None` when it can (or does not
 /// say). Voices, add-ons, diffusion models, secondary shards and picture readers
 /// use the same file ending as models.
@@ -1276,7 +1279,7 @@ pub fn not_a_chat_model(path: &Path) -> Option<&'static str> {
                 return Some("This is a voice model, not a chat model. Add it in Settings, Voice.")
             }
             ("general.architecture", "clip") | ("general.type", "mmproj") => {
-                return Some("This is the picture-reading part of another model. Choose the main model file instead.")
+                return Some(MMPROJ_REASON);
             }
             ("general.type", "adapter") => {
                 return Some("This is an add-on for another model (LoRA), not a model on its own.")
@@ -1287,6 +1290,156 @@ pub fn not_a_chat_model(path: &Path) -> Option<&'static str> {
             ) => return Some("This is a picture model, not a chat model."),
             _ => {}
         }
+    }
+    None
+}
+
+/// True when `path` is a valid GGUF multimodal vision projector (`mmproj`).
+pub fn is_mmproj_gguf(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let is_gguf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf || validate_gguf_file(path, None).is_err() {
+        return false;
+    }
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    lower_name.contains("mmproj") || not_a_chat_model(path) == Some(MMPROJ_REASON)
+}
+
+fn normalize_model_family(path: &Path) -> String {
+    let mut stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Strip split shard suffix like `-00001-of-00002`.
+    if let Some(idx) = stem.rfind("-of-") {
+        if let Some(part_idx) = stem[..idx].rfind('-') {
+            let left = &stem[part_idx + 1..idx];
+            let right = &stem[idx + 4..];
+            if left.len() == 5
+                && right.len() == 5
+                && left.bytes().all(|b| b.is_ascii_digit())
+                && right.bytes().all(|b| b.is_ascii_digit())
+            {
+                stem.truncate(part_idx);
+            }
+        }
+    }
+    const SUFFIXES: &[&str] = &[
+        "-ud-q4_k_xl",
+        "-ud-q4_k_m",
+        "-ud-iq3_xxs",
+        "-ud-iq2_xxs",
+        "-i1-q4_k_m",
+        "-i1-q4_k_s",
+        "-q4_k_xl",
+        "-q4_k_m",
+        "-q4_k_s",
+        "-q5_k_m",
+        "-q5_k_s",
+        "-q6_k",
+        "-q8_0",
+        "-q4_0",
+        "-q2_0",
+        "-iq4_xs",
+        "-iq3_xxs",
+        "-iq2_xxs",
+        "-ptq1_0",
+        "-bf16",
+        "-fp16",
+        "-f16",
+        "-f32",
+        "-ud",
+    ];
+    loop {
+        let trimmed = stem.trim_end_matches(['-', '_']);
+        if trimmed.len() != stem.len() {
+            stem = trimmed.to_string();
+        }
+        if let Some(suf) = SUFFIXES.iter().find(|s| stem.ends_with(*s)) {
+            stem.truncate(stem.len() - suf.len());
+            continue;
+        }
+        break;
+    }
+    stem
+}
+
+fn mmproj_rank(path: &Path) -> (u8, String) {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tier = if lower.contains("bf16") {
+        0u8
+    } else if lower.contains("f16") || lower.contains("fp16") {
+        1
+    } else if lower.contains("q8_0") {
+        2
+    } else {
+        3
+    };
+    (tier, lower)
+}
+
+/// Finds a paired vision projector (`mmproj`) GGUF in the same folder as `model_path`.
+/// Prefers explicit filename matches; falls back to the folder's projector only when
+/// `model_path` is the sole chat model in that folder so flat multi-model folders
+/// never cross-pair unrelated models.
+pub fn find_mmproj_for_model(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    let candidates: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| is_mmproj_gguf(p))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let family = normalize_model_family(model_path);
+    if family.len() >= 3 {
+        let matched: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&family))
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched.into_iter().min_by_key(|p| mmproj_rank(p));
+        }
+    }
+    let chat_model_count = files
+        .iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            (is_single_model_gguf(name) || split_gguf_parts(p).is_some())
+                && validate_gguf_file(p, None).is_ok()
+                && not_a_chat_model(p).is_none()
+        })
+        .count();
+    if chat_model_count == 1 {
+        return candidates.into_iter().min_by_key(|p| mmproj_rank(p));
     }
     None
 }
@@ -1862,5 +2015,70 @@ mod tests {
         record_pending_download(&dir, "lfm3-1.7b").unwrap();
         assert_eq!(pending_downloads(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_mmproj_matches_stem_or_sole_model_without_cross_pairing() {
+        let root = std::env::temp_dir().join(format!("keel_mmproj_test_{}", uuid::Uuid::new_v4()));
+
+        // 1. Dedicated folder with matching stem.
+        let vl_dir = root.join("vl");
+        std::fs::create_dir_all(&vl_dir).unwrap();
+        let vl_model = vl_dir.join("LFM3-VL-2B-Q4_K_M.gguf");
+        let vl_proj = vl_dir.join("mmproj-LFM3-VL-2B-Q8_0.gguf");
+        std::fs::write(&vl_model, gguf_with(&[("general.architecture", "lfm2")])).unwrap();
+        std::fs::write(&vl_proj, gguf_with(&[("general.type", "mmproj")])).unwrap();
+        assert!(is_mmproj_gguf(&vl_proj));
+        assert!(!is_mmproj_gguf(&vl_model));
+        assert_eq!(find_mmproj_for_model(&vl_model), Some(vl_proj.clone()));
+
+        // 2. Dedicated folder with split GGUF + generic mmproj-BF16 (and lower-ranked F16).
+        let split_dir = root.join("split");
+        std::fs::create_dir_all(&split_dir).unwrap();
+        let s1 = split_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        let s2 = split_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf");
+        let proj_f16 = split_dir.join("mmproj-F16.gguf");
+        let proj_bf16 = split_dir.join("mmproj-BF16.gguf");
+        std::fs::write(&s1, gguf_with(&[("general.architecture", "qwen4")])).unwrap();
+        let mut s2_bytes = b"GGUF".to_vec();
+        s2_bytes.extend_from_slice(&3u32.to_le_bytes());
+        s2_bytes.extend_from_slice(&0u64.to_le_bytes());
+        s2_bytes.extend_from_slice(&1u64.to_le_bytes());
+        let ks = b"split.no";
+        s2_bytes.extend_from_slice(&(ks.len() as u64).to_le_bytes());
+        s2_bytes.extend_from_slice(ks);
+        s2_bytes.extend_from_slice(&2u32.to_le_bytes());
+        s2_bytes.extend_from_slice(&1u16.to_le_bytes());
+        s2_bytes.resize(300, 0);
+        std::fs::write(&s2, &s2_bytes).unwrap();
+        std::fs::write(&proj_f16, gguf_with(&[("general.type", "mmproj")])).unwrap();
+        std::fs::write(&proj_bf16, gguf_with(&[("general.type", "mmproj")])).unwrap();
+        assert_eq!(find_mmproj_for_model(&s1), Some(proj_bf16));
+
+        // 3. Shared flat folder: matching VL model gets its projector; text model gets None.
+        let flat_dir = root.join("flat");
+        std::fs::create_dir_all(&flat_dir).unwrap();
+        let flat_text = flat_dir.join("Bonsai-9B-Q2_0.gguf");
+        let flat_vl = flat_dir.join("LFM3-VL-2B-Q4_K_M.gguf");
+        let flat_vl_proj = flat_dir.join("mmproj-LFM3-VL-2B-Q8_0.gguf");
+        std::fs::write(&flat_text, gguf_with(&[("general.architecture", "llama")])).unwrap();
+        std::fs::write(&flat_vl, gguf_with(&[("general.architecture", "lfm2")])).unwrap();
+        std::fs::write(&flat_vl_proj, gguf_with(&[("general.type", "mmproj")])).unwrap();
+        assert_eq!(find_mmproj_for_model(&flat_vl), Some(flat_vl_proj));
+        assert_eq!(find_mmproj_for_model(&flat_text), None);
+
+        // 4. Shared flat folder with generic mmproj-F16: neither model guesses it.
+        let ambig_dir = root.join("ambig");
+        std::fs::create_dir_all(&ambig_dir).unwrap();
+        let a1 = ambig_dir.join("ModelA-Q4_K_M.gguf");
+        let a2 = ambig_dir.join("ModelB-Q4_K_M.gguf");
+        let generic = ambig_dir.join("mmproj-F16.gguf");
+        std::fs::write(&a1, gguf_with(&[("general.architecture", "llama")])).unwrap();
+        std::fs::write(&a2, gguf_with(&[("general.architecture", "llama")])).unwrap();
+        std::fs::write(&generic, gguf_with(&[("general.type", "mmproj")])).unwrap();
+        assert_eq!(find_mmproj_for_model(&a1), None);
+        assert_eq!(find_mmproj_for_model(&a2), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

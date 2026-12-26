@@ -791,6 +791,7 @@ fn user_settings_bin<'a>(data_dir: &Path, configured: Option<&'a str>) -> Option
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_for<'a>(
     data_dir: &Path,
     model_id: &'a str,
@@ -799,6 +800,7 @@ fn launch_for<'a>(
     bin: &'a str,
     advice: &'a keel_core::hardware::ComputerAdvice,
     cfg: &'a DesktopConfig,
+    mmproj_path: Option<&'a Path>,
 ) -> ModelLaunch<'a> {
     ModelLaunch {
         model_id,
@@ -809,6 +811,7 @@ fn launch_for<'a>(
         run_where: &cfg.run_where,
         graphics_share: &cfg.graphics_share,
         settings_bin: user_settings_bin(data_dir, cfg.llama_server_path.as_deref()),
+        mmproj_path,
     }
 }
 
@@ -831,6 +834,7 @@ async fn loaded_model_can_stay(state: &AppState) -> Option<RuntimeStatus> {
         cfg.context_window,
         keel_core::setup::system_ram_gb(),
     );
+    let mmproj = keel_core::models::find_mmproj_for_model(Path::new(path));
     let mut rt = state.runtime.lock().await;
     if rt.still_loaded(
         &model.id,
@@ -839,6 +843,7 @@ async fn loaded_model_can_stay(state: &AppState) -> Option<RuntimeStatus> {
         &cfg.run_where,
         &cfg.graphics_share,
         user_settings_bin(&state.data_dir, cfg.llama_server_path.as_deref()),
+        mmproj.as_deref(),
     ) {
         Some(rt.status())
     } else {
@@ -919,12 +924,18 @@ async fn auto_start_local_model(
             cfg_now.context_window,
             ram_gb,
         );
+        let mmproj = keel_core::models::find_mmproj_for_model(Path::new(path_str));
+        let mmproj_bytes = mmproj
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let devices = rt.make_room(&engine).await;
         let advice = keel_core::hardware::advise(
             &keel_core::hardware::detect_machine(),
             &cfg_now.run_where,
             &cfg_now.graphics_share,
-            cand.bytes,
+            cand.bytes.saturating_add(mmproj_bytes),
             &devices,
         );
         let started = rt
@@ -936,6 +947,7 @@ async fn auto_start_local_model(
                 &engine_str,
                 &advice,
                 &cfg_now,
+                mmproj.as_deref(),
             ))
             .await;
         match started {
@@ -1015,6 +1027,7 @@ pub async fn start_model(
         cfg_snapshot.context_window,
         ram_gb,
     );
+    let mmproj = keel_core::models::find_mmproj_for_model(Path::new(&path_str));
     let mut cfg = state.config.lock().await;
     let mut rt = state.runtime.lock().await;
     let status = if rt.still_loaded(
@@ -1024,15 +1037,21 @@ pub async fn start_model(
         &cfg_snapshot.run_where,
         &cfg_snapshot.graphics_share,
         user_settings_bin(&state.data_dir, cfg_snapshot.llama_server_path.as_deref()),
+        mmproj.as_deref(),
     ) {
         rt.status()
     } else {
+        let mmproj_bytes = mmproj
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let devices = rt.make_room(&engine).await;
         let advice = keel_core::hardware::advise(
             &keel_core::hardware::detect_machine(),
             &cfg_snapshot.run_where,
             &cfg_snapshot.graphics_share,
-            model.bytes,
+            model.bytes.saturating_add(mmproj_bytes),
             &devices,
         );
         rt.start_model(launch_for(
@@ -1043,6 +1062,7 @@ pub async fn start_model(
             &engine_str,
             &advice,
             &cfg_snapshot,
+            mmproj.as_deref(),
         ))
         .await
         .map_err(|e| e.to_string())?

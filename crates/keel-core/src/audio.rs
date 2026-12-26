@@ -2568,6 +2568,7 @@ mod tests {
                 "all".into(),
             ],
             settings_bin: None,
+            mmproj_path: None,
         }
     }
 
