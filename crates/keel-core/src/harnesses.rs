@@ -742,9 +742,10 @@ fn is_error_output(result: &str) -> bool {
 }
 
 /// Pull in turns another program (normally `keel` in a terminal) added to this
-/// thread's journal since Desktop last ran it. Desktop's own last prompt is the
-/// anchor: everything from the next prompt after it in the journal is new.
-/// Returns how many messages were added. Never rewrites existing messages.
+/// thread's journal since Desktop last ran it. Walks backwards from Desktop's
+/// latest user prompt so an unsent/failed Desktop prompt does not block syncing
+/// later terminal turns. Returns how many messages were added. Never rewrites
+/// existing messages.
 pub fn sync_keel_journal(session: &mut crate::sessions::ChatSession) -> Result<usize> {
     let Some(log) = session.keel_session_log.clone() else {
         return Ok(0);
@@ -753,22 +754,26 @@ pub fn sync_keel_journal(session: &mut crate::sessions::ChatSession) -> Result<u
         return Ok(0);
     }
     let journal = read_keel_session(&log)?;
-    let Some(anchor) = session.messages.iter().rev().find(|m| m.role == "user") else {
-        return Ok(0);
-    };
-    // The same prompt can repeat ("continue"), so match by occurrence count.
-    let occurrence = session
+    let anchor_index = session
         .messages
         .iter()
-        .filter(|m| m.role == "user" && m.content == anchor.content)
-        .count();
-    let Some(anchor_index) = journal
-        .iter()
         .enumerate()
-        .filter(|(_, m)| m.role == "user" && m.content == anchor.content)
-        .nth(occurrence - 1)
-        .map(|(index, _)| index)
-    else {
+        .rev()
+        .filter(|(_, m)| m.role == "user")
+        .find_map(|(idx, anchor)| {
+            // The same prompt can repeat ("continue"), so match by occurrence count.
+            let occurrence = session.messages[..=idx]
+                .iter()
+                .filter(|m| m.role == "user" && m.content == anchor.content)
+                .count();
+            journal
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role == "user" && m.content == anchor.content)
+                .nth(occurrence - 1)
+                .map(|(index, _)| index)
+        });
+    let Some(anchor_index) = anchor_index else {
         return Ok(0);
     };
     let Some(next_prompt) = journal[anchor_index + 1..]
@@ -2595,6 +2600,43 @@ mod tests {
         session.messages.push(failed);
         assert_eq!(sync_keel_journal(&mut session).unwrap(), 0);
         assert_eq!(session.messages.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_recovers_terminal_turns_after_failed_desktop_turn() {
+        let (dir, path) = journal_file(REAL_JOURNAL_TURN);
+        let mut session = code_session_for(&path);
+        let mut failed = journal_message("user");
+        failed.content = "never reached cli".into();
+        session.messages.push(failed);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            file,
+            r#"{{"data":{{"text":"Fixed from terminal."}},"kind":"user","ts":9}}"#
+        )
+        .unwrap();
+        writeln!(file, r#"{{"data":{{"role":"assistant","text":"Done in terminal.","tool_calls":[]}},"kind":"assistant","ts":10}}"#).unwrap();
+        drop(file);
+
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 2);
+        let tail: Vec<_> = session.messages[3..]
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                ("user", "Fixed from terminal."),
+                ("assistant", "Done in terminal.")
+            ]
+        );
+        assert_eq!(sync_keel_journal(&mut session).unwrap(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

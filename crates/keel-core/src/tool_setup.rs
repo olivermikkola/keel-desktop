@@ -162,6 +162,7 @@ impl Tool {
         }
         std::fs::rename(&temporary, home)?;
         let _ = std::fs::remove_file(archive);
+        prune_old_program_dirs(home);
         Ok(())
     }
 
@@ -186,5 +187,74 @@ pub fn assert_pinned(catalog: &ToolCatalog) {
         assert!(!asset.url.contains("/main/"), "{}", asset.name);
         assert_eq!(asset.sha256.len(), 64, "{}", asset.name);
         assert!(asset.bytes > 0, "{}", asset.name);
+    }
+}
+
+fn prune_old_program_dirs(keep: &Path) {
+    let (Some(parent), Some(keep_name)) = (keep.parent(), keep.file_name()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == keep_name {
+            continue;
+        }
+        if name.to_string_lossy().starts_with("programs-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_check(_path: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn unpack_prunes_stale_program_dirs_and_keeps_models() {
+        let dir = std::env::temp_dir().join(format!("keel-tool-prune-{}", uuid::Uuid::new_v4()));
+        let old = dir.join("programs-000000000000");
+        let models = dir.join("models");
+        let home = dir.join("programs-111111111111");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(old.join("stale"), b"x").unwrap();
+        std::fs::write(models.join("voice.bin"), b"keep").unwrap();
+
+        let archive = dir.join("tool.zip");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("runner", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, b"bin").unwrap();
+            zip.finish().unwrap();
+        }
+        let tool = Tool {
+            id: "test-tool",
+            title: "Test tool",
+            catalog: ToolCatalog {
+                programs: BTreeMap::new(),
+                models: Vec::new(),
+            },
+            unpacked_bytes: 1024,
+            check: ok_check,
+        };
+        tool.unpack(&archive, &home).unwrap();
+        assert!(!old.exists());
+        assert!(home.join("runner").is_file());
+        assert!(models.join("voice.bin").is_file());
+        assert!(!archive.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

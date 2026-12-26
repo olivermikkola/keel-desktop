@@ -450,6 +450,35 @@ pub fn delete_session(data_dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Permanently removes all trashed session files and cleans up any detached
+/// git worktrees owned by those sessions.
+pub fn purge_trashed_sessions(data_dir: &Path) -> Result<usize> {
+    let dir = data_dir.join("trash");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut purged = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read(&path) {
+            if let Ok(session) = serde_json::from_slice::<ChatSession>(&raw) {
+                if let Some(checkout) = session.code_checkout {
+                    let _ = checkout.remove();
+                }
+            }
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            purged += 1;
+        }
+    }
+    Ok(purged)
+}
+
 /// Cache format for the session list. Bump when entry fields change.
 const SESSION_INDEX_VERSION: u32 = 1;
 
@@ -1272,5 +1301,72 @@ mod tests {
         assert!(recovered.messages[0].content.contains("Keel closed"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trashed_sessions_keeps_worktree_for_undo_then_removes_it() {
+        let root = std::env::temp_dir().join(format!("keel_trash_wt_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let repo = root.join("repo");
+        let wt_dest = root.join("worktrees").join("code-1");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        let git = |args: &[&str]| {
+            let status = crate::appimage::std_command("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Keel Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+
+        let checkout = crate::worktrees::CodeCheckout::create(&repo, &wt_dest).unwrap();
+        assert!(checkout.isolated.is_dir());
+
+        let session = ChatSession {
+            id: "trash-wt-session".to_string(),
+            title: "Code".to_string(),
+            project_id: None,
+            pinned: false,
+            app_preset: AppPreset::Code,
+            workspace_path: Some(repo.to_string_lossy().into_owned()),
+            keel_session_log: None,
+            code_checkout: Some(checkout.clone()),
+            applied_code_patch: None,
+            last_code_test: None,
+            messages: vec![],
+            staged_edits: vec![],
+            updated_at: 10,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
+            accounts: Vec::new(),
+            scheduled: false,
+        };
+        save_session(&data_dir, &session).unwrap();
+
+        // Moving to trash preserves the worktree so Undo/Restore still works.
+        delete_session(&data_dir, &session.id).unwrap();
+        assert!(checkout.isolated.is_dir());
+        assert!(data_dir.join("trash/trash-wt-session.json").is_file());
+
+        // Emptying trash removes both the session file and the detached worktree.
+        let purged = purge_trashed_sessions(&data_dir).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!checkout.isolated.exists());
+        assert!(!data_dir.join("trash/trash-wt-session.json").exists());
+        let list = crate::appimage::std_command("git")
+            .current_dir(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&list.stdout);
+        assert_eq!(stdout.matches("worktree ").count(), 1, "{stdout}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

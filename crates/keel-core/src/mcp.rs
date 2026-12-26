@@ -432,13 +432,15 @@ impl McpSession {
     }
 }
 
-/// Discovers tools from trusted/enabled MCP servers while reporting untrusted workspace servers
-/// without spawning them.
+/// Discovers tools from trusted/enabled MCP servers concurrently while reporting
+/// untrusted workspace servers without spawning them.
 pub async fn inspect_mcp_servers_with_trust(
     loaded: &LoadedMcpConfigs,
     workspace: Option<&Path>,
 ) -> Vec<McpServerStatus> {
     let mut statuses = Vec::new();
+    let mut probes = tokio::task::JoinSet::new();
+    let workspace_owned = workspace.map(Path::to_path_buf);
     for entry in &loaded.entries {
         if !entry.trusted {
             statuses.push(McpServerStatus {
@@ -469,43 +471,52 @@ pub async fn inspect_mcp_servers_with_trust(
             });
             continue;
         }
-        match McpSession::spawn(&entry.config, workspace).await {
-            Ok(mut session) => {
-                let res = session.list_tools(&entry.name).await;
-                session.close().await;
-                match res {
-                    Ok(tools) => statuses.push(McpServerStatus {
-                        name: entry.name.clone(),
-                        command: entry.config.command.clone(),
-                        args: entry.config.args.clone(),
-                        enabled: true,
-                        scope: entry.scope,
-                        trusted: true,
-                        tools,
-                        error: None,
-                    }),
-                    Err(e) => statuses.push(McpServerStatus {
-                        name: entry.name.clone(),
-                        command: entry.config.command.clone(),
-                        args: entry.config.args.clone(),
-                        enabled: true,
-                        scope: entry.scope,
-                        trusted: true,
-                        tools: Vec::new(),
-                        error: Some(e.to_string()),
-                    }),
+        let entry = entry.clone();
+        let ws = workspace_owned.clone();
+        probes.spawn(async move {
+            match McpSession::spawn(&entry.config, ws.as_deref()).await {
+                Ok(mut session) => {
+                    let res = session.list_tools(&entry.name).await;
+                    session.close().await;
+                    match res {
+                        Ok(tools) => McpServerStatus {
+                            name: entry.name,
+                            command: entry.config.command,
+                            args: entry.config.args,
+                            enabled: true,
+                            scope: entry.scope,
+                            trusted: true,
+                            tools,
+                            error: None,
+                        },
+                        Err(e) => McpServerStatus {
+                            name: entry.name,
+                            command: entry.config.command,
+                            args: entry.config.args,
+                            enabled: true,
+                            scope: entry.scope,
+                            trusted: true,
+                            tools: Vec::new(),
+                            error: Some(e.to_string()),
+                        },
+                    }
                 }
+                Err(e) => McpServerStatus {
+                    name: entry.name,
+                    command: entry.config.command,
+                    args: entry.config.args,
+                    enabled: true,
+                    scope: entry.scope,
+                    trusted: true,
+                    tools: Vec::new(),
+                    error: Some(e.to_string()),
+                },
             }
-            Err(e) => statuses.push(McpServerStatus {
-                name: entry.name.clone(),
-                command: entry.config.command.clone(),
-                args: entry.config.args.clone(),
-                enabled: true,
-                scope: entry.scope,
-                trusted: true,
-                tools: Vec::new(),
-                error: Some(e.to_string()),
-            }),
+        });
+    }
+    while let Some(joined) = probes.join_next().await {
+        if let Ok(status) = joined {
+            statuses.push(status);
         }
     }
     statuses.sort_by(|a, b| {
@@ -703,5 +714,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("disabled"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inspect_mcp_servers_probes_in_parallel_and_sorts_results() {
+        let mut cfg = McpConfigFile::default();
+        for name in ["zeta", "alpha"] {
+            cfg.mcp_servers.insert(
+                name.to_string(),
+                McpServerConfig {
+                    command: "sh".to_string(),
+                    args: vec!["-c".to_string(), "sleep 0.8; exit 1".to_string()],
+                    env: HashMap::new(),
+                    enabled: true,
+                },
+            );
+        }
+        let started = std::time::Instant::now();
+        let statuses = inspect_mcp_servers(&cfg, None).await;
+        let elapsed = started.elapsed();
+        let names: Vec<&str> = statuses.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "zeta"]);
+        assert!(
+            elapsed < Duration::from_millis(1400),
+            "expected parallel probing, took {elapsed:?}"
+        );
     }
 }

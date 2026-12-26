@@ -611,15 +611,11 @@ pub async fn list_trashed_threads(
 
 #[tauri::command]
 pub async fn empty_trash(state: State<'_, AppState>) -> Result<(), String> {
-    let dir = state.data_dir.join("trash");
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || sessions::purge_trashed_sessions(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

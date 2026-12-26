@@ -95,9 +95,20 @@ pub fn install_method_for_executable(exe: &std::path::Path) -> InstallMethod {
     }
 }
 
+/// True when an install method can update automatically on `arch`.
+pub fn can_install_in_place_for(method: InstallMethod, arch: &str) -> bool {
+    match method {
+        InstallMethod::InPlace => true,
+        InstallMethod::Deb | InstallMethod::Rpm => {
+            linux_package_asset(method, "0.0.1", arch).is_some()
+        }
+        InstallMethod::Manual => false,
+    }
+}
+
 /// True when Keel can install an update itself (signed updater or system package).
 pub fn can_install_in_place_on_this_host() -> bool {
-    install_method_on_this_host() != InstallMethod::Manual
+    can_install_in_place_for(install_method_on_this_host(), std::env::consts::ARCH)
 }
 
 /// Release asset for a Linux package update, matching the names the release workflow publishes.
@@ -324,6 +335,11 @@ mod tests {
             release_asset_url("0.8.3", "Keel.Desktop_0.8.3_amd64.deb"),
             "https://github.com/olivermikkola/keel-desktop/releases/download/v0.8.3/Keel.Desktop_0.8.3_amd64.deb"
         );
+        assert!(can_install_in_place_for(InstallMethod::Deb, "x86_64"));
+        assert!(!can_install_in_place_for(InstallMethod::Deb, "aarch64"));
+        assert!(!can_install_in_place_for(InstallMethod::Rpm, "aarch64"));
+        assert!(can_install_in_place_for(InstallMethod::InPlace, "aarch64"));
+        assert!(!can_install_in_place_for(InstallMethod::Manual, "x86_64"));
     }
 
     #[test]
