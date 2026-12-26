@@ -51,13 +51,11 @@ pub fn inspect_repo(folder: &Path) -> Result<PublishStatus> {
     let head = text(&root, ["rev-parse", "--short", "HEAD"])?
         .trim()
         .to_owned();
-    let porcelain = text(&root, ["status", "--porcelain", "--untracked-files=all"])?;
-    let dirty_files = porcelain
-        .lines()
-        .filter(|line| line.len() > 3)
-        .map(|line| line[3..].trim().to_owned())
-        .filter(|path| !is_keel_state(path))
-        .collect();
+    let porcelain = text(
+        &root,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let dirty_files = parse_porcelain_z(&porcelain);
     let remote_name = text(&root, ["remote"]).ok().and_then(|out| {
         let names: Vec<_> = out
             .lines()
@@ -108,6 +106,25 @@ pub fn is_keel_state(path: &str) -> bool {
     path == KEEL_STATE_DIR || path.starts_with(".keel/")
 }
 
+fn parse_porcelain_z(porcelain: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = porcelain.split('\0');
+    while let Some(entry) = iter.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if xy.contains('R') || xy.contains('C') {
+            let _ = iter.next();
+        }
+        if !is_keel_state(path) {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
 pub fn publish_changes(
     folder: &Path,
     plan: &PublishPlan,
@@ -132,8 +149,8 @@ pub fn publish_changes(
     if message.is_empty() {
         bail!("Enter a commit message before publishing.");
     }
-    if status.dirty_files.is_empty() && status.branch == branch {
-        bail!("There are no new changes to commit on `{branch}`.");
+    if status.dirty_files.is_empty() {
+        bail!("There are no uncommitted changes to publish.");
     }
 
     let scoped: Vec<&str> = plan
@@ -142,12 +159,12 @@ pub fn publish_changes(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    if !scoped.is_empty()
-        && !status.dirty_files.is_empty()
-        && !scoped
-            .iter()
-            .any(|p| status.dirty_files.iter().any(|d| d == p))
-    {
+    let scoped_dirty: Vec<&str> = scoped
+        .iter()
+        .copied()
+        .filter(|p| status.dirty_files.iter().any(|d| d == p))
+        .collect();
+    if !scoped.is_empty() && scoped_dirty.is_empty() {
         bail!("None of the applied patch files have uncommitted changes to publish.");
     }
 
@@ -167,25 +184,46 @@ pub fn publish_changes(
         run(&root, ["checkout", "-b", branch])?;
     }
 
-    if !status.dirty_files.is_empty() {
-        if scoped.is_empty() {
-            run(&root, ["add", "--all", "--", ".", KEEL_STATE_EXCLUDE])?;
-        } else {
-            let mut add_args: Vec<&OsStr> = vec![
-                OsStr::new("--literal-pathspecs"),
-                OsStr::new("add"),
-                OsStr::new("--"),
-            ];
-            for path in &scoped {
-                add_args.push(OsStr::new(path));
-            }
-            run(&root, add_args)?;
-            let staged = text(&root, ["diff", "--cached", "--name-only"])?;
-            if staged.trim().is_empty() {
-                bail!("None of the applied patch files have uncommitted changes to publish.");
-            }
-        }
+    if scoped_dirty.is_empty() {
+        run(&root, ["add", "--all", "--", ".", KEEL_STATE_EXCLUDE])?;
         run(&root, ["commit", "-m", message])?;
+    } else {
+        let mut add_args: Vec<&OsStr> = vec![
+            OsStr::new("--literal-pathspecs"),
+            OsStr::new("add"),
+            OsStr::new("-A"),
+            OsStr::new("--"),
+        ];
+        for path in &scoped_dirty {
+            add_args.push(OsStr::new(path));
+        }
+        run(&root, add_args)?;
+        let staged = text(
+            &root,
+            [
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--name-only",
+                "--",
+            ]
+            .into_iter()
+            .chain(scoped_dirty.iter().copied()),
+        )?;
+        if staged.trim().is_empty() {
+            bail!("None of the applied patch files have uncommitted changes to publish.");
+        }
+        let mut commit_args: Vec<&OsStr> = vec![
+            OsStr::new("--literal-pathspecs"),
+            OsStr::new("commit"),
+            OsStr::new("-m"),
+            OsStr::new(message),
+            OsStr::new("--"),
+        ];
+        for path in &scoped_dirty {
+            commit_args.push(OsStr::new(path));
+        }
+        run(&root, commit_args)?;
     }
     let commit_sha = text(&root, ["rev-parse", "--short", "HEAD"])?
         .trim()
@@ -458,5 +496,148 @@ mod tests {
         std::fs::write(repo.join(".keel/tree.json"), "{\"v\":2}").unwrap();
         assert!(inspect_repo(&repo).unwrap().dirty_files.is_empty());
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    fn init_repo(label: &str) -> (PathBuf, PathBuf) {
+        let scratch =
+            std::env::temp_dir().join(format!("keel-publish-{label}-{}", uuid::Uuid::new_v4()));
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, ["init", "-q"]).unwrap();
+        run(&repo, ["config", "user.name", "Keel Test"]).unwrap();
+        run(&repo, ["config", "user.email", "test@example.invalid"]).unwrap();
+        run(&repo, ["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        run(&repo, ["add", "--all"]).unwrap();
+        run(&repo, ["commit", "-qm", "Initial"]).unwrap();
+        (scratch, repo)
+    }
+
+    #[test]
+    fn handles_spaces_and_finnish_filenames_in_status_and_scoped_publish() {
+        let (scratch, repo) = init_repo("finnish");
+        let name = "päivä raportti.txt";
+        std::fs::write(repo.join(name), "hyvää\n").unwrap();
+
+        let status = inspect_repo(&repo).unwrap();
+        assert_eq!(status.dirty_files, vec![name]);
+
+        let plan = PublishPlan {
+            branch_name: "feat/finnish".into(),
+            commit_message: "Add Finnish report".into(),
+            pr_title: "Add Finnish report".into(),
+            pr_body: String::new(),
+            push_remote: false,
+            open_pr: false,
+            files: vec![name.into()],
+        };
+        publish_changes(&repo, &plan, Some(true)).unwrap();
+        let committed = text(
+            &repo,
+            [
+                "-c",
+                "core.quotepath=false",
+                "show",
+                "--name-only",
+                "--format=",
+                "HEAD",
+            ],
+        )
+        .unwrap();
+        assert_eq!(committed.trim(), name);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn scoped_publish_does_not_commit_unrelated_prestaged_files() {
+        let (scratch, repo) = init_repo("prestaged");
+        std::fs::write(repo.join("secret.txt"), "do not commit\n").unwrap();
+        run(&repo, ["add", "secret.txt"]).unwrap();
+        std::fs::write(repo.join("base.txt"), "v2\n").unwrap();
+
+        let plan = PublishPlan {
+            branch_name: "fix/base-only".into(),
+            commit_message: "Update base only".into(),
+            pr_title: "Update base only".into(),
+            pr_body: String::new(),
+            push_remote: false,
+            open_pr: false,
+            files: vec!["base.txt".into()],
+        };
+        publish_changes(&repo, &plan, Some(true)).unwrap();
+        let committed = text(&repo, ["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(committed.trim(), "base.txt");
+        let still_staged = text(&repo, ["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(still_staged.trim(), "secret.txt");
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn rejects_clean_repo_and_non_matching_scoped_files_before_creating_branch() {
+        let (scratch, repo) = init_repo("reject");
+        let original_branch = text(&repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let clean_plan = PublishPlan {
+            branch_name: "feat/empty".into(),
+            commit_message: "Nothing here".into(),
+            pr_title: "Nothing here".into(),
+            pr_body: String::new(),
+            push_remote: false,
+            open_pr: false,
+            files: Vec::new(),
+        };
+        assert!(publish_changes(&repo, &clean_plan, Some(true))
+            .unwrap_err()
+            .to_string()
+            .contains("no uncommitted changes"));
+        assert_eq!(
+            text(&repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim(),
+            original_branch
+        );
+        assert!(git(&repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/feat/empty"])
+            .status()
+            .is_ok_and(|s| !s.success()));
+
+        std::fs::write(repo.join("other.txt"), "dirty\n").unwrap();
+        let mismatch_plan = PublishPlan {
+            branch_name: "feat/mismatch".into(),
+            files: vec!["base.txt".into()],
+            ..clean_plan
+        };
+        assert!(publish_changes(&repo, &mismatch_plan, Some(true))
+            .unwrap_err()
+            .to_string()
+            .contains("None of the applied patch files"));
+        assert_eq!(
+            text(&repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim(),
+            original_branch
+        );
+        assert!(git(&repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/mismatch"
+            ])
+            .status()
+            .is_ok_and(|s| !s.success()));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn parse_porcelain_z_skips_rename_source_and_preserves_spaces() {
+        let raw = "R  new name.txt\0old name.txt\0?? päivä raportti.txt\0M  .keel/tree.json\0";
+        assert_eq!(
+            parse_porcelain_z(raw),
+            vec!["new name.txt", "päivä raportti.txt"]
+        );
     }
 }

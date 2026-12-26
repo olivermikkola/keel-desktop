@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeCheckout {
@@ -166,30 +167,47 @@ impl CodeCheckout {
             .current_dir(&self.isolated)
             .output()
             .with_context(|| format!("Could not run test command `{trimmed}`"))?;
-        let exit_code = output.status.code().unwrap_or(-1);
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push_str(&stderr);
+        Ok(format_test_output(trimmed, output))
+    }
+
+    /// Run an explicit test or verification command asynchronously with timeout and kill-on-drop.
+    pub async fn run_test_async(
+        &self,
+        command_str: &str,
+        timeout: std::time::Duration,
+    ) -> Result<CodeTestResult> {
+        let trimmed = command_str.trim();
+        if trimmed.is_empty() {
+            bail!("Enter a test command to run in the isolated checkout");
         }
-        const MAX_TEST_OUT: usize = 64 * 1024;
-        if combined.len() > MAX_TEST_OUT {
-            let mut end = MAX_TEST_OUT;
-            while !combined.is_char_boundary(end) {
-                end -= 1;
+        #[cfg(windows)]
+        let mut command: tokio::process::Command = crate::appimage::cmd_line(trimmed).into();
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut c = crate::appimage::tokio_command("sh");
+            c.args(["-c", trimmed]);
+            c
+        };
+        command
+            .current_dir(&self.isolated)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(timeout, command.output()).await {
+            Ok(result) => {
+                let output =
+                    result.with_context(|| format!("Could not run test command `{trimmed}`"))?;
+                Ok(format_test_output(trimmed, output))
             }
-            combined.truncate(end);
-            combined.push_str("\n...[truncated]");
+            Err(_) => Ok(CodeTestResult {
+                command: trimmed.to_owned(),
+                exit_code: -1,
+                output: format!(
+                    "Test command timed out after {} seconds.",
+                    timeout.as_secs()
+                ),
+                passed: false,
+            }),
         }
-        Ok(CodeTestResult {
-            command: trimmed.to_owned(),
-            exit_code,
-            output: combined.trim_end().to_owned(),
-            passed: output.status.success(),
-        })
     }
 
     /// Cleanly detach and remove the isolated worktree from the original repository.
@@ -218,6 +236,33 @@ impl CodeCheckout {
             bail!("The original checkout moved to another revision. Start a new Code run from that revision.");
         }
         Ok(())
+    }
+}
+
+fn format_test_output(trimmed: &str, output: Output) -> CodeTestResult {
+    let exit_code = output.status.code().unwrap_or(-1);
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    const MAX_TEST_OUT: usize = 64 * 1024;
+    if combined.len() > MAX_TEST_OUT {
+        let mut end = MAX_TEST_OUT;
+        while !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
+        combined.push_str("\n...[truncated]");
+    }
+    CodeTestResult {
+        command: trimmed.to_owned(),
+        exit_code,
+        output: combined.trim_end().to_owned(),
+        passed: output.status.success(),
     }
 }
 
@@ -443,6 +488,50 @@ mod tests {
             std::fs::read_to_string(original.join("value.txt")).unwrap(),
             "wrong\n"
         );
+        checkout.remove().unwrap();
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_test_async_times_out_hanging_command() {
+        let scratch =
+            std::env::temp_dir().join(format!("keel-worktree-timeout-{}", uuid::Uuid::new_v4()));
+        let original = scratch.join("original");
+        std::fs::create_dir_all(&original).unwrap();
+        run(&original, ["init", "-q"]).unwrap();
+        run(&original, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(original.join("value.txt"), "ok\n").unwrap();
+        run(&original, ["add", "--all"]).unwrap();
+        run(
+            &original,
+            [
+                "-c",
+                "user.name=Keel Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Initial",
+            ],
+        )
+        .unwrap();
+
+        let checkout = CodeCheckout::create(&original, &scratch.join("isolated")).unwrap();
+        #[cfg(windows)]
+        let hang_cmd = "ping -n 10 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let hang_cmd = "sleep 10";
+
+        let res = checkout
+            .run_test_async(hang_cmd, std::time::Duration::from_millis(250))
+            .await
+            .unwrap();
+        assert!(!res.passed);
+        assert_eq!(res.exit_code, -1);
+        assert!(res.output.contains("timed out"), "got: {}", res.output);
+
         checkout.remove().unwrap();
         std::fs::remove_dir_all(scratch).unwrap();
     }

@@ -3818,10 +3818,19 @@ pub async fn run_code_test(
         .code_checkout
         .clone()
         .ok_or_else(|| "Start an isolated checkout first".to_string())?;
-    let result = tokio::task::spawn_blocking(move || checkout.run_test(&command))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let handle = tokio::spawn(async move {
+        checkout
+            .run_test_async(&command, keel_core::worktrees::DEFAULT_TEST_TIMEOUT)
+            .await
+    });
+    *state.active_abort.lock().await = Some(handle.abort_handle());
+    let joined = handle.await;
+    *state.active_abort.lock().await = None;
+    let result = match joined {
+        Ok(res) => res.map_err(|e| e.to_string())?,
+        Err(err) if err.is_cancelled() => return Err("Test run stopped.".to_string()),
+        Err(err) => return Err(err.to_string()),
+    };
     session.last_code_test = Some(result);
     session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
