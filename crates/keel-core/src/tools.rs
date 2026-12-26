@@ -425,7 +425,13 @@ pub fn read_workspace_file_or_draft(
             None => {
                 let document = crate::documents::import_document(&path)
                     .with_context(|| format!("Failed to extract text from {rel}"))?;
-                (document.text, document.truncated)
+                let text = if document.image_only && crate::documents::is_image_extension(extension)
+                {
+                    "(No readable text was found in this image. Image pixels are not sent via read_file — ask the person to attach the image directly to chat if a vision model is running.)".to_string()
+                } else {
+                    document.text
+                };
+                (text, document.truncated)
             }
         };
         let all_lines: Vec<&str> = text.lines().collect();
@@ -2955,5 +2961,27 @@ mod windows_folder_tests {
         let again = confine_path(&dir, &rel).unwrap();
         assert_eq!(std::fs::read_to_string(again).unwrap(), "far away");
         std::fs::remove_dir_all(dir.canonicalize().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn read_file_on_image_without_ocr_text_does_not_claim_pixels_attached() {
+        const RED_1X1_PNG: [u8; 69] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        let dir = folder();
+        std::fs::write(dir.join("red.png"), RED_1X1_PNG).unwrap();
+        let out = read_workspace_file(&dir, "red.png", None, None).unwrap();
+        assert!(
+            !out.contains("Image pixels attached"),
+            "unexpected vision attachment claim: {out}"
+        );
+        assert!(
+            out.contains("Image pixels are not sent via read_file"),
+            "{out}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

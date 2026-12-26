@@ -12,7 +12,7 @@ use crate::runtime::RuntimeManager;
 
 /// Keel Desktop's model runtime, read on every request so the console always
 /// reaches whatever model Desktop is running now.
-type LiveRuntime = Option<Arc<Mutex<RuntimeManager>>>;
+type LiveRuntime = Option<(Arc<Mutex<RuntimeManager>>, Option<std::path::PathBuf>)>;
 use tokio::task::JoinHandle;
 
 pub const DEFAULT_LAN_HTTP_PORT: u16 = 18181;
@@ -52,6 +52,7 @@ pub struct LanUpstream {
     pub base_url: String,
     pub runtime_state: String,
     pub active_model: Option<String>,
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +154,7 @@ impl LanHostManager {
                     base_url: "http://127.0.0.1:18180/v1".to_string(),
                     runtime_state: "stopped".to_string(),
                     active_model: None,
+                    api_key: None,
                 },
                 pairing_pin: None,
                 host_name,
@@ -179,12 +181,28 @@ impl LanHostManager {
             base_url: base_url.trim_end_matches('/').to_string(),
             runtime_state,
             active_model,
+            api_key: None,
         };
+    }
+
+    /// Sets the Bearer API key forwarded to the upstream model server (never exposed in discovery or status).
+    pub async fn set_upstream_api_key(&self, api_key: Option<String>) {
+        let mut guard = self.shared.write().await;
+        guard.upstream.api_key = api_key.filter(|k| !k.trim().is_empty());
     }
 
     /// Follow Desktop's runtime: the beacon and relay use its current model.
     pub fn follow_runtime(&mut self, runtime: Arc<Mutex<RuntimeManager>>) {
-        self.live = Some(runtime);
+        self.live = Some((runtime, None));
+    }
+
+    /// Follow Desktop's runtime and load the saved API key for external endpoints from `data_dir`.
+    pub fn follow_runtime_with_data_dir(
+        &mut self,
+        runtime: Arc<Mutex<RuntimeManager>>,
+        data_dir: std::path::PathBuf,
+    ) {
+        self.live = Some((runtime, Some(data_dir)));
     }
 
     pub async fn set_pairing_pin(&self, pin: Option<String>) {
@@ -347,12 +365,22 @@ pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
 }
 
 async fn refresh_upstream(shared: &Arc<RwLock<SharedLanState>>, live: &LiveRuntime) {
-    let Some(runtime) = live else { return };
+    let Some((runtime, data_dir)) = live else {
+        return;
+    };
     let status = runtime.lock().await.status();
+    let api_key = if status.state == "external" {
+        data_dir
+            .as_deref()
+            .and_then(|dir| crate::remote::load_external_api_key(dir, &status.base_url))
+    } else {
+        None
+    };
     shared.write().await.upstream = LanUpstream {
         base_url: status.base_url.trim_end_matches('/').to_string(),
         runtime_state: status.state,
         active_model: status.active_model_id,
+        api_key,
     };
 }
 
@@ -528,7 +556,7 @@ async fn handle_http_connection(
         }
     };
 
-    let req_builder = if method.eq_ignore_ascii_case("GET") {
+    let mut req_builder = if method.eq_ignore_ascii_case("GET") {
         client.get(&upstream_url)
     } else {
         client
@@ -536,6 +564,9 @@ async fn handle_http_connection(
             .header("Content-Type", "application/json")
             .body(body)
     };
+    if let Some(auth) = crate::remote::bearer_authorization(snapshot.upstream.api_key.as_deref()) {
+        req_builder = req_builder.header("Authorization", auth);
+    }
 
     let mut upstream_res = match req_builder.send().await {
         Ok(r) => r,
@@ -792,6 +823,95 @@ mod tests {
         let body = chat.text().await.unwrap();
         assert!(body.contains("Hello "));
         assert!(body.contains("Xbox"));
+
+        mgr.stop().await;
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn forwards_external_api_key_without_exposing_it() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_auth = req.lines().any(|line| {
+                        line.eq_ignore_ascii_case("authorization: Bearer upstream-secret")
+                    });
+                    let (code, body) = if has_auth {
+                        ("200 OK", r#"{"ok":true,"data":[{"id":"remote-m"}]}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"missing bearer"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut mgr = LanHostManager::new(0, 0);
+        mgr.set_upstream(
+            format!("http://127.0.0.1:{mock_port}/v1"),
+            "external".to_string(),
+            Some("remote-m".to_string()),
+        )
+        .await;
+        mgr.set_upstream_api_key(Some("upstream-secret".to_string()))
+            .await;
+        let status = mgr.start(Some("654321".to_string())).await.unwrap();
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("upstream-secret"));
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", status.http_port);
+
+        let disc = client
+            .get(format!("{base}/keel/discover"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!disc.contains("upstream-secret"));
+
+        let health = client
+            .get(format!("{base}/health"))
+            .header("X-Keel-Pairing-Code", "654321")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!health.contains("upstream-secret"));
+
+        let models = client
+            .get(format!("{base}/v1/models"))
+            .header("X-Keel-Pairing-Code", "654321")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models.status(), 200);
+        assert!(models.text().await.unwrap().contains("remote-m"));
+
+        let chat = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("X-Keel-Pairing-Code", "654321")
+            .json(&serde_json::json!({"model": "remote-m"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 200);
 
         mgr.stop().await;
         mock_task.abort();

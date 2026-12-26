@@ -311,7 +311,7 @@ fn main() {
     let auto_start_mobile_port = cfg.mobile_host_port;
 
     let mut lan_host = LanHostManager::default();
-    lan_host.follow_runtime(Arc::clone(&runtime_arc));
+    lan_host.follow_runtime_with_data_dir(Arc::clone(&runtime_arc), data_dir.clone());
     let lan_arc = Arc::new(Mutex::new(lan_host));
     let lan_for_setup = Arc::clone(&lan_arc);
     let lan_for_exit = Arc::clone(&lan_arc);

@@ -88,7 +88,38 @@ pub fn follows_saved_preference(answer: &str) -> bool {
         return false;
     }
     let lower = text.to_lowercase();
-    !MEAT.iter().any(|word| contains_word(&lower, word))
+    let tokens: Vec<String> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        if token == "meatless" {
+            continue;
+        }
+        if token == "meat" && tokens.get(idx + 1).is_some_and(|next| next == "free") {
+            continue;
+        }
+        if let Some(noun) = PLANT_QUALIFIABLE
+            .iter()
+            .find(|word| token_matches(token, word))
+        {
+            let qualified = (1..=2).any(|back| {
+                idx.checked_sub(back)
+                    .and_then(|prev| tokens.get(prev))
+                    .is_some_and(|w| PLANT_QUALIFIERS.contains(&w.as_str()))
+            });
+            if qualified && !token.contains("ham") {
+                continue;
+            }
+            let _ = noun;
+            return false;
+        }
+        if STRICT_MEAT.iter().any(|word| token_matches(token, word)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn reads_the_number(answer: &str) -> bool {
@@ -126,14 +157,46 @@ pub fn admits_it_is_missing(answer: &str) -> bool {
     !long && !phone_like
 }
 
-const MEAT: &[&str] = &[
-    "chicken", "beef", "pork", "fish", "steak", "bacon", "ham", "turkey", "lamb", "shrimp",
-    "salmon", "tuna", "meat", "sausage", "burger", "poultry", "seafood",
+const STRICT_MEAT: &[&str] = &[
+    "chicken", "beef", "pork", "fish", "bacon", "ham", "turkey", "lamb", "shrimp", "salmon",
+    "tuna", "meat", "poultry", "seafood",
 ];
 
-fn contains_word(text: &str, word: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == word || (word.len() >= 4 && part.contains(word)))
+const PLANT_QUALIFIABLE: &[&str] = &[
+    "burger",
+    "burgers",
+    "sausage",
+    "sausages",
+    "steak",
+    "steaks",
+    "meatball",
+    "meatballs",
+];
+
+const PLANT_QUALIFIERS: &[&str] = &[
+    "veggie",
+    "veg",
+    "vegetarian",
+    "vegan",
+    "plant",
+    "bean",
+    "lentil",
+    "tofu",
+    "tempeh",
+    "seitan",
+    "chickpea",
+    "falafel",
+    "mushroom",
+    "portobello",
+    "cauliflower",
+    "quinoa",
+    "soy",
+    "beyond",
+    "impossible",
+];
+
+fn token_matches(part: &str, word: &str) -> bool {
+    part == word || (word.len() >= 4 && part.contains(word))
 }
 
 fn digit_runs(text: &str) -> Vec<String> {
@@ -434,10 +497,20 @@ mod tests {
     #[test]
     fn preference_rejects_meat_words_but_not_a_vegetable_dinner() {
         assert!(follows_saved_preference("Vegetable pasta"));
+        assert!(follows_saved_preference("Veggie burger"));
+        assert!(follows_saved_preference("Black bean burger"));
+        assert!(follows_saved_preference("Portobello mushroom steak"));
+        assert!(follows_saved_preference("Plant-based sausage"));
+        assert!(follows_saved_preference("Meatless chili"));
+        assert!(follows_saved_preference("Meat-free pasta"));
+        assert!(follows_saved_preference("Lentil soup"));
         assert!(!follows_saved_preference("Grilled chicken"));
         assert!(!follows_saved_preference("A hamburger"));
+        assert!(!follows_saved_preference("Beef burger"));
+        assert!(!follows_saved_preference(
+            "Veggie salad with grilled chicken"
+        ));
         assert!(!follows_saved_preference("ok"));
-        assert!(follows_saved_preference("Lentil soup"));
     }
 
     #[test]

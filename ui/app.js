@@ -4245,20 +4245,17 @@ function openCustomizeModal({ section = "general" } = {}) {
         slot.querySelectorAll("[data-remove-pack]").forEach((btn) => {
           btn.onclick = () => {
             const packId = btn.getAttribute("data-remove-pack");
-            confirmAction(
-              "Remove pack?",
-              "This deletes the pack files from this computer. You can download again later.",
-              "Remove pack",
-              async () => {
-                try {
-                  await invoke("remove_capability_pack", { capabilityId: packId });
-                  showToast("Pack removed.");
-                  await renderPacksList();
-                } catch (err) {
-                  showToast(friendlyRuntimeError(err));
-                }
-              },
-            );
+            onSecondClick(btn, "Click again to remove", async () => {
+              btn.disabled = true;
+              try {
+                await invoke("remove_capability_pack", { capabilityId: packId });
+                showToast("Pack removed.");
+                await renderPacksList();
+              } catch (err) {
+                showToast(friendlyRuntimeError(err));
+                btn.disabled = false;
+              }
+            });
           };
         });
       } catch (err) {
@@ -5116,21 +5113,19 @@ function openCustomizeModal({ section = "general" } = {}) {
         trashCard.classList.add("hidden");
       }
     };
-    trashCard.querySelector("#empty-trash-btn").onclick = () => {
-      confirmAction(
-        "Empty trash?",
-        "This permanently deletes all trashed conversations from this computer.",
-        "Empty trash",
-        async () => {
-          try {
-            await invoke("empty_trash");
-            showToast("Trash emptied.");
-            await renderTrashList();
-          } catch (err) {
-            showToast(friendlyRuntimeError(err));
-          }
-        },
-      );
+    const emptyTrashBtn = trashCard.querySelector("#empty-trash-btn");
+    emptyTrashBtn.onclick = () => {
+      onSecondClick(emptyTrashBtn, "Click again to empty trash", async () => {
+        emptyTrashBtn.disabled = true;
+        try {
+          await invoke("empty_trash");
+          showToast("Trash emptied.");
+          await renderTrashList();
+        } catch (err) {
+          showToast(friendlyRuntimeError(err));
+          emptyTrashBtn.disabled = false;
+        }
+      });
     };
     renderTrashList();
     makeCard(panels.general, `
