@@ -206,6 +206,13 @@ impl DownloadQueueState {
         }
     }
 
+    pub fn requeue(&mut self, model_id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.model_id == model_id) {
+            item.status = DownloadQueueStatus::Queued;
+            item.error = None;
+        }
+    }
+
     pub fn mark_failed(&mut self, model_id: &str, error: String) {
         if let Some(item) = self.items.iter_mut().find(|i| i.model_id == model_id) {
             item.status = DownloadQueueStatus::Failed;
@@ -375,5 +382,37 @@ mod tests {
         assert_eq!(remaining[0].model_id, "bonsai-4b");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_then_immediate_resume_requeues_and_preserves_progress() {
+        let mut q = DownloadQueueState::new();
+        q.enqueue("m1", "Model 1", Some(1000));
+        q.mark_downloading("m1");
+        q.update_progress("m1", 320, Some(1000));
+
+        assert!(q.pause());
+        // User resumes before the active worker unwinds from DownloadPaused.
+        q.resume();
+        assert!(!q.is_paused());
+        q.requeue("m1");
+
+        assert_eq!(q.next_queued().as_deref(), Some("m1"));
+        assert_eq!(q.snapshot().items[0].status, DownloadQueueStatus::Queued);
+        assert_eq!(q.snapshot().items[0].downloaded_bytes, 320);
+        assert_eq!(q.snapshot().items[0].total_bytes, Some(1000));
+    }
+
+    #[test]
+    fn update_progress_updates_downloaded_and_total_bytes() {
+        let mut q = DownloadQueueState::new();
+        q.enqueue("m1", "Model 1", None);
+        q.mark_downloading("m1");
+        q.update_progress("m1", 128, Some(512));
+        q.update_progress("m1", 256, None);
+
+        let item = &q.snapshot().items[0];
+        assert_eq!(item.downloaded_bytes, 256);
+        assert_eq!(item.total_bytes, Some(512));
     }
 }

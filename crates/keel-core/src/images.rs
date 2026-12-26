@@ -377,7 +377,8 @@ impl ImageService {
             let result = if running.request.backend == ImageBackendKind::Keel {
                 service.draw(&mut running, &on_change).await
             } else {
-                generate_png(&running.request).await
+                let temp_root = service.directory.parent().map(|d| d.join("image-tmp"));
+                generate_png(&running.request, temp_root.as_deref()).await
             };
             running.progress = None;
             let mut state = service.state.lock().await;
@@ -412,7 +413,7 @@ impl ImageService {
         F: Fn(ImageJob) + Sync,
     {
         let data = self.directory.parent().context("No data folder")?;
-        let out_dir = std::env::temp_dir().join(format!("keel_sd_{}", job.id));
+        let out_dir = data.join("image-tmp").join(format!("keel_sd_{}", job.id));
         let out_png = out_dir.join("out.png");
         let (program, args) = crate::picture_setup::command(data, &job.request, &out_png)
             .context("Set up Pictures first.")?;
@@ -601,10 +602,10 @@ pub async fn probe_checkpoints(endpoint: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn generate_png(request: &ImageRequest) -> Result<Vec<u8>> {
+async fn generate_png(request: &ImageRequest, temp_root: Option<&Path>) -> Result<Vec<u8>> {
     match request.backend {
         ImageBackendKind::Server => generate_png_server(request).await,
-        ImageBackendKind::StableDiffusionCpp => generate_png_sd_cpp(request).await,
+        ImageBackendKind::StableDiffusionCpp => generate_png_sd_cpp(request, temp_root).await,
         ImageBackendKind::Keel => bail!("Use Make Pictures for this"),
     }
 }
@@ -643,7 +644,7 @@ async fn generate_png_server(request: &ImageRequest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn generate_png_sd_cpp(request: &ImageRequest) -> Result<Vec<u8>> {
+async fn generate_png_sd_cpp(request: &ImageRequest, temp_root: Option<&Path>) -> Result<Vec<u8>> {
     let cli = request
         .sd_cli_path
         .as_deref()
@@ -658,27 +659,23 @@ async fn generate_png_sd_cpp(request: &ImageRequest) -> Result<Vec<u8>> {
         .filter(|s| !s.is_empty())
         .context("No image model file configured")?
         .to_string();
-    let out_dir = std::env::temp_dir().join(format!("keel_sd_{}", uuid::Uuid::new_v4()));
+    let base = temp_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let out_dir = base.join(format!("keel_sd_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&out_dir)?;
+    let _cleanup = RemoveOnDrop(out_dir.clone());
     let out_png = out_dir.join("out.png");
     let argv = sd_cpp_argv(request, &model, &out_png);
-    let run_res = crate::appimage::tokio_command(&cli)
+    let output = crate::appimage::tokio_command(&cli)
         .args(&argv)
         .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| format!("Failed to launch sd-cli '{cli}'"));
-    let output = match run_res {
-        Ok(o) => o,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&out_dir);
-            return Err(err);
-        }
-    };
+        .with_context(|| format!("Failed to launch sd-cli '{cli}'"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let _ = std::fs::remove_dir_all(&out_dir);
         bail!(
             "sd-cli exited with {}: {} {}",
             output.status,
@@ -686,9 +683,7 @@ async fn generate_png_sd_cpp(request: &ImageRequest) -> Result<Vec<u8>> {
             stdout.trim()
         );
     }
-    let bytes = std::fs::read(&out_png).context("sd-cli finished without creating output PNG");
-    let _ = std::fs::remove_dir_all(&out_dir);
-    let bytes = bytes?;
+    let bytes = std::fs::read(&out_png).context("sd-cli finished without creating output PNG")?;
     if bytes.len() > MAX_IMAGE_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         bail!("sd-cli produced invalid or oversized PNG output");
     }
@@ -711,7 +706,7 @@ pub async fn generate_workspace_image(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = generate_png(request).await?;
+    let bytes = generate_png(request, None).await?;
     std::fs::write(&target, &bytes)?;
     Ok(clean_rel.to_string())
 }

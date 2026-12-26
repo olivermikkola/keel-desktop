@@ -1476,12 +1476,16 @@ async fn spawn_download_queue_worker(app: AppHandle) {
         let state = app.state::<AppState>();
         loop {
             let next_id = {
+                let mut running = state.download_queue.worker_running.lock().await;
                 let mut q = state.download_queue.state.lock().await;
                 let Some(id) = q.next_queued() else {
+                    *running = false;
                     break;
                 };
                 q.mark_downloading(&id);
                 let snap = q.snapshot();
+                drop(q);
+                drop(running);
                 emit_download_queue(&app, &snap);
                 id
             };
@@ -1529,6 +1533,7 @@ async fn spawn_download_queue_worker(app: AppHandle) {
 
             let model_id_for_cb = model.id.clone();
             let app_for_cb = app.clone();
+            let queue_for_cb = Arc::clone(&state.download_queue);
             let result = download_with_pause(
                 &url,
                 &dest,
@@ -1536,6 +1541,9 @@ async fn spawn_download_queue_worker(app: AppHandle) {
                 &model_id_for_cb,
                 Some(&mut pause_rx),
                 |prog| {
+                    if let Ok(mut q) = queue_for_cb.state.try_lock() {
+                        q.update_progress(&prog.model_id, prog.downloaded_bytes, prog.total_bytes);
+                    }
                     let _ = app_for_cb.emit("keel://download-progress", prog);
                 },
             )
@@ -1566,15 +1574,19 @@ async fn spawn_download_queue_worker(app: AppHandle) {
                     let mut q = state.download_queue.state.lock().await;
                     let still_present = q.contains(&next_id);
                     if still_present {
-                        q.mark_paused(&next_id);
+                        if q.is_paused() {
+                            q.mark_paused(&next_id);
+                        } else {
+                            q.requeue(&next_id);
+                        }
                     }
                     let snap = q.snapshot();
-                    let paused = q.is_paused();
                     drop(q);
-                    emit_download_queue(&app, &snap);
-                    if paused {
-                        break;
+                    if !still_present {
+                        let _ =
+                            std::fs::remove_file(keel_core::models::partial_download_path(&dest));
                     }
+                    emit_download_queue(&app, &snap);
                 }
                 Err(error) => {
                     let mut q = state.download_queue.state.lock().await;
@@ -1587,9 +1599,6 @@ async fn spawn_download_queue_worker(app: AppHandle) {
                 }
             }
         }
-
-        let mut running = state.download_queue.worker_running.lock().await;
-        *running = false;
     });
 }
 
@@ -1642,6 +1651,15 @@ pub async fn cancel_model_download(
     if was_active {
         if let Some(tx) = state.download_queue.active_pause.lock().await.as_ref() {
             let _ = tx.send(true);
+        }
+    } else {
+        let cfg = state.config.lock().await.clone();
+        if let Some(model) = list_models(&state.data_dir, &cfg.custom_model_paths)
+            .into_iter()
+            .find(|m| m.id == model_id)
+        {
+            let dest = models_dir(&state.data_dir).join(&model.file_name);
+            let _ = std::fs::remove_file(keel_core::models::partial_download_path(&dest));
         }
     }
     emit_download_queue(&app, &snapshot);

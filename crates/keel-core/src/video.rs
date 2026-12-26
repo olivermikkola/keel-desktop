@@ -1465,6 +1465,9 @@ fn find_system_font() -> Option<PathBuf> {
     let candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
@@ -1576,15 +1579,32 @@ pub async fn render_short_video(
     if request.use_tts {
         for (idx, scene) in args.scenes.iter().enumerate() {
             let wav_path = tmp_root.join(format!("tts_{idx:02}.wav"));
+            let data_dir_owned = data_dir.to_path_buf();
+            let narration = scene.narration.clone();
+            let wav_for_task = wav_path.clone();
+            let scene_no = idx + 1;
             // Keel's own Voice comes first, as when it reads an answer aloud. If
             // it is set up and fails, that is an error and not a silent video.
-            let spoken = match crate::voice_setup::speak(data_dir, &scene.narration, &wav_path) {
-                Some(result) => Ok(
-                    result.with_context(|| format!("Voice could not read scene {}", idx + 1))?
-                ),
-                None => crate::audio::run_tts(data_dir, &scene.narration, &wav_path),
+            let spoken = tokio::task::spawn_blocking(move || {
+                match crate::voice_setup::speak(&data_dir_owned, &narration, &wav_for_task) {
+                    Some(result) => (
+                        true,
+                        result.with_context(|| format!("Voice could not read scene {scene_no}")),
+                    ),
+                    None => (
+                        false,
+                        crate::audio::run_tts(&data_dir_owned, &narration, &wav_for_task)
+                            .map(|_| ()),
+                    ),
+                }
+            })
+            .await
+            .context("Narration task failed")?;
+            let result = match spoken {
+                (true, Err(err)) => return Err(err),
+                (_, other) => other,
             };
-            match spoken {
+            match result {
                 Ok(_) => {
                     let secs = wav_duration_seconds(&wav_path).ok();
                     used_tts = true;
@@ -1632,7 +1652,8 @@ pub async fn render_short_video(
         let clip_out = tmp_root.join(format!("scene_{idx:02}.mp4"));
 
         let mut cmd = crate::appimage::tokio_command(&ffmpeg);
-        cmd.arg("-y")
+        cmd.kill_on_drop(true)
+            .arg("-y")
             .arg("-hide_banner")
             .arg("-loglevel")
             .arg("error");
@@ -1722,6 +1743,7 @@ pub async fn render_short_video(
 
     let mut final_cmd = crate::appimage::tokio_command(&ffmpeg);
     final_cmd
+        .kill_on_drop(true)
         .arg("-y")
         .arg("-hide_banner")
         .arg("-loglevel")
