@@ -41,6 +41,28 @@ static TABLE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// Removes prompt wrappers injected by `context.rs` / `agent.rs` so filename
+/// checks only look at what the user actually asked for.
+fn strip_injected_context(raw: &str) -> &str {
+    let mut request = raw;
+    if let Some(after_header) = request.strip_prefix("Saved context about me:\n") {
+        if let Some((_, rest)) = after_header.split_once("\n\n") {
+            request = rest;
+        }
+    }
+    for marker in [
+        "Reference material follows.",
+        "\n\nProposed edits are already staged",
+        "\n\nWhat happened to your earlier proposed changes",
+        "\n\n(Keel's note. In the folder now:",
+    ] {
+        if let Some((head, _)) = request.split_once(marker) {
+            request = head;
+        }
+    }
+    request
+}
+
 /// What does not match the request, one short sentence each.
 pub fn problems(
     request: &str,
@@ -50,10 +72,10 @@ pub fn problems(
     edits: &[StagedEdit],
 ) -> Vec<String> {
     // Attached documents follow the request, and their text is in the prompt.
-    let (request, attached) = request
+    let (_, attached) = request
         .split_once("Reference material follows.")
         .unwrap_or((request, ""));
-    let request = request.to_lowercase();
+    let request = strip_injected_context(request).to_lowercase();
     let known = format!("{attached}\n{earlier}").to_lowercase();
     let mut files = Vec::new();
     list(root, "", 0, &mut files);
@@ -91,7 +113,7 @@ pub fn problems(
         let is_address = request[..found.start()].ends_with([':', '@'])
             || request[found.end()..].starts_with('/');
         // "my bill.txt" is found as "bill.txt".
-        let there = files.iter().any(|file| file.ends_with(name));
+        let there = files.iter().any(|file| file_name(file) == name);
         if !there && !is_address && wanted(found.start()) && !touched.has(name) {
             missing.push(name.to_string());
         }
@@ -175,7 +197,7 @@ pub fn not_looked(answer: &str, request: &str, earlier: &str, root: &Path) -> Op
             !is_address
         })
         .map(|found| file_name(found.as_str()).to_string())
-        .filter(|name| !known.contains(name) && !files.iter().any(|f| f.ends_with(name)))
+        .filter(|name| !known.contains(name) && !files.iter().any(|f| file_name(f) == name))
         .collect();
     // Past this many files, a real one could be missing from the list.
     if let Some(names) = join(made_up).filter(|_| files.len() < MAX_FILES) {
@@ -506,5 +528,20 @@ mod tests {
             check("Make a table with exactly 4 columns"),
             ["Bills.csv has 2 columns, and the request says 4."]
         );
+    }
+
+    #[test]
+    fn ignores_injected_memory_and_edit_notes_and_matches_whole_filenames() {
+        let root = folder(&["mybill.txt"]);
+        let wrapped = "Saved context about me:\nAlways check old-memory.txt\n\nSum bill.txt\n\nWhat happened to your earlier proposed changes, oldest first:\n- edit rejected.md: REJECTED by the user, never saved\n\n(Keel's note. In the folder now: mybill.txt.)";
+        let got = problems(wrapped, "", &root, &[], &[]);
+        assert_eq!(got, ["Not in the folder: bill.txt."], "{got:?}");
+
+        let made_up = not_looked("I checked bill.txt.", "Hello", "", &root).unwrap();
+        assert!(
+            made_up.contains("bill.txt is not in the folder"),
+            "{made_up}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

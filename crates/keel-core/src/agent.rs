@@ -283,7 +283,7 @@ use std::time::{Duration, Instant};
 
 use crate::accounts::{without_risky_links, AccountAccess};
 use crate::apps::AppPreset;
-use crate::compaction::{compact_messages, ChatTurnMessage};
+use crate::compaction::ChatTurnMessage;
 use crate::guard::{
     is_destructive_command, parse_tool_calls_from_text, split_thinking, CircuitBreaker,
     RepeatToolGuard,
@@ -634,12 +634,19 @@ where
     let mut out_of_steps = true;
     let mut unfinished = None;
     let mut asked_to_fix = false;
+    let mut synthetic_users: usize = 0;
 
     for step in 0..steps {
         let mut shorter_tries = 0;
         let resp = loop {
             let budget = length.budget();
-            let (compacted, did_compact) = compact_messages(messages, budget, 6);
+            let preserve_from = current_turn_user_index(&messages, synthetic_users);
+            let (compacted, did_compact) = crate::compaction::compact_messages_preserving_from(
+                messages,
+                budget,
+                6,
+                preserve_from,
+            );
             messages = compacted;
             if did_compact {
                 emit(AgentEvent::Compacted {
@@ -730,6 +737,7 @@ where
             if let Some(note) = unseen {
                 if !asked_to_fix && step + 1 < steps {
                     asked_to_fix = true;
+                    synthetic_users += 1;
                     messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
                     messages.push(ChatTurnMessage::text("user", note));
                     continue;
@@ -741,6 +749,7 @@ where
             }
             if !problems.is_empty() && !asked_to_fix && step + 1 < steps {
                 asked_to_fix = true;
+                synthetic_users += 1;
                 messages.push(ChatTurnMessage::text("assistant", final_content.clone()));
                 messages.push(ChatTurnMessage::text(
                     "user",
@@ -946,6 +955,7 @@ where
     // If the model exhausted its tool steps without writing a final answer, run one
     // final no-tools synthesis pass so all gathered context produces an actual reply.
     if final_content.trim().is_empty() && !tool_logs.is_empty() {
+        synthetic_users += 1;
         messages.push(ChatTurnMessage::text(
             "user",
             if out_of_steps {
@@ -955,7 +965,9 @@ where
             },
         ));
         let budget = length.budget();
-        let (compacted, did_compact) = compact_messages(messages, budget, 6);
+        let preserve_from = current_turn_user_index(&messages, synthetic_users);
+        let (compacted, did_compact) =
+            crate::compaction::compact_messages_preserving_from(messages, budget, 6, preserve_from);
         messages = compacted;
         if did_compact {
             emit(AgentEvent::Compacted {
@@ -1510,6 +1522,48 @@ fn api_messages(messages: &[ChatTurnMessage], include_images: bool) -> Vec<Value
         .collect()
 }
 
+fn current_turn_user_index(messages: &[ChatTurnMessage], synthetic_users: usize) -> usize {
+    let target = synthetic_users + 1;
+    let mut seen = 0usize;
+    for (idx, message) in messages.iter().enumerate().rev() {
+        if message.role == "user" {
+            seen += 1;
+            if seen == target {
+                return idx.max(1);
+            }
+        }
+    }
+    1
+}
+
+fn context_overflow_error(err_body: &str) -> Option<PromptTooLong> {
+    let lower = err_body.to_ascii_lowercase();
+    if lower.contains("exceed") && (lower.contains("context") || lower.contains("token"))
+        || lower.contains("n_ctx")
+    {
+        let tokens = serde_json::from_str::<Value>(err_body)
+            .ok()
+            .and_then(|body| body.pointer("/error/n_prompt_tokens")?.as_u64());
+        return Some(PromptTooLong { tokens });
+    }
+    None
+}
+
+fn strip_vendor_kwargs(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("chat_template_kwargs");
+        obj.remove("stream_options");
+        obj.remove("reasoning_effort");
+        obj.remove("thinking_budget_tokens");
+        obj.remove("reasoning_budget_message");
+    }
+}
+
+fn is_unsupported_image_error(err_body: &str) -> bool {
+    let lower = err_body.to_ascii_lowercase();
+    lower.contains("image input is not supported") || lower.contains("mmproj")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_completion<E>(
     client: &reqwest::Client,
@@ -1564,73 +1618,92 @@ where
         })
     };
     let send = authenticated(client.post(endpoint).json(&body)).send();
-    let mut resp = while_engine_lives(endpoint, PATIENCE, send)
+    let resp = while_engine_lives(endpoint, PATIENCE, send)
         .await?
         .map_err(|_| unreachable())?;
+    let mut status = resp.status();
+    let (mut ok_resp, mut err_body) = if status.is_success() {
+        (Some(resp), String::new())
+    } else {
+        (None, resp.text().await.unwrap_or_default())
+    };
 
-    if matches!(resp.status().as_u16(), 400 | 422) {
+    if ok_resp.is_none() {
+        if let Some(overflow) = context_overflow_error(&err_body) {
+            return Err(overflow.into());
+        }
+    }
+
+    if matches!(status.as_u16(), 400 | 422) {
         // Retry once without vendor-specific kwargs for strict OpenAI-compatible servers.
         let mut compat_body = body.clone();
-        if let Some(obj) = compat_body.as_object_mut() {
-            obj.remove("chat_template_kwargs");
-            obj.remove("stream_options");
-            obj.remove("reasoning_effort");
-        }
+        strip_vendor_kwargs(&mut compat_body);
         let send = authenticated(client.post(endpoint).json(&compat_body)).send();
         if let Ok(Ok(retry_resp)) = while_engine_lives(endpoint, PATIENCE, send).await {
-            if retry_resp.status().is_success() {
-                resp = retry_resp;
+            status = retry_resp.status();
+            if status.is_success() {
+                ok_resp = Some(retry_resp);
+                err_body.clear();
+            } else {
+                err_body = retry_resp.text().await.unwrap_or_default();
+                if let Some(overflow) = context_overflow_error(&err_body) {
+                    return Err(overflow.into());
+                }
             }
         }
     }
 
-    // Text-only local models may reject multimodal content; fall back to OCR text alone.
-    if had_images && matches!(resp.status().as_u16(), 400 | 422) {
+    // Text-only local models may reject multimodal content (400/422, or HTTP 500
+    // on llama-server without --mmproj); fall back to extracted text alone.
+    let retry_text_only = ok_resp.is_none()
+        && had_images
+        && (matches!(status.as_u16(), 400 | 422)
+            || (status.as_u16() == 500
+                && crate::runtime::is_loopback_url(endpoint)
+                && is_unsupported_image_error(&err_body)));
+    if retry_text_only {
         let mut text_only = body.clone();
         if let Some(obj) = text_only.as_object_mut() {
             obj.insert(
                 "messages".into(),
                 Value::Array(api_messages(messages, false)),
             );
-            obj.remove("chat_template_kwargs");
-            obj.remove("stream_options");
-            obj.remove("reasoning_effort");
         }
+        strip_vendor_kwargs(&mut text_only);
         let send = authenticated(client.post(endpoint).json(&text_only)).send();
         if let Ok(Ok(retry_resp)) = while_engine_lives(endpoint, PATIENCE, send).await {
-            if retry_resp.status().is_success() {
-                resp = retry_resp;
+            status = retry_resp.status();
+            if status.is_success() {
+                ok_resp = Some(retry_resp);
+                err_body.clear();
+            } else {
+                err_body = retry_resp.text().await.unwrap_or_default();
             }
         }
     }
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        let lower = err_body.to_ascii_lowercase();
-        if lower.contains("exceed") && (lower.contains("context") || lower.contains("token"))
-            || lower.contains("n_ctx")
-        {
-            let tokens = serde_json::from_str::<Value>(&err_body)
-                .ok()
-                .and_then(|body| body.pointer("/error/n_prompt_tokens")?.as_u64());
-            return Err(PromptTooLong { tokens }.into());
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(&err_body) {
-            if let Some(msg) = parsed
-                .get("error")
-                .and_then(|e| e.get("message").or(Some(e)))
-                .and_then(|m| m.as_str())
-                .filter(|m| !m.trim().is_empty())
-            {
-                let snippet: String = msg.trim().chars().take(240).collect();
-                bail!("Your AI returned an error ({status}): {snippet}");
+    let resp = match ok_resp {
+        Some(resp) => resp,
+        None => {
+            if let Some(overflow) = context_overflow_error(&err_body) {
+                return Err(overflow.into());
             }
+            if let Ok(parsed) = serde_json::from_str::<Value>(&err_body) {
+                if let Some(msg) = parsed
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(|m| m.as_str())
+                    .filter(|m| !m.trim().is_empty())
+                {
+                    let snippet: String = msg.trim().chars().take(240).collect();
+                    bail!("Your AI returned an error ({status}): {snippet}");
+                }
+            }
+            bail!(
+                "Your AI ran into an error ({status}) while replying. Try again, or switch to a different model."
+            );
         }
-        bail!(
-            "Your AI ran into an error ({status}) while replying. Try again, or switch to a different model."
-        );
-    }
+    };
 
     let mut content = String::new();
     let mut reasoning_content = String::new();
@@ -2488,5 +2561,108 @@ mod tests {
         assert!(asked);
         assert!(denied.to_string().contains("User denied"), "{denied}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_turn_user_index_skips_synthetic_followups() {
+        let msgs = vec![
+            ChatTurnMessage::text("system", "sys"),
+            ChatTurnMessage::text("user", "old"),
+            ChatTurnMessage::text("assistant", "old reply"),
+            ChatTurnMessage::text("user", "real task"),
+            ChatTurnMessage::text("assistant", "draft"),
+            ChatTurnMessage::text("user", "synthetic retry"),
+            ChatTurnMessage::text("user", "synthetic final"),
+        ];
+        assert_eq!(current_turn_user_index(&msgs, 0), 6);
+        assert_eq!(current_turn_user_index(&msgs, 1), 5);
+        assert_eq!(current_turn_user_index(&msgs, 2), 3);
+    }
+
+    #[tokio::test]
+    async fn loopback_500_mmproj_falls_back_to_text_and_overflow_fails_fast() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in [
+                ("500 Internal Server Error", "application/json", r#"{"error":{"message":"image input is not supported - hint: provide --mmproj"}}"#),
+                ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"Text fallback ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.0, reply.1, reply.2.len(), reply.2
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+            requests
+        });
+        let mut msg = ChatTurnMessage::text("user", "OCR: Total 42");
+        msg.image_urls = vec!["data:image/png;base64,AA==".into()];
+        let client = reqwest::Client::new();
+        let streamed = stream_completion(
+            &client,
+            &format!("http://{addr}/v1/chat/completions"),
+            "local",
+            &[msg],
+            &[],
+            false,
+            true,
+            256,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(streamed.content, "Text fallback ok");
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("image_url"));
+        assert!(!reqs[1].contains("image_url"));
+        assert!(!reqs[1].contains("thinking_budget_tokens"));
+
+        // Overflow on 400 returns PromptTooLong immediately without a second request.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_bg = std::sync::Arc::clone(&counter);
+        let server2 = tokio::spawn(async move {
+            let (mut socket, _) = listener2.accept().await.unwrap();
+            counter_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"error":{"message":"request exceeds the available context size","n_prompt_tokens":9000}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let err = stream_completion(
+            &client,
+            &format!("http://{addr2}/v1/chat/completions"),
+            "local",
+            &[ChatTurnMessage::text("user", "big")],
+            &[],
+            false,
+            false,
+            256,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .err()
+        .expect("expected overflow error");
+        server2.await.unwrap();
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            err.downcast_ref::<PromptTooLong>().unwrap().tokens,
+            Some(9000)
+        );
     }
 }

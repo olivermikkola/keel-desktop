@@ -63,6 +63,7 @@ pub(crate) const REPLY_STOPPED: &str =
     "Reply stopped. Your partial answer and proposed edits have been kept.";
 const INTERRUPTION_FOOTERS: &[&str] = &[
     REPLY_STOPPED,
+    "Code run stopped. Your partial answer and any approved changes have been kept.",
     "This reply was interrupted. You can try again.",
     "Keel closed before this reply finished. The partial answer and proposed edits have been kept.",
 ];
@@ -83,7 +84,7 @@ fn partial_assistant_content(content: &str) -> Option<String> {
 /// A saved message as the model sees it. Of a reply that failed it sees only the
 /// part that was written, never the error text.
 pub(crate) fn turn_message(m: &crate::sessions::UiMessage) -> Option<ChatTurnMessage> {
-    if m.status != "failed" {
+    if !matches!(m.status.as_str(), "failed" | "stopped") {
         return Some(ChatTurnMessage::text(m.role.clone(), m.content.clone()));
     }
     if m.role == "assistant" {
@@ -124,11 +125,12 @@ pub fn history_with_vision(
             last_user.content.push_str(&format!("\n\n{context}"));
         }
         if vision {
-            last_user.image_urls = documents
+            let mut image_urls: Vec<String> = documents
                 .iter()
                 .filter_map(|doc| doc.image_data_url.clone())
-                .take(MAX_VISION_IMAGES)
                 .collect();
+            let keep_from = image_urls.len().saturating_sub(MAX_VISION_IMAGES);
+            last_user.image_urls = image_urls.split_off(keep_from);
         }
     }
     push_edit_note(session, &mut result);
@@ -146,7 +148,7 @@ pub fn push_edit_note(session: &ChatSession, messages: &mut [ChatTurnMessage]) {
         .iter()
         .rev()
         .find(|message| message.role == "assistant")
-        .is_some_and(|message| message.status == "failed");
+        .is_some_and(|message| matches!(message.status.as_str(), "failed" | "stopped"));
     let note = edit_note(&session.staged_edits, interrupted);
     if let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
         last_user.content.push_str(&note);
@@ -340,4 +342,165 @@ pub fn remember_requested(config: &mut DesktopConfig, prompt: &str) -> anyhow::R
     }
     config.personal_context = next;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::AppPreset;
+    use crate::sessions::UiMessage;
+
+    fn sample_session(messages: Vec<UiMessage>, staged_edits: Vec<StagedEdit>) -> ChatSession {
+        ChatSession {
+            id: "s1".into(),
+            title: "Test".into(),
+            project_id: None,
+            pinned: false,
+            app_preset: AppPreset::General,
+            workspace_path: Some("/ws".into()),
+            keel_session_log: None,
+            code_checkout: None,
+            applied_code_patch: None,
+            last_code_test: None,
+            messages,
+            staged_edits,
+            updated_at: 0,
+            allowed_tools: Vec::new(),
+            allowed_tools_workspace: None,
+            accounts: Vec::new(),
+            scheduled: false,
+        }
+    }
+
+    fn doc_image(id: &str) -> Document {
+        Document {
+            id: id.into(),
+            name: format!("{id}.png"),
+            kind: "png".into(),
+            text: format!("ocr {id}"),
+            truncated: false,
+            image_data_url: Some(format!("data:image/png;base64,{id}")),
+            image_only: false,
+        }
+    }
+
+    #[test]
+    fn stopped_reply_strips_footer_and_notes_interrupted_edit() {
+        let pending = StagedEdit {
+            id: "e1".into(),
+            kind: StagedEditKind::Create,
+            path: "out.md".into(),
+            new_path: None,
+            summary: "Create out.md".into(),
+            old_content: None,
+            new_content: Some("draft".into()),
+            diff: "+draft".into(),
+            added_lines: 1,
+            removed_lines: 0,
+            cells: Vec::new(),
+            saved_sha256: None,
+            word_undo: None,
+            shapes: Vec::new(),
+            status: StagedEditStatus::Pending,
+        };
+        let session = sample_session(
+            vec![
+                UiMessage {
+                    id: "u1".into(),
+                    role: "user".into(),
+                    content: "Write out.md".into(),
+                    thinking: None,
+                    tool_calls: vec![],
+                    attachments: vec![],
+                    status: "complete".into(),
+                },
+                UiMessage {
+                    id: "a1".into(),
+                    role: "assistant".into(),
+                    content: format!("Started drafting.\n\n{REPLY_STOPPED}"),
+                    thinking: None,
+                    tool_calls: vec![],
+                    attachments: vec![],
+                    status: "stopped".into(),
+                },
+                UiMessage {
+                    id: "u2".into(),
+                    role: "user".into(),
+                    content: "Continue".into(),
+                    thinking: None,
+                    tool_calls: vec![],
+                    attachments: vec![],
+                    status: "complete".into(),
+                },
+            ],
+            vec![pending],
+        );
+        let history = history_with_vision(&session, None, 8192, false);
+        assert_eq!(history[1].content, "Started drafting.");
+        assert!(history[2]
+            .content
+            .contains("Finish the interrupted work from the partial answer."));
+
+        let cli_stopped = UiMessage {
+            id: "a2".into(),
+            role: "assistant".into(),
+            content: "Fixed line 2.\n\nCode run stopped. Your partial answer and any approved changes have been kept.".into(),
+            thinking: None,
+            tool_calls: vec![],
+            attachments: vec![],
+            status: "failed".into(),
+        };
+        assert_eq!(
+            turn_message(&cli_stopped).map(|m| m.content),
+            Some("Fixed line 2.".into())
+        );
+
+        let empty_stopped = UiMessage {
+            id: "a3".into(),
+            role: "assistant".into(),
+            content: REPLY_STOPPED.into(),
+            thinking: None,
+            tool_calls: vec![],
+            attachments: vec![],
+            status: "stopped".into(),
+        };
+        assert!(turn_message(&empty_stopped).is_none());
+    }
+
+    #[test]
+    fn vision_history_keeps_newest_three_images() {
+        let session = sample_session(
+            vec![
+                UiMessage {
+                    id: "u1".into(),
+                    role: "user".into(),
+                    content: "First".into(),
+                    thinking: None,
+                    tool_calls: vec![],
+                    attachments: vec![doc_image("img1"), doc_image("img2")],
+                    status: "complete".into(),
+                },
+                UiMessage {
+                    id: "u2".into(),
+                    role: "user".into(),
+                    content: "Second".into(),
+                    thinking: None,
+                    tool_calls: vec![],
+                    attachments: vec![doc_image("img3"), doc_image("img4")],
+                    status: "complete".into(),
+                },
+            ],
+            vec![],
+        );
+        let history = history_with_vision(&session, None, 8192, true);
+        let last = history.last().unwrap();
+        assert_eq!(
+            last.image_urls,
+            vec![
+                "data:image/png;base64,img2",
+                "data:image/png;base64,img3",
+                "data:image/png;base64,img4",
+            ]
+        );
+    }
 }

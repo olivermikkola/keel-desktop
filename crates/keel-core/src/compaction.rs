@@ -187,12 +187,31 @@ pub fn compact_messages(
     budget_tokens: usize,
     keep_tail: usize,
 ) -> (Vec<ChatTurnMessage>, bool) {
+    let preserve_from = messages.iter().rposition(|m| m.role == "user").unwrap_or(1);
+    compact_messages_preserving_from(messages, budget_tokens, keep_tail, preserve_from)
+}
+
+/// Like [`compact_messages`], but protects everything starting at `preserve_from`
+/// (the real current-turn user message) so synthetic follow-up `"user"` prompts
+/// added during `out_of_steps` synthesis or `job_check` retries never cause the
+/// draining loop to erase the current request and its gathered tool results.
+pub fn compact_messages_preserving_from(
+    messages: Vec<ChatTurnMessage>,
+    budget_tokens: usize,
+    keep_tail: usize,
+    preserve_from: usize,
+) -> (Vec<ChatTurnMessage>, bool) {
     if estimate_tokens(&messages) <= budget_tokens {
         return (messages, false);
     }
 
     let original_len = messages.len();
-    let mut split_idx = messages.len().saturating_sub(keep_tail.max(1)).max(1);
+    let protected = preserve_from.clamp(1, messages.len().saturating_sub(1));
+    let mut split_idx = messages
+        .len()
+        .saturating_sub(keep_tail.max(1))
+        .min(protected)
+        .max(1);
     while split_idx > 1 && messages[split_idx].role != "user" {
         split_idx -= 1;
     }
@@ -217,14 +236,20 @@ pub fn compact_messages(
     let mut out = Vec::with_capacity(1 + tail.len());
     out.extend_from_slice(head);
     out.extend_from_slice(tail);
+    let mut turn_floor = protected.saturating_sub(split_idx.saturating_sub(1));
     let mut changed = out.len() < original_len;
-    // Drop complete older turns when snippets plus the tail still exceed the budget.
+    // Drop complete older turns before the real current-turn user message when
+    // snippets plus the tail still exceed the budget.
     while estimate_tokens(&out) > budget_tokens {
-        let latest_user = out.iter().rposition(|m| m.role == "user").unwrap_or(1);
+        let floor = turn_floor.min(out.len().saturating_sub(1));
+        let latest_user = out[..=floor]
+            .iter()
+            .rposition(|m| m.role == "user")
+            .unwrap_or(1);
         if latest_user <= 1 {
             break;
         }
-        let end = out
+        let end = out[..=latest_user]
             .iter()
             .enumerate()
             .skip(2)
@@ -232,6 +257,7 @@ pub fn compact_messages(
             .map(|(i, _)| i)
             .unwrap_or(latest_user);
         out.drain(1..end);
+        turn_floor = turn_floor.saturating_sub(end - 1);
         changed = true;
     }
     if estimate_tokens(&out) > budget_tokens {
@@ -535,5 +561,33 @@ mod tests {
         let size = estimate_tokens(&fitted);
         assert!(size <= 1500, "{size}");
         assert_eq!(fitted.iter().filter(|m| m.role == "tool").count(), 6);
+    }
+
+    #[test]
+    fn synthetic_followup_user_message_does_not_wipe_current_turn_tool_results() {
+        let mut messages = vec![
+            ChatTurnMessage::text("system", "You are Keel."),
+            ChatTurnMessage::text("user", "Old unrelated turn"),
+            ChatTurnMessage::text("assistant", "Old reply ".repeat(80)),
+            ChatTurnMessage::text("user", "Summarize report.md"),
+        ];
+        messages.extend(read_step(1, 2000));
+        messages.push(ChatTurnMessage::text(
+            "user",
+            "You have reached the tool step limit for this turn. Write your answer now.",
+        ));
+        let real_user_idx = 3;
+        let (fitted, changed) = compact_messages_preserving_from(messages, 900, 6, real_user_idx);
+        assert!(changed);
+        assert!(!fitted
+            .iter()
+            .any(|m| m.content.contains("Old unrelated turn")));
+        assert!(fitted
+            .iter()
+            .any(|m| m.content.contains("Summarize report.md")));
+        assert!(fitted.iter().any(|m| m.role == "tool"));
+        assert!(fitted
+            .iter()
+            .any(|m| m.content.contains("reached the tool step limit")));
     }
 }
