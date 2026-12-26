@@ -1109,12 +1109,12 @@ fn remove_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     }
     let workbook = package.parts[&package.workbook].clone();
     let entry = pattern(&format!(
-        r#"<(?:\w+:)?sheet\s[^>]*?name="{}"[^>]*?:id="([^"]*)"[^>]*/>"#,
+        r#"(?s)<(?:\w+:)?sheet\s[^>]*?name="{}"[^>]*?:id="([^"]*)"[^>]*(?:/>|>.*?</(?:\w+:)?sheet>)"#,
         regex::escape(&escape(name))
     ));
     let found = entry.captures(&workbook).context("Unreadable workbook")?;
     let link = pattern(&format!(
-        r#"<(?:\w+:)?Relationship\s[^>]*?Id="{}"[^>]*/>"#,
+        r#"(?s)<(?:\w+:)?Relationship\s[^>]*?Id="{}"[^>]*(?:/>|>.*?</(?:\w+:)?Relationship>)"#,
         regex::escape(&found[1])
     ));
     let new_workbook = workbook.replacen(&found[0], "", 1);
@@ -1123,7 +1123,7 @@ fn remove_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
         .into_owned();
     let kinds = part(&mut archive, "[Content_Types].xml")?;
     let kind = pattern(&format!(
-        r#"<(?:\w+:)?Override\s[^>]*?PartName="/{}"[^>]*/>"#,
+        r#"(?s)<(?:\w+:)?Override\s[^>]*?PartName="/{}"[^>]*(?:/>|>.*?</(?:\w+:)?Override>)"#,
         regex::escape(&path)
     ));
     let (workbook, links) = (package.workbook.clone(), package.links.clone());

@@ -244,11 +244,22 @@ fn mount_workspace_csvs(conn: &Connection, root: &Path, mounted: &mut Mounted) -
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
     };
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in collect_tables(root, &is_csv)
         .into_iter()
         .take(MAX_CSV_FILES)
     {
-        let (name, stem) = (file_name(&path), file_stem(&path));
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let (base_name, stem) = (file_name(&path), file_stem(&path));
+        let table_name = if claimed.contains(&rel.to_ascii_lowercase()) {
+            continue;
+        } else {
+            rel.clone()
+        };
         let loaded = match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_CSV_BYTES => Err(anyhow::anyhow!(
                 "it is larger than {} MB",
@@ -259,18 +270,31 @@ fn mount_workspace_csvs(conn: &Connection, root: &Path, mounted: &mut Mounted) -
                 .and_then(|bytes| {
                     crate::documents::decode_text(&bytes).context("it is not a text file")
                 })
-                .and_then(|raw| load_csv_into_table(conn, &name, &raw)),
+                .and_then(|raw| load_csv_into_table(conn, &table_name, &raw)),
         };
         match loaded {
             Ok(note) => {
-                add_stem_view(conn, &stem, &name);
+                let bare_claimed = claimed.contains(&base_name.to_ascii_lowercase());
+                claimed.insert(table_name.to_ascii_lowercase());
+                if !bare_claimed
+                    && table_name != base_name
+                    && add_stem_view(conn, &base_name, &table_name)
+                {
+                    claimed.insert(base_name.to_ascii_lowercase());
+                }
+                let mention = if !bare_claimed {
+                    add_stem_view(conn, &stem, &table_name);
+                    stem
+                } else {
+                    table_name.clone()
+                };
                 mounted.tables.push(MountedTable {
-                    file: name,
-                    mention: stem,
+                    file: table_name,
+                    mention,
                     note,
                 });
             }
-            Err(error) => mounted.skipped.push((name, error.to_string())),
+            Err(error) => mounted.skipped.push((table_name, error.to_string())),
         }
     }
     Ok(())
@@ -288,11 +312,18 @@ fn mount_workspace_workbooks(
         // Excel keeps a "~$name.xlsx" lock file next to an open workbook.
         (is_workbook(path) || is_other_spreadsheet(path)) && !file_name(path).starts_with("~$")
     };
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in collect_tables(root, &is_table)
         .into_iter()
         .take(MAX_WORKBOOKS)
     {
-        let (name, stem) = (file_name(&path), file_stem(&path));
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let (base_name, stem) = (file_name(&path), file_stem(&path));
+        let name = rel;
         if is_other_spreadsheet(&path) {
             mounted.skipped.push((name, OTHER_SPREADSHEET.to_string()));
             continue;
@@ -313,6 +344,7 @@ fn mount_workspace_workbooks(
             .filter_map(|sheet| Some((sheet, sheet.table()?)))
             .collect();
         let sheet_table = |sheet: &str| format!("{name}/{sheet}");
+        let bare_claimed = claimed.contains(&base_name.to_ascii_lowercase());
         for (index, (sheet, table)) in tables.into_iter().enumerate() {
             let full_name = sheet_table(&sheet.name);
             let mut notes = Vec::new();
@@ -339,12 +371,24 @@ fn mount_workspace_workbooks(
                 mounted.skipped.push((full_name, error.to_string()));
                 continue;
             }
+            if !bare_claimed && name != base_name {
+                add_stem_view(conn, &format!("{base_name}/{}", sheet.name), &full_name);
+            }
             let mut mention = full_name.clone();
             if index == 0 {
-                mention = stem.clone();
+                claimed.insert(name.to_ascii_lowercase());
                 add_stem_view(conn, &name, &full_name);
-                if !add_stem_view(conn, &stem, &full_name) {
-                    notes.push(format!("the workbook is \"{name}\", not {stem}"));
+                if !bare_claimed {
+                    claimed.insert(base_name.to_ascii_lowercase());
+                    if name != base_name {
+                        add_stem_view(conn, &base_name, &full_name);
+                    }
+                    mention = stem.clone();
+                    if !add_stem_view(conn, &stem, &full_name) {
+                        notes.push(format!("the workbook is \"{name}\", not {stem}"));
+                    }
+                } else {
+                    notes.push(format!("the workbook is \"{name}\""));
                 }
                 if sheets.len() > 1 {
                     let others: Vec<String> = sheets
@@ -981,5 +1025,37 @@ mod tests {
         .unwrap();
         assert!(out.len() <= MAX_RESULT_BYTES + 1024, "len={}", out.len());
         assert!(out.contains("truncated"), "{out}");
+    }
+
+    #[test]
+    fn root_and_data_csvs_with_same_name_do_not_double_rows() {
+        let dir = std::env::temp_dir().join(format!("keel_sql_dup_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("sales.csv"), "revenue\n100\n").unwrap();
+        std::fs::write(dir.join("data/sales.csv"), "revenue\n50\n").unwrap();
+        std::fs::write(dir.join("data/only.csv"), "revenue\n25\n").unwrap();
+
+        let root_sum =
+            run_sql_in_workspace(Some(&dir), r#"SELECT SUM(revenue) FROM "sales.csv""#).unwrap();
+        assert!(
+            root_sum.contains("\n100\n") || root_sum.trim_end().ends_with("100"),
+            "{root_sum}"
+        );
+        let data_sum =
+            run_sql_in_workspace(Some(&dir), r#"SELECT SUM(revenue) FROM "data/sales.csv""#)
+                .unwrap();
+        assert!(
+            data_sum.contains("\n50\n") || data_sum.trim_end().ends_with("50"),
+            "{data_sum}"
+        );
+        let only_bare =
+            run_sql_in_workspace(Some(&dir), r#"SELECT SUM(revenue) FROM "only.csv""#).unwrap();
+        assert!(only_bare.contains("25"), "{only_bare}");
+        let only_rel =
+            run_sql_in_workspace(Some(&dir), r#"SELECT SUM(revenue) FROM "data/only.csv""#)
+                .unwrap();
+        assert!(only_rel.contains("25"), "{only_rel}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

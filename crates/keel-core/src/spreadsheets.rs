@@ -25,6 +25,8 @@ pub struct Cell {
     pub text: String,
     /// Set for numbers and dates. A date is Excel's day count.
     pub number: Option<f64>,
+    /// Set for Excel boolean cells (`t="b"`), distinct from string `"TRUE"`/`"FALSE"`.
+    pub bool_value: Option<bool>,
     pub formula: Option<String>,
     /// The file holds the formula but not its result, because no spreadsheet program has saved it.
     pub not_calculated: bool,
@@ -249,7 +251,7 @@ pub(crate) fn read_stored(bytes: &[u8]) -> Result<Vec<Sheet>> {
         {
             let text = cell_text(&record.value);
             let not_calculated = record.formula.is_some() && record.value == DataRef::Empty;
-            if text.trim().is_empty() && !not_calculated {
+            if text.trim().is_empty() && record.formula.is_none() {
                 continue;
             }
             let (row, column) = (record.pos.0 as usize + 1, record.pos.1 as usize);
@@ -269,10 +271,15 @@ pub(crate) fn read_stored(bytes: &[u8]) -> Result<Vec<Sheet>> {
                 DataRef::DateTime(d) => Some(d.as_f64()),
                 _ => None,
             };
+            let bool_value = match &record.value {
+                DataRef::Bool(b) => Some(*b),
+                _ => None,
+            };
             let cell = Cell {
                 column,
                 text,
                 number,
+                bool_value,
                 formula: record.formula,
                 not_calculated,
             };
@@ -595,6 +602,7 @@ pub(crate) mod tests {
                 column: 2,
                 text: "1".into(),
                 number: Some(1.0),
+                bool_value: None,
                 formula: Some(formula.into()),
                 not_calculated: false,
             }],

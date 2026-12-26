@@ -149,7 +149,11 @@ fn tokens(formula: &str) -> Vec<Token> {
         }
         if word.is_empty() {
             out.push(match c {
-                '+' | '-' | '*' | '/' | '(' | ')' | ',' | '%' if sheet.is_none() => Token::Sign(c),
+                '+' | '-' | '*' | '/' | '(' | ')' | ',' | '%' | '=' | '<' | '>' | '&' | '^'
+                    if sheet.is_none() =>
+                {
+                    Token::Sign(c)
+                }
                 _ => Token::Unknown,
             });
             i = i.max(start + 1);
@@ -160,6 +164,17 @@ fn tokens(formula: &str) -> Vec<Token> {
             continue;
         }
         if sheet.is_none() && word.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            if (word.ends_with('e') || word.ends_with('E'))
+                && matches!(chars.get(i), Some('+' | '-'))
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            {
+                word.push(chars[i]);
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
             if let Ok(number) = word.parse() {
                 out.push(Token::Number(number));
                 continue;
@@ -675,5 +690,46 @@ mod tests {
         changed.insert((0, (0, 0)));
         let res = recalculate(&names, &mut grids, &changed);
         assert_eq!(res.get(&(0, (0, 0))), Some(&None));
+    }
+
+    #[test]
+    fn unrelated_if_concat_power_and_scientific_formulas_keep_cached_values() {
+        let mut sheet1 = grid(&[("A1", "10")]);
+        sheet1.entry(1).or_default().insert(
+            0,
+            Entry {
+                value: Value::Number(20.0),
+                formula: Some("A1*2".into()),
+            },
+        );
+        let sheet2 = grid(&[
+            ("A2", "5"),
+            ("B2", "150"),
+            ("C2", "=IF(B2>100,\"Review\",\"OK\")"),
+            ("D2", "=A2&\" - \"&B2"),
+            ("E2", "=2^3"),
+            ("F2", "=1e-5*A2"),
+        ]);
+        let names = ["Sheet1".to_string(), "Sheet2".to_string()];
+        let mut grids = vec![sheet1, sheet2];
+        let mut changed = BTreeSet::new();
+        changed.insert((0, (0, 0)));
+        let res = recalculate(&names, &mut grids, &changed);
+        assert_eq!(res.get(&(0, (1, 0))), Some(&Some(20.0)));
+        for col in 2..=5 {
+            assert!(
+                !res.contains_key(&(1, (1, col))),
+                "untouched Sheet2 col {col} should not be invalidated: {res:?}"
+            );
+        }
+
+        // Changing a referenced cell DOES invalidate the dependent formula.
+        let mut changed2 = BTreeSet::new();
+        changed2.insert((1, (1, 1)));
+        let res2 = recalculate(&names, &mut grids, &changed2);
+        assert_eq!(res2.get(&(1, (1, 2))), Some(&None));
+        assert_eq!(res2.get(&(1, (1, 3))), Some(&None));
+        assert!(!res2.contains_key(&(1, (1, 4))));
+        assert!(!res2.contains_key(&(1, (1, 5))));
     }
 }

@@ -188,6 +188,8 @@ fn current(sheet: &Sheet, (row, column): Position) -> (CellInput, String) {
         CellInput::Formula(formula.clone())
     } else if let Some(number) = cell.number {
         CellInput::Number(number)
+    } else if let Some(b) = cell.bool_value {
+        CellInput::Bool(b)
     } else {
         CellInput::Text(cell.text.clone())
     };
@@ -982,11 +984,15 @@ impl Package {
             .map(|(_, _, path)| path)
             .collect();
         if !chain.is_empty() {
-            let link = Regex::new(r#"<(\w+:)?Relationship\b[^>]*/calcChain"[^>]*/>"#)?;
+            let link = Regex::new(
+                r#"(?s)<(\w+:)?Relationship\b[^>]*/calcChain"[^>]*(?:/>|>.*?</(\w+:)?Relationship>)"#,
+            )?;
             let cleaned = link.replace_all(&self.parts[&links], "").into_owned();
             self.set(&links, cleaned);
             let kinds = part(archive, "[Content_Types].xml")?;
-            let entry = Regex::new(r#"<(\w+:)?Override\b[^>]*calcChain[^>]*/>"#)?;
+            let entry = Regex::new(
+                r#"(?s)<(\w+:)?Override\b[^>]*calcChain[^>]*(?:/>|>.*?</(\w+:)?Override>)"#,
+            )?;
             self.set(
                 "[Content_Types].xml",
                 entry.replace_all(&kinds, "").into_owned(),
@@ -1301,7 +1307,8 @@ pub fn ensure_cells_not_split(content: &str) -> Result<()> {
             let columns = *columns.get_or_insert(cells.len());
             let used = cells.iter().rposition(|c| !c.trim().is_empty());
             if used.is_some_and(|last| last >= columns)
-                && cells.windows(2).any(|pair| continues(pair[0], pair[1]))
+                && (cells.windows(2).any(|pair| continues(pair[0], pair[1]))
+                    || has_split_formula(&cells))
             {
                 split += 1;
                 unquoted.extend(split_cells(&cells, char::from(delimiter)));
@@ -1322,12 +1329,38 @@ pub fn ensure_cells_not_split(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `left` starts an unquoted formula whose parentheses were split across a delimiter.
+fn has_open_formula_paren(left: &str) -> bool {
+    let trimmed = left.trim_start();
+    if !trimmed.starts_with('=') {
+        return false;
+    }
+    let mut depth = 0isize;
+    let mut in_quotes = false;
+    for ch in trimmed.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            }
+        }
+    }
+    depth > 0
+}
+
+fn has_split_formula(cells: &[&str]) -> bool {
+    cells.iter().any(|cell| has_open_formula_paren(cell))
+}
+
 /// The cells of a row that were cut at `mark`, put back together and quoted.
 fn split_cells(cells: &[&str], mark: char) -> Vec<String> {
     let mut whole: Vec<(String, bool)> = Vec::new();
     for (i, cell) in cells.iter().enumerate() {
         match whole.last_mut() {
-            Some((text, cut)) if continues(cells[i - 1], cell) => {
+            Some((text, cut)) if continues(cells[i - 1], cell) || has_open_formula_paren(text) => {
                 text.push(mark);
                 text.push_str(cell);
                 *cut = true;
@@ -1746,5 +1779,109 @@ mod tests {
         let added = styles.date_format(Some(0)).unwrap();
         assert_eq!(added, Some(1));
         assert!(styles.xml.contains(r#"count="2""#), "{}", styles.xml);
+    }
+
+    #[test]
+    fn preserves_unrelated_if_formula_cache_and_bool_type_across_edit_and_undo() {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let s1 = book.add_worksheet();
+        s1.set_name("Expenses").unwrap();
+        s1.write(0, 0, 10).unwrap();
+        s1.write_boolean(1, 0, true).unwrap();
+        let s2 = book.add_worksheet();
+        s2.set_name("Summary").unwrap();
+        s2.write(0, 0, 150).unwrap();
+        let f = rust_xlsxwriter::Formula::new("=IF(A1>100,\"High\",\"Low\")").set_result("High");
+        s2.write(1, 0, f).unwrap();
+        let raw = book.save_to_buffer().unwrap();
+
+        let (edited, changes) = edit(
+            &raw,
+            json!([
+                {"cell": "Expenses!A1", "value": 25},
+                {"cell": "Expenses!A2", "value": false},
+            ]),
+        )
+        .unwrap();
+        let summary_text = to_text(&read_workbook(&edited.bytes).unwrap());
+        assert!(summary_text.contains("High"), "{summary_text}");
+
+        let undone = apply_changes(&edited.bytes, &reversed(&changes)).unwrap();
+        let sheet1_xml =
+            String::from_utf8(parts(&undone.bytes)["xl/worksheets/sheet1.xml"].clone()).unwrap();
+        assert!(sheet1_xml.contains("t=\"b\""), "{sheet1_xml}");
+        let undone_text = to_text(&read_workbook(&undone.bytes).unwrap());
+        assert!(undone_text.contains("High"), "{undone_text}");
+    }
+
+    #[test]
+    fn rejects_unquoted_csv_formula_with_commas_and_accepts_quoted() {
+        let err = ensure_cells_not_split("Item,Price,Rounded\nDesk,100,=ROUND(B2*0.255,2)\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("double quotes"), "{err}");
+        assert!(err.contains("\"=ROUND(B2*0.255,2)\""), "{err}");
+        assert!(
+            ensure_cells_not_split("Item,Price,Rounded\nDesk,100,\"=ROUND(B2*0.255,2)\"\n").is_ok()
+        );
+    }
+
+    #[test]
+    fn ask_for_calculation_cleans_paired_calc_chain_tags() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"></Relationship><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"></Relationship></Relationships>"#).unwrap();
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"></Override></Types>"#).unwrap();
+            zip.start_file("xl/calcChain.xml", opts).unwrap();
+            zip.write_all(b"<calcChain/>").unwrap();
+            zip.finish().unwrap();
+        }
+        let raw = cursor.into_inner();
+        let mut archive = zip::ZipArchive::new(Cursor::new(raw.as_slice())).unwrap();
+        let mut pkg = Package::open(&mut archive).unwrap();
+        let removed = pkg.ask_for_calculation(&mut archive).unwrap();
+        assert_eq!(removed, vec!["xl/calcChain.xml"]);
+        assert!(!pkg.parts["xl/_rels/workbook.xml.rels"].contains("calcChain"));
+        assert!(!pkg.parts["[Content_Types].xml"].contains("calcChain"));
+    }
+
+    #[test]
+    fn preserves_formula_cell_with_empty_string_cached_value() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#).unwrap();
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="B2" t="str"><f>IF(A2="","",A2*2)</f><v></v></c></row></sheetData></worksheet>"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let raw = cursor.into_inner();
+        let sheets = read_workbook(&raw).unwrap();
+        let formula_cell = sheets[0]
+            .rows
+            .iter()
+            .find(|r| r.number == 2)
+            .and_then(|r| r.cells.iter().find(|c| c.column == 1))
+            .expect("formula cell with empty string cached result must be preserved");
+        assert_eq!(
+            formula_cell.formula.as_deref(),
+            Some(r#"IF(A2="","",A2*2)"#)
+        );
     }
 }
