@@ -191,22 +191,64 @@ impl CodeCheckout {
         command
             .current_dir(&self.isolated)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        match tokio::time::timeout(timeout, command.output()).await {
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("Could not run test command `{trimmed}`"))?;
+        // Declared after `child` so LIFO drop order kills the full tree before
+        // `child` is dropped (important on Windows where `appimage::cmd_line`
+        // spawns nested `cmd.exe` processes).
+        let mut kill_guard = KillTreeOnDrop(child.id());
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let outcome = tokio::time::timeout(timeout, async {
+            let (out, err, status) = tokio::join!(
+                async {
+                    let mut buf = Vec::new();
+                    if let Some(mut stream) = stdout {
+                        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await;
+                    }
+                    buf
+                },
+                async {
+                    let mut buf = Vec::new();
+                    if let Some(mut stream) = stderr {
+                        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await;
+                    }
+                    buf
+                },
+                child.wait(),
+            );
+            status.map(|status| Output {
+                status,
+                stdout: out,
+                stderr: err,
+            })
+        })
+        .await;
+        match outcome {
             Ok(result) => {
+                kill_guard.disarm();
                 let output =
                     result.with_context(|| format!("Could not run test command `{trimmed}`"))?;
                 Ok(format_test_output(trimmed, output))
             }
-            Err(_) => Ok(CodeTestResult {
-                command: trimmed.to_owned(),
-                exit_code: -1,
-                output: format!(
-                    "Test command timed out after {} seconds.",
-                    timeout.as_secs()
-                ),
-                passed: false,
-            }),
+            Err(_) => {
+                kill_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Ok(CodeTestResult {
+                    command: trimmed.to_owned(),
+                    exit_code: -1,
+                    output: format!(
+                        "Test command timed out after {} seconds.",
+                        timeout.as_secs()
+                    ),
+                    passed: false,
+                })
+            }
         }
     }
 
@@ -236,6 +278,36 @@ impl CodeCheckout {
             bail!("The original checkout moved to another revision. Start a new Code run from that revision.");
         }
         Ok(())
+    }
+}
+
+struct KillTreeOnDrop(#[cfg_attr(not(windows), allow(dead_code))] Option<u32>);
+
+impl KillTreeOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(windows)]
+        if let Some(pid) = self.0.take() {
+            let _ = crate::appimage::std_command("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(windows))]
+        {
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for KillTreeOnDrop {
+    fn drop(&mut self) {
+        self.kill_now();
     }
 }
 
