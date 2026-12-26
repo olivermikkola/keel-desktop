@@ -171,8 +171,9 @@ export async function startVoiceCapture(options = {}) {
     const seconds = (Date.now() - startedAt) / 1000;
     onTick(seconds);
     if (seconds >= maxSeconds) {
+      clearInterval(timer);
       onLimit();
-      controller.stop();
+      if (!settled) controller.stop();
     }
   }, 250);
 

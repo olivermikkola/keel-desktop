@@ -61,3 +61,36 @@ test("Photo Slides explains an empty folder in words, not in code", () => {
   assert.match(shown(null), />Choose a folder that has PNG or JPG photos\./);
   assert.doesNotMatch(shown("/photos"), /\$\{/);
 });
+
+test("Photo Slides resets preview and photo state when switching folders", async () => {
+  let workspace = "/folder-a";
+  const host = { innerHTML: "", querySelector: () => ({}), querySelectorAll: () => [] };
+  const studio = createPhotoSlidesStudio({
+    invoke: async (cmd, args) => {
+      if (cmd === "list_photo_slides") {
+        return args.workspacePath === "/folder-a"
+          ? [{ id: "deck-a", title: "Deck A", html_path: "photo-slides/deck-a.html", slide_count: 3, slides: [] }]
+          : [];
+      }
+      if (cmd === "read_photo_slides_html") {
+        return "<html><body>Deck A</body></html>";
+      }
+      return [];
+    },
+    getWorkspace: () => workspace,
+    getWorkspaceFiles: () => [],
+    selectFolder() {},
+    refresh() {},
+    notice() {},
+  });
+
+  await studio.reload(host);
+  await studio.openDeck(host, "photo-slides/deck-a.html");
+  assert.match(host.innerHTML, /Deck A/);
+  assert.match(host.innerHTML, /photo-slides\/deck-a\.html/);
+
+  workspace = "/folder-b";
+  await studio.reload(host);
+  assert.doesNotMatch(host.innerHTML, /photo-slides\/deck-a\.html/);
+  assert.match(host.innerHTML, /Your swipeable photo slides will appear here\./);
+});

@@ -7,6 +7,7 @@ import {
   formatRecordingTime,
   resamplePcm,
   speechReady,
+  startVoiceCapture,
   voiceSetupHint,
   wavToBase64,
 } from "../voice.js";
@@ -90,4 +91,70 @@ test("a pack only serves speech when it is installed and has a runner", () => {
   assert.equal(speechReady([{ ...stt, capability: "tts" }], "stt"), false);
   assert.equal(speechReady(null, "stt"), false);
   assert.equal(speechReady([], "tts"), false);
+});
+
+test("startVoiceCapture lets onLimit stop and keep recorded audio", async () => {
+  const prevNavigator = globalThis.navigator;
+  const prevWindow = globalThis.window;
+  let processor = null;
+  let stoppedTracks = 0;
+
+  const fakeTrack = { stop() { stoppedTracks += 1; } };
+  const fakeStream = { getTracks: () => [fakeTrack] };
+  class FakeAudioContext {
+    constructor() {
+      this.sampleRate = VOICE_SAMPLE_RATE;
+      this.state = "running";
+      this.destination = {};
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} };
+    }
+    createScriptProcessor() {
+      processor = { onaudioprocess: null, connect() {}, disconnect() {} };
+      return processor;
+    }
+    close() {
+      return Promise.resolve();
+    }
+  }
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { mediaDevices: { getUserMedia: async () => fakeStream } },
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { AudioContext: FakeAudioContext },
+  });
+
+  try {
+    let savedWav = null;
+    let limitCalls = 0;
+    let controller = null;
+    let resolveLimit;
+    const hitLimit = new Promise((resolve) => { resolveLimit = resolve; });
+
+    controller = await startVoiceCapture({
+      maxSeconds: 0.05,
+      onLimit: async () => {
+        limitCalls += 1;
+        savedWav = await controller.stop();
+        resolveLimit();
+      },
+    });
+    processor.onaudioprocess({
+      inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.25) },
+    });
+
+    await hitLimit;
+    assert.equal(limitCalls, 1);
+    assert.ok(savedWav && savedWav.byteLength > 44, "expected captured WAV bytes after limit");
+    assert.equal(stoppedTracks, 1);
+  } finally {
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator });
+    if (prevWindow === undefined) delete globalThis.window;
+    else Object.defineProperty(globalThis, "window", { configurable: true, value: prevWindow });
+  }
 });

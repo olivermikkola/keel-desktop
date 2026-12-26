@@ -375,10 +375,6 @@ async fn prepare_guided_downloads(
 
     let runner = if plan.runtime_asset.is_some() {
         let _ = app.emit("keel://setup-stage", "runner");
-        let _ = app.emit(
-            "keel://setup-progress",
-            "Downloading and verifying the model runner…",
-        );
         keel_core::setup::install_runtime_with_pause(&state.data_dir, Some(pause), |progress| {
             let _ = app.emit("keel://download-progress", progress);
         })
@@ -394,10 +390,6 @@ async fn prepare_guided_downloads(
     let models = list_models(&state.data_dir, &cfg.custom_model_paths);
     if !models.iter().any(|m| m.id == model.id && m.installed) {
         let _ = app.emit("keel://setup-stage", "model");
-        let _ = app.emit(
-            "keel://setup-progress",
-            "Downloading and verifying your recommended model…",
-        );
         let destination = models_dir(&state.data_dir).join(&model.file_name);
         keel_core::setup::require_download_space(&destination, model.bytes, 0)
             .map_err(|e| e.to_string())?;
@@ -493,12 +485,13 @@ pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>
     for job in state.images.list().await {
         if let Some(path) = job.artifact_path {
             let key = format!("{}:{path}", job.workspace_path);
+            let project_id = workspaces.get(&job.workspace_path).cloned().flatten();
             items.entry(key.clone()).or_insert(LibraryItem {
                 id: key,
                 name: path.clone(),
                 path,
                 workspace_path: job.workspace_path,
-                project_id: None,
+                project_id,
                 conversation_id: None,
                 conversation_title: None,
                 available: false,
@@ -510,12 +503,13 @@ pub async fn list_library(state: State<'_, AppState>) -> Result<Vec<LibraryItem>
     for job in state.videos.list().await {
         if let Some(path) = job.artifact_path {
             let key = format!("{}:{path}", job.workspace_path);
+            let project_id = workspaces.get(&job.workspace_path).cloned().flatten();
             items.entry(key.clone()).or_insert(LibraryItem {
                 id: key,
                 name: job.request.title.clone().unwrap_or_else(|| path.clone()),
                 path,
                 workspace_path: job.workspace_path,
-                project_id: None,
+                project_id,
                 conversation_id: None,
                 conversation_title: None,
                 available: false,
@@ -571,6 +565,14 @@ pub async fn reveal_library_file(
         .map_err(|error| error.to_string())?;
     let path =
         keel_core::tools::confine_path(&root, &rel_path).map_err(|error| error.to_string())?;
+    if keel_core::appimage::is_appimage() {
+        let dir = if path.is_file() {
+            path.parent().filter(|p| p.is_dir()).unwrap_or(&root)
+        } else {
+            &root
+        };
+        return open_with_desktop(&app, &dir.to_string_lossy());
+    }
     if path.is_file() {
         app.opener().reveal_item_in_dir(path)
     } else {

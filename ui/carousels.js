@@ -73,6 +73,7 @@ export function defaultCarouselSlides(photos = []) {
 }
 
 export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFiles, selectFolder, refresh, notice }) {
+  let loadedWorkspace = null;
   const state = {
     decks: [],
     photos: [], // { path, screenshot }
@@ -88,6 +89,19 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
     drawing: false,
     pictures: "", // Folder of the pictures just saved from the deck on screen
   };
+
+  function resetForWorkspace(ws) {
+    if (ws === loadedWorkspace) return;
+    loadedWorkspace = ws;
+    state.photos = [];
+    state.slides = defaultCarouselSlides([]);
+    state.editing = null;
+    state.activePreviewHtml = "";
+    state.activePreviewTitle = "";
+    state.activePreviewPath = "";
+    state.changeDraft = "";
+    state.pictures = "";
+  }
 
   function editDeck(deck) {
     state.editing = { path: deck.html_path, name: slugifySlideName(state.description), workspace: getWorkspace() };
@@ -433,6 +447,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
 
   async function openDeck(host, relPath) {
     const workspacePath = getWorkspace();
+    resetForWorkspace(workspacePath);
     try {
       const html = await invoke("read_photo_slides_html", { workspacePath, relPath });
       if (workspacePath !== getWorkspace()) return;
@@ -449,6 +464,7 @@ export function createPhotoSlidesStudio({ invoke, getWorkspace, getWorkspaceFile
 
   async function reload(host) {
     const ws = getWorkspace();
+    resetForWorkspace(ws);
     if (!ws) {
       state.decks = [];
       if (host) renderInto(host);

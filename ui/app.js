@@ -243,6 +243,7 @@ const everyday = createEveryday({
   },
   openConversation: (id) => loadSession(id),
   openArtifact: async (item) => {
+    if (replyInTheWay()) return;
     if (item.kind === "slides") {
       appState.workspacePath = item.workspace_path;
       appState.activeProjectId = item.project_id;
@@ -252,8 +253,8 @@ const everyday = createEveryday({
       return;
     }
     const kind = (item.kind || "").toLowerCase();
-    const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : ["md", "docx"].includes(kind) ? "docs" : "general";
-    const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "docx", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
+    const preset = ["html", "htm"].includes(kind) ? "websites" : ["csv", "xlsx", "xlsm"].includes(kind) ? "sheets" : ["md", "docx", "pdf", "pptx", "pptm", "ppsx"].includes(kind) ? "docs" : "general";
+    const previewKinds = new Set(["html", "htm", "csv", "xlsx", "xlsm", "md", "docx", "pdf", "pptx", "pptm", "ppsx", "png", "jpg", "jpeg", "webp", "gif", "svg"]);
     const existing = (appState.bootstrap?.sessions || []).find((session) => session.id === item.conversation_id)
       || chatsToOpen(appState.bootstrap?.sessions).find((session) =>
         session.workspace_path === item.workspace_path && modeForPreset(session.app_preset) === "work",
@@ -399,6 +400,7 @@ async function wakeAssistant() {
   } catch (err) {
     appState.waking = false;
     appState.sendWhenReady = false;
+    await refreshBootstrap().catch(() => {});
     renderAll();
     showNotice(`Your AI didn't start: ${friendlyRuntimeError(err)}`);
     return false;
@@ -657,6 +659,10 @@ async function init() {
       document.querySelector(".chat-column")?.classList.remove("drop-active");
       const paths = ev.payload?.paths || [];
       if (!paths.length) return;
+      if (appState.streaming) {
+        showToast("Wait for the current reply to finish before dropping files or folders.");
+        return;
+      }
       const toDocumentCheck = appState.activeView === "tools" && images.isDocumentCheckOpen();
       const ggufs = paths.filter((p) => String(p).toLowerCase().endsWith(".gguf"));
       const others = paths.filter((p) => !String(p).toLowerCase().endsWith(".gguf"));
@@ -759,17 +765,6 @@ async function init() {
       }
       renderAll();
     });
-    await events.listen("keel://downloads-resumed", async (ev) => {
-      const p = ev.payload || {};
-      if (p.stage === "start") {
-        showToast(`Resuming the download of ${p.name || p.model_id}…`);
-      } else if (p.stage === "done") {
-        showToast(`${p.name || "The model"} finished downloading.`);
-        await refreshBootstrap();
-      } else if (p.stage === "failed") {
-        showToast(`Could not resume ${p.name || "the download"}: ${friendlyRuntimeError(p.error || "")}`);
-      }
-    });
     await events.listen("keel://download-progress", (ev) => {
       const p = ev.payload;
       appState.downloadProgress[p.model_id] = p;
@@ -800,7 +795,7 @@ async function init() {
 
   await refreshBootstrap();
 
-  const openWorkspace = async (folder) => {
+  const openStartupWorkspace = async (folder) => {
     appState.workspacePath = folder;
     const sessionId = pickInitialSession(appState.bootstrap?.sessions || [], folder);
     if (sessionId) await loadSession(sessionId);
@@ -808,7 +803,7 @@ async function init() {
   };
   const initialWs = appState.bootstrap?.initial_workspace || null;
   const initialSessionId = pickInitialSession(appState.bootstrap?.sessions || [], null);
-  if (initialWs) await openWorkspace(initialWs);
+  if (initialWs) await openStartupWorkspace(initialWs);
   else if (initialSessionId) await loadSession(initialSessionId);
   else await createNewSession("chat");
 
@@ -832,7 +827,7 @@ async function init() {
       showToast("Keel is still working on a reply. Open the folder again when it finishes.");
       return;
     }
-    if (folder) await openWorkspace(folder);
+    if (folder) await openStartupWorkspace(folder);
     await beginRequestedSetup(Boolean(folder));
   });
   if (await beginRequestedSetup(Boolean(initialWs))) {
@@ -1156,26 +1151,40 @@ function renderSidebar() {
     row.querySelector(".recent-del").onclick = async (e) => {
       e.stopPropagation();
       if (replyInTheWay()) return;
-      const remaining = await invoke("delete_session_cmd", { id: s.id });
-      drafts.delete(s.id);
-      try { localStorage.removeItem(`keel_draft_${s.id}`); } catch { /* Ignore storage errors. */ }
-      if (appState.session?.id === s.id) {
-        const sameProject = remaining.find((item) => (item.project_id || null) === appState.activeProjectId);
-        if (sameProject) {
-          await loadSession(sameProject.id);
-        } else if (!appState.activeProjectId && remaining.length > 0) {
-          await loadSession(remaining[0].id);
+      try {
+        const remaining = await invoke("delete_session_cmd", { id: s.id });
+        drafts.delete(s.id);
+        try { localStorage.removeItem(`keel_draft_${s.id}`); } catch { /* Ignore storage errors. */ }
+        if (appState.session?.id === s.id) {
+          const visible = chatsToOpen(remaining);
+          const sameProject = visible.find((item) => (item.project_id || null) === appState.activeProjectId);
+          if (sameProject) {
+            await loadSession(sameProject.id);
+          } else if (!appState.activeProjectId && visible.length > 0) {
+            await loadSession(visible[0].id);
+          } else {
+            await createNewSession("chat");
+          }
         } else {
-          await createNewSession("chat");
+          await refreshBootstrap();
+          renderSidebar();
         }
-      } else {
-        await refreshBootstrap();
-        renderSidebar();
+        showToast("Conversation deleted.");
+        const undo = document.createElement("button"); undo.className = "text-action"; undo.textContent = "Undo";
+        undo.onclick = async () => {
+          try {
+            await invoke("restore_thread", { id: s.id });
+            await refreshBootstrap();
+            await loadSession(s.id);
+            showToast("Conversation restored.");
+          } catch (err) {
+            showToast(friendlyRuntimeError(err));
+          }
+        };
+        document.getElementById("global-notice").appendChild(undo);
+      } catch (err) {
+        showToast(friendlyRuntimeError(err));
       }
-      showToast("Conversation deleted.");
-      const undo = document.createElement("button"); undo.className = "text-action"; undo.textContent = "Undo";
-      undo.onclick = async () => { await invoke("restore_thread", { id: s.id }); await refreshBootstrap(); await loadSession(s.id); showToast("Conversation restored."); };
-      document.getElementById("global-notice").appendChild(undo);
     };
     els.sessionsList.appendChild(row);
     if (focusedChat === s.id) row.querySelector(".recent-open").focus({ preventScroll: true });
@@ -1200,6 +1209,12 @@ function renderSidebar() {
   els.sidebarRuntimeBox.classList.add("clickable");
   els.sidebarRuntimeBox.title = canOpenSetup ? "Open guided setup" : "Open Models";
   els.sidebarRuntimeBox.onclick = () => (canOpenSetup ? welcome.show() : setActiveView("models"));
+  els.sidebarRuntimeBox.onkeydown = (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      els.sidebarRuntimeBox.click();
+    }
+  };
   els.sidebarRuntimeBox.innerHTML = `
     <span class="status-dot ${status.key === "setup" || status.key === "waking" ? "starting" : rt.state}"></span>
     <div class="sidebar-runtime-meta">
@@ -1434,6 +1449,7 @@ async function startOtherModel(modelId) {
     const chosen = appState.bootstrap?.models?.find((m) => m.id === modelId);
     if (chosen) showToast(`${chosen.name} is ready.`);
   } catch (err) {
+    await refreshBootstrap().catch(() => {});
     showToast(friendlyRuntimeError(err));
   } finally {
     appState.busyModelId = null;
@@ -1480,6 +1496,7 @@ async function downloadCatalogModel(modelId, { repair = false } = {}) {
       showToast("Model repaired and ready to use.");
     }
   } catch (err) {
+    await refreshBootstrap().catch(() => {});
     showToast(friendlyRuntimeError(err));
   } finally {
     appState.busyModelId = null;
@@ -2141,6 +2158,7 @@ function insertTranscript(text) {
   const joined = existing && !/\s$/.test(existing) ? `${existing} ${text}` : `${existing}${text}`;
   els.promptInput.value = joined;
   autoSizePromptInput();
+  saveDraft();
   els.promptInput.focus();
 }
 
@@ -2184,7 +2202,10 @@ async function toggleVoiceRecording() {
         if (!els.micBtn) return;
         els.micBtn.dataset.elapsed = formatRecordingTime(seconds);
       },
-      onLimit: () => showToast(`Recording stopped at ${formatRecordingTime(MAX_VOICE_SECONDS)}.`),
+      onLimit: () => {
+        showToast(`Recording stopped at ${formatRecordingTime(MAX_VOICE_SECONDS)}.`);
+        toggleVoiceRecording();
+      },
     });
     setMicState("recording");
     showToast("Recording. Click the mic again to transcribe.");
@@ -2335,6 +2356,7 @@ function handleAgentEvent(ev) {
     els.telemetryLeft.textContent = "Waiting for approval";
     renderApprovalCard(ev);
     notifyApprovalNeeded(ev);
+    if (!MODES[appState.activeView]) showToast("Approval needed in your active conversation.");
     if (appState.activeView === "home") renderHomeView();
   } else if (ev.type === "turn_finished") {
     appState.streamingSubagents = [];
@@ -2526,7 +2548,9 @@ function renderViewerPane() {
 function renderViewerOptions() {
   const draftFiles = (appState.session?.staged_edits || []).filter(waitingFile).map((edit) => edit.path);
   const files = [...new Set([...appState.workspaceFiles.filter((f) => !f.endsWith("/")), ...draftFiles])];
-  if (!appState.viewerFile || !files.includes(appState.viewerFile)) {
+  if (appState.viewerFile && !files.includes(appState.viewerFile)) {
+    files.unshift(appState.viewerFile);
+  } else if (!appState.viewerFile) {
     appState.viewerFile =
       detectViewerForPreset(appState.session?.app_preset || "general", files) || files[0] || null;
   }
@@ -2688,7 +2712,7 @@ async function loadViewerContent() {
       if (!outdated()) renderWorkbook(els.viewerContent, sheets);
       return;
     }
-    if (isWordFile(appState.viewerFile)) {
+    if (isWordFile(appState.viewerFile) || /\.(pdf|pptx|pptm|ppsx)$/i.test(appState.viewerFile)) {
       const text = await invoke("read_workspace_document", { workspacePath: ws, relPath: appState.viewerFile });
       if (!outdated()) renderDocument(els.viewerContent, text);
       return;
@@ -4472,96 +4496,143 @@ function openCustomizeModal({ section = "general" } = {}) {
             });
           });
         });
-        slot.querySelectorAll("[data-audio-runner]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
-            const packId = btn.getAttribute("data-audio-runner");
-            const command = window.prompt(
-              "Local binary or script for this pack (absolute path or PATH name).\nSTT: command <audio_path> → transcript on stdout.\nTTS: command --text <text> --output <path>.\nFor Whisper.cpp / Piper use those dedicated buttons instead.",
-              "",
-            );
-            if (command == null) return;
-            const trimmed = command.trim();
-            if (!trimmed) {
-              showToast("Provide a runner path.");
+        const openAudioRunnerForm = ({
+          packId,
+          description,
+          cmdLabel,
+          cmdValue,
+          cmdPlaceholder,
+          emptyCmdToast,
+          modelLabel = "",
+          modelPlaceholder = "",
+          requireModel = false,
+          emptyModelToast = "",
+          onSave,
+        }) => {
+          slot.querySelectorAll("[data-audio-runner-form]").forEach((el) => el.remove());
+          const card = [...slot.querySelectorAll("[data-audio-pack]")].find(
+            (el) => el.getAttribute("data-audio-pack") === packId,
+          );
+          if (!card) return;
+          const form = document.createElement("div");
+          form.setAttribute("data-audio-runner-form", packId);
+          form.style.cssText = "flex:1 1 100%;width:100%;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface)";
+          form.innerHTML = `
+            <p class="muted" style="margin:0;font-size:calc(12px * var(--text-scale))">${escapeHtml(description)}</p>
+            <label style="font-size:calc(12px * var(--text-scale))">${escapeHtml(cmdLabel)}</label>
+            <input type="text" class="input" data-audio-form-cmd value="${escapeHtml(cmdValue)}" placeholder="${escapeHtml(cmdPlaceholder)}" />
+            ${modelLabel ? `<label style="font-size:calc(12px * var(--text-scale))">${escapeHtml(modelLabel)}</label><input type="text" class="input" data-audio-form-model value="" placeholder="${escapeHtml(modelPlaceholder)}" />` : ""}
+            <div class="row" style="gap:6px;justify-content:flex-end">
+              <button type="button" class="btn btn-ghost btn-sm" data-audio-form-cancel>Cancel</button>
+              <button type="button" class="btn btn-primary btn-sm" data-audio-form-save>Save</button>
+            </div>
+          `;
+          card.appendChild(form);
+          const cmdInput = form.querySelector("[data-audio-form-cmd]");
+          const modelInput = form.querySelector("[data-audio-form-model]");
+          const saveBtn = form.querySelector("[data-audio-form-save]");
+          const cancelBtn = form.querySelector("[data-audio-form-cancel]");
+          const submit = async () => {
+            const trimmedCmd = cmdInput.value.trim();
+            if (!trimmedCmd) {
+              showToast(emptyCmdToast);
+              cmdInput.focus();
               return;
             }
-            btn.disabled = true;
+            const trimmedModel = modelInput ? modelInput.value.trim() : "";
+            if (requireModel && !trimmedModel) {
+              showToast(emptyModelToast);
+              modelInput?.focus();
+              return;
+            }
+            saveBtn.disabled = true;
+            cancelBtn.disabled = true;
             try {
-              await invoke("register_audio_pack_runner", { packId, command: trimmed });
-              showToast("Runner registered.");
+              await onSave(trimmedCmd, trimmedModel);
               await renderAudioPacks();
             } catch (err) {
               showToast(friendlyRuntimeError(err));
-              btn.disabled = false;
+              saveBtn.disabled = false;
+              cancelBtn.disabled = false;
             }
+          };
+          saveBtn.addEventListener("click", submit);
+          cancelBtn.addEventListener("click", () => form.remove());
+          const onKey = (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              submit();
+            } else if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              form.remove();
+            }
+          };
+          cmdInput.addEventListener("keydown", onKey);
+          modelInput?.addEventListener("keydown", onKey);
+          cmdInput.focus();
+        };
+        slot.querySelectorAll("[data-audio-runner]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const packId = btn.getAttribute("data-audio-runner");
+            openAudioRunnerForm({
+              packId,
+              description: "Local binary or script for this pack (absolute path or PATH name). STT: command <audio_path> → transcript on stdout. TTS: command --text <text> --output <path>. For Whisper.cpp / Piper use those dedicated buttons instead.",
+              cmdLabel: "Runner command",
+              cmdValue: "",
+              cmdPlaceholder: "/path/to/runner or command name",
+              emptyCmdToast: "Provide a runner path.",
+              onSave: async (trimmed) => {
+                await invoke("register_audio_pack_runner", { packId, command: trimmed });
+                showToast("Runner registered.");
+              },
+            });
           });
         });
         slot.querySelectorAll("[data-audio-whisper]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
+          btn.addEventListener("click", () => {
             const packId = btn.getAttribute("data-audio-whisper");
-            const command = window.prompt(
-              "Whisper.cpp binary (absolute path or PATH name, e.g. whisper-cli).\nInvokes: command …args… -m <model> -f <audio_path> → transcript on stdout.",
-              "whisper-cli",
-            );
-            if (command == null) return;
-            const trimmedCmd = command.trim();
-            if (!trimmedCmd) {
-              showToast("Provide a Whisper.cpp binary.");
-              return;
-            }
-            const model = window.prompt(
-              "Path to a local Whisper model file. Leave blank to use the model downloaded for this pack.",
-              "",
-            );
-            if (model == null) return;
-            const trimmedModel = model.trim();
-            btn.disabled = true;
-            try {
-              await invoke("register_whisper_cpp_runner", {
-                packId,
-                command: trimmedCmd,
-                model: trimmedModel,
-              });
-              showToast("Whisper.cpp runner registered.");
-              await renderAudioPacks();
-            } catch (err) {
-              showToast(friendlyRuntimeError(err));
-              btn.disabled = false;
-            }
+            openAudioRunnerForm({
+              packId,
+              description: "Whisper.cpp binary (absolute path or PATH name). Invokes: command …args… -m <model> -f <audio_path> → transcript on stdout.",
+              cmdLabel: "Whisper.cpp binary",
+              cmdValue: "whisper-cli",
+              cmdPlaceholder: "whisper-cli",
+              emptyCmdToast: "Provide a Whisper.cpp binary.",
+              modelLabel: "Model file (optional — leave blank to use this pack's downloaded model)",
+              modelPlaceholder: "Path to local Whisper model file",
+              onSave: async (trimmedCmd, trimmedModel) => {
+                await invoke("register_whisper_cpp_runner", {
+                  packId,
+                  command: trimmedCmd,
+                  model: trimmedModel,
+                });
+                showToast("Whisper.cpp runner registered.");
+              },
+            });
           });
         });
         slot.querySelectorAll("[data-audio-piper]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
+          btn.addEventListener("click", () => {
             const packId = btn.getAttribute("data-audio-piper");
-            const command = window.prompt(
-              "Piper binary (absolute path or PATH name, e.g. piper).\nInvokes: command …args… --model <onnx> -f <path> with text on stdin.",
-              "piper",
-            );
-            if (command == null) return;
-            const trimmedCmd = command.trim();
-            if (!trimmedCmd) {
-              showToast("Provide a Piper binary.");
-              return;
-            }
-            const model = window.prompt(
-              "Path to a local Piper ONNX voice with its .onnx.json file. Leave blank to use the voice downloaded for this pack.",
-              "",
-            );
-            if (model == null) return;
-            const trimmedModel = model.trim();
-            btn.disabled = true;
-            try {
-              await invoke("register_piper_runner", {
-                packId,
-                command: trimmedCmd,
-                model: trimmedModel,
-              });
-              showToast("Piper runner registered.");
-              await renderAudioPacks();
-            } catch (err) {
-              showToast(friendlyRuntimeError(err));
-              btn.disabled = false;
-            }
+            openAudioRunnerForm({
+              packId,
+              description: "Piper binary (absolute path or PATH name). Invokes: command …args… --model <onnx> -f <path> with text on stdin.",
+              cmdLabel: "Piper binary",
+              cmdValue: "piper",
+              cmdPlaceholder: "piper",
+              emptyCmdToast: "Provide a Piper binary.",
+              modelLabel: "ONNX voice file (optional — leave blank to use this pack's downloaded voice)",
+              modelPlaceholder: "Path to local Piper .onnx file",
+              onSave: async (trimmedCmd, trimmedModel) => {
+                await invoke("register_piper_runner", {
+                  packId,
+                  command: trimmedCmd,
+                  model: trimmedModel,
+                });
+                showToast("Piper runner registered.");
+              },
+            });
           });
         });
         slot.querySelectorAll("[data-audio-cpp]").forEach((btn) => {
@@ -4572,51 +4643,38 @@ function openCustomizeModal({ section = "general" } = {}) {
               const tools = await invoke("detect_local_media_tools");
               if (tools?.audio_cpp) detectedCmd = tools.audio_cpp;
             } catch { /* fallback to PATH name */ }
-            const command = window.prompt(
-              "audio.cpp CLI binary (Vulkan/Metal/CPU GGUF engine, e.g. audiocpp_cli).\nSupports VoxCPM2, Qwen3-TTS, and Whisper GGUF models.",
-              detectedCmd,
-            );
-            if (command == null) return;
-            const trimmedCmd = command.trim();
-            if (!trimmedCmd) {
-              showToast("Provide an audio.cpp binary path.");
-              return;
-            }
-            const model = window.prompt(
-              "Path to a local GGUF model (e.g. ~/Models/audio/voxcpm2-q8_0.gguf or qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf).",
-              "",
-            );
-            if (model == null) return;
-            const trimmedModel = model.trim();
-            if (!trimmedModel) {
-              showToast("Provide a GGUF model path for audio.cpp.");
-              return;
-            }
-            const lowerModel = trimmedModel.toLowerCase();
-            const family = lowerModel.includes("voxcpm")
-              ? "voxcpm2"
-              : lowerModel.includes("qwen")
-                ? "qwen3_tts"
-                : lowerModel.includes("whisper")
-                  ? "whisper"
-                  : packId.startsWith("stt-")
-                    ? "whisper"
-                    : "voxcpm2";
-            btn.disabled = true;
-            try {
-              await invoke("register_audio_cpp_runner", {
-                packId,
-                command: trimmedCmd,
-                model: trimmedModel,
-                family,
-                backend: "best",
-              });
-              showToast("audio.cpp runner registered.");
-              await renderAudioPacks();
-            } catch (err) {
-              showToast(friendlyRuntimeError(err));
-              btn.disabled = false;
-            }
+            openAudioRunnerForm({
+              packId,
+              description: "audio.cpp CLI binary (Vulkan/Metal/CPU GGUF engine). Supports VoxCPM2, Qwen3-TTS, and Whisper GGUF models.",
+              cmdLabel: "audio.cpp CLI binary",
+              cmdValue: detectedCmd,
+              cmdPlaceholder: "audiocpp_cli",
+              emptyCmdToast: "Provide an audio.cpp binary path.",
+              modelLabel: "GGUF model file",
+              modelPlaceholder: "~/Models/audio/voxcpm2-q8_0.gguf",
+              requireModel: true,
+              emptyModelToast: "Provide a GGUF model path for audio.cpp.",
+              onSave: async (trimmedCmd, trimmedModel) => {
+                const lowerModel = trimmedModel.toLowerCase();
+                const family = lowerModel.includes("voxcpm")
+                  ? "voxcpm2"
+                  : lowerModel.includes("qwen")
+                    ? "qwen3_tts"
+                    : lowerModel.includes("whisper")
+                      ? "whisper"
+                      : packId.startsWith("stt-")
+                        ? "whisper"
+                        : "voxcpm2";
+                await invoke("register_audio_cpp_runner", {
+                  packId,
+                  command: trimmedCmd,
+                  model: trimmedModel,
+                  family,
+                  backend: "best",
+                });
+                showToast("audio.cpp runner registered.");
+              },
+            });
           });
         });
       } catch (err) {
@@ -4775,7 +4833,7 @@ function openCustomizeModal({ section = "general" } = {}) {
           ? `<p class="muted">Keel Desktop <strong>v${escapeHtml(String(info.version || "").replace(/^v/i, ""))}</strong> is available (current: v${escapeHtml(info.current_version)}). ${
               info.can_install_in_place
                 ? "Updates download, verify their signature, and restart right inside Keel. On Linux packages Keel asks for your password once."
-                : "Installed via system package — open the release page to download the updated package."
+                : "In-app updates are not available for this build — open the release page to download the updated package."
             }</p>`
           : `<p class="muted">Keel Desktop v${escapeHtml(info.current_version)} is up to date.</p>`;
       const installBtn = info?.available
@@ -4968,9 +5026,14 @@ function openCustomizeModal({ section = "general" } = {}) {
         if (pinBtn) {
           pinBtn.onclick = async () => {
             pinBtn.disabled = true;
-            await invoke("regenerate_lan_pairing_pin");
-            await renderConsoleHostCard();
-            showToast("New PIN made. Enter it on the Xbox again.");
+            try {
+              await invoke("regenerate_lan_pairing_pin");
+              await renderConsoleHostCard();
+              showToast("New PIN made. Enter it on the Xbox again.");
+            } catch (err) {
+              showToast(friendlyRuntimeError(err));
+              pinBtn.disabled = false;
+            }
           };
         }
       } catch (err) {
@@ -5368,7 +5431,7 @@ function wireUi() {
       }
     }
     if (event.key === "Tab" && modalOpen) {
-      const focusable = [...els.modalBackdrop.querySelectorAll("button, input, textarea, select, a[href]")].filter((el) => !el.disabled && el.getClientRects().length);
+      const focusable = [...els.modalBackdrop.querySelectorAll("button, input, textarea, select, a[href], summary, [tabindex]:not([tabindex='-1'])")].filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
       const first = focusable[0], last = focusable[focusable.length - 1];
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }

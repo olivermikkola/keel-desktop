@@ -376,7 +376,35 @@ pub async fn read_workspace_file_raw(
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// A Word file as Markdown, for the preview.
+fn read_document_preview(target: &Path) -> anyhow::Result<String> {
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" | "pptx" | "pptm" | "ppsx" => {
+            let doc = keel_core::documents::import_document(target)?;
+            Ok(if doc.truncated {
+                format!(
+                    "{}\n\n_(Preview truncated to the first portion of this file.)_",
+                    doc.text
+                )
+            } else {
+                doc.text
+            })
+        }
+        "docx" => {
+            if std::fs::metadata(target)?.len() > keel_core::documents::MAX_FILE {
+                anyhow::bail!("The Word file is too large for the preview");
+            }
+            keel_core::word::to_markdown(&std::fs::read(target)?)
+        }
+        _ => anyhow::bail!("Unsupported document preview format."),
+    }
+}
+
+/// A Word, PDF, or PowerPoint file as readable text/Markdown for the preview.
 #[tauri::command]
 pub async fn read_workspace_document(
     workspace_path: String,
@@ -384,15 +412,10 @@ pub async fn read_workspace_document(
 ) -> Result<String, String> {
     let root = validate_workspace_root(Path::new(&workspace_path)).map_err(|e| e.to_string())?;
     let target = keel_core::tools::confine_path(&root, &rel_path).map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || {
-        if std::fs::metadata(&target)?.len() > keel_core::documents::MAX_FILE {
-            anyhow::bail!("The Word file is too large for the preview");
-        }
-        keel_core::word::to_markdown(&std::fs::read(&target)?)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| format!("{e:#}"))
+    tokio::task::spawn_blocking(move || read_document_preview(&target))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// The sheets of an Excel file, for the preview.
@@ -5115,5 +5138,24 @@ mod cancel_link_download {
         drop(finish);
         sender.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod document_preview {
+    use std::path::Path;
+
+    #[test]
+    fn reads_pdf_fixture_and_rejects_unsupported_extensions() {
+        let pdf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/keel-core/fixtures/scans/offer.pdf");
+        let text = super::read_document_preview(&pdf).expect("PDF preview should succeed");
+        assert!(
+            !text.trim().is_empty(),
+            "expected readable text from offer.pdf fixture"
+        );
+        let err = super::read_document_preview(Path::new("notes.bin"))
+            .expect_err("unsupported extension should fail");
+        assert!(err.to_string().contains("Unsupported document preview"));
     }
 }

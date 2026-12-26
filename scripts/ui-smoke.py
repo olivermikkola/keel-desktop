@@ -190,29 +190,29 @@ window.__TAURI__ = {event:{listen:async (event,fn) => { (listeners[event] ||= []
    dlQueue.items.push({model_id:id,name:names[id]||id,status:isFirst?'downloading':'queued',downloaded_bytes:0,total_bytes:1000000000,error:null});
    if (isFirst) dlQueue.active_model_id = id;
   }
-  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+  result=dlQueueSnap(); emit('keel://download-queue-changed', result); break;
  }
  case 'pause_download_queue': {
   dlQueue.paused = true; dlQueue.active_model_id = null;
   dlQueue.items = dlQueue.items.map(i=>i.status==='downloading'?{...i,status:'paused'}:i);
-  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+  result=dlQueueSnap(); emit('keel://download-queue-changed', result); break;
  }
  case 'resume_download_queue': {
   dlQueue.paused = false;
   const next = dlQueue.items.find(i=>i.status==='paused'||i.status==='queued');
   if (next) { next.status='downloading'; dlQueue.active_model_id=next.model_id; }
-  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+  result=dlQueueSnap(); emit('keel://download-queue-changed', result); break;
  }
  case 'prioritize_model_download': {
   const idx = dlQueue.items.findIndex(i=>i.model_id===args.modelId);
   const target = dlQueue.active_model_id ? 1 : 0;
   if (idx > target) { const [item] = dlQueue.items.splice(idx, 1); dlQueue.items.splice(target, 0, item); }
-  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+  result=dlQueueSnap(); emit('keel://download-queue-changed', result); break;
  }
  case 'cancel_model_download': {
   dlQueue.items = dlQueue.items.filter(i=>i.model_id!==args.modelId);
   if (dlQueue.active_model_id === args.modelId) dlQueue.active_model_id = null;
-  result=dlQueueSnap(); emit('keel://download-queue', result); break;
+  result=dlQueueSnap(); emit('keel://download-queue-changed', result); break;
  }
  case 'delete_model':window.__test.includeDamaged=false;result=[{id:'test',name:'Test local model',installed:true,damaged:false,quantization:'Q4',bytes:1000000000,detail:'Fast local model',tier:'fast'}];break;
  case 'pick_model_file':result=null;break;
@@ -1264,16 +1264,14 @@ async def main(port):
         await page.get_by_text('Test voice, and saved recordings', exact=True).click()
         await page.locator('#audio-try-stt').click()
         await page.locator('#audio-try-status').get_by_text('No local runner is registered', exact=False).wait_for()
-        prompts = iter(("whisper-cli", ""))
-        async def answer_whisper_prompt(dialog):
-            await dialog.accept(next(prompts))
-        page.on('dialog', answer_whisper_prompt)
         await whisper.locator('[data-audio-whisper]').click()
+        await whisper.locator('[data-audio-form-cmd]').fill('whisper-cli')
+        await whisper.locator('[data-audio-form-save]').click()
         await whisper.get_by_text('Ready ·', exact=False).wait_for()
-        page.remove_listener('dialog', answer_whisper_prompt)
         tts = page.locator('[data-audio-pack="tts-local-en"]')
-        page.once('dialog', lambda dialog: dialog.accept('fixture-tts'))
         await tts.locator('[data-audio-runner]').click()
+        await tts.locator('[data-audio-form-cmd]').fill('fixture-tts')
+        await tts.locator('[data-audio-form-save]').click()
         await tts.get_by_text('Ready ·', exact=False).wait_for()
         await page.locator('#audio-try-stt').click()
         await page.locator('#audio-try-status').get_by_text('STT ok:', exact=False).wait_for()

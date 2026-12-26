@@ -59,6 +59,10 @@ html[data-tone="paper"] .markdown-body code {
   background: rgba(42, 36, 28, 0.08);
 }
 
+html[data-tone="paper"] .markdown-body pre code {
+  background: transparent;
+}
+
 html[data-tone="paper"][data-accent="copper"] {
   --accent: #a84820;
   --accent-strong: #8c3816;
