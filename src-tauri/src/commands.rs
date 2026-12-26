@@ -595,14 +595,27 @@ pub struct ModelFallbackNotice {
     pub reason: String,
 }
 
+async fn clear_managed_llama_path(state: &AppState) {
+    let mut cfg = state.config.lock().await;
+    if cfg
+        .llama_server_path
+        .as_deref()
+        .is_some_and(|p| keel_core::setup::is_managed_runtime_path(&state.data_dir, Path::new(p)))
+    {
+        cfg.llama_server_path = None;
+        let _ = save_config(&state.config_dir, &cfg);
+    }
+}
+
 /// Ensures Keel's built-in local AI engine is available, automatically downloading
 /// and verifying the pinned runner when missing on a supported platform.
 async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
     let explicit_path = state.config.lock().await.llama_server_path.clone();
 
-    if let Some(ref p) = explicit_path {
-        let pb = PathBuf::from(p);
-        if pb.is_file() && check_runner_starts(&pb).is_ok() {
+    if let Some(pb) =
+        keel_core::setup::explicit_user_engine(&state.data_dir, explicit_path.as_deref())
+    {
+        if check_runner_starts(&pb).is_ok() {
             return Ok(pb);
         }
     }
@@ -620,12 +633,7 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
                     }
                     _ => installed,
                 };
-                let next = Some(chosen.to_string_lossy().into_owned());
-                let mut cfg = state.config.lock().await;
-                if cfg.llama_server_path != next {
-                    cfg.llama_server_path = next;
-                    let _ = save_config(&state.config_dir, &cfg);
-                }
+                clear_managed_llama_path(state).await;
                 return Ok(chosen);
             }
             Err(error) => {
@@ -638,9 +646,7 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
     }
 
     if let Some(found) = found_external {
-        let mut cfg = state.config.lock().await;
-        cfg.llama_server_path = Some(found.to_string_lossy().into_owned());
-        let _ = save_config(&state.config_dir, &cfg);
+        clear_managed_llama_path(state).await;
         return Ok(found);
     }
 
@@ -649,9 +655,7 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
         let _download = state.download_lock.lock().await;
         if let Some(installed) = keel_core::setup::installed_runtime(&state.data_dir) {
             if check_runner_starts(&installed).is_ok() {
-                let mut cfg = state.config.lock().await;
-                cfg.llama_server_path = Some(installed.to_string_lossy().into_owned());
-                let _ = save_config(&state.config_dir, &cfg);
+                clear_managed_llama_path(state).await;
                 return Ok(installed);
             }
         }
@@ -660,9 +664,7 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
         })
         .await
         .map_err(|e| e.to_string())?;
-        let mut cfg = state.config.lock().await;
-        cfg.llama_server_path = Some(installed.to_string_lossy().into_owned());
-        let _ = save_config(&state.config_dir, &cfg);
+        clear_managed_llama_path(state).await;
         return Ok(installed);
     }
 
@@ -730,17 +732,14 @@ async fn prepare_launch_engine(app: &AppHandle, state: &AppState) -> Result<Path
 }
 
 async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
-    // An explicit engine set in Settings always wins over the bundled build.
+    // An explicit engine set in Settings always wins over the bundled build,
+    // except stale paths pointing into Keel's own managed runtime folder.
     let explicit = state.config.lock().await.llama_server_path.clone();
-    if let Some(path) = explicit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-    {
-        if check_runner_starts(&path).is_ok() {
-            return Ok(path);
+    let explicit_user =
+        keel_core::setup::explicit_user_engine(&state.data_dir, explicit.as_deref());
+    if let Some(ref path) = explicit_user {
+        if check_runner_starts(path).is_ok() {
+            return Ok(path.clone());
         }
     }
     let found_external = find_llama_server(None).filter(|p| {
@@ -753,10 +752,14 @@ async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<Pa
                     return Ok(ext.clone());
                 }
             }
+            clear_managed_llama_path(state).await;
             return Ok(path);
         }
     }
-    if let Some(path) = keel_core::hardware::graphics_binary(explicit.as_deref()) {
+    let explicit_user_str = explicit_user
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    if let Some(path) = keel_core::hardware::graphics_binary(explicit_user_str.as_deref()) {
         if check_runner_starts(&path).is_ok() {
             return Ok(path);
         }
@@ -767,17 +770,29 @@ async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<Pa
     let _download = state.download_lock.lock().await;
     if let Some(path) = keel_core::setup::installed_graphics_runtime(&state.data_dir) {
         if check_runner_starts(&path).is_ok() {
+            clear_managed_llama_path(state).await;
             return Ok(path);
         }
     }
-    keel_core::setup::install_graphics_runtime(&state.data_dir, |prog| {
+    let installed = keel_core::setup::install_graphics_runtime(&state.data_dir, |prog| {
         let _ = app.emit("keel://download-progress", prog);
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    clear_managed_llama_path(state).await;
+    Ok(installed)
+}
+
+fn user_settings_bin<'a>(data_dir: &Path, configured: Option<&'a str>) -> Option<&'a str> {
+    configured.filter(|bin| {
+        let trimmed = bin.trim();
+        !trimmed.is_empty()
+            && !keel_core::setup::is_managed_runtime_path(data_dir, Path::new(trimmed))
+    })
 }
 
 fn launch_for<'a>(
+    data_dir: &Path,
     model_id: &'a str,
     model_path: &'a Path,
     context_size: u32,
@@ -793,7 +808,7 @@ fn launch_for<'a>(
         offload_args: &advice.args,
         run_where: &cfg.run_where,
         graphics_share: &cfg.graphics_share,
-        settings_bin: cfg.llama_server_path.as_deref(),
+        settings_bin: user_settings_bin(data_dir, cfg.llama_server_path.as_deref()),
     }
 }
 
@@ -823,7 +838,7 @@ async fn loaded_model_can_stay(state: &AppState) -> Option<RuntimeStatus> {
         ctx,
         &cfg.run_where,
         &cfg.graphics_share,
-        cfg.llama_server_path.as_deref(),
+        user_settings_bin(&state.data_dir, cfg.llama_server_path.as_deref()),
     ) {
         Some(rt.status())
     } else {
@@ -914,6 +929,7 @@ async fn auto_start_local_model(
         );
         let started = rt
             .start_model(launch_for(
+                &state.data_dir,
                 &cand.id,
                 Path::new(path_str),
                 ctx_size,
@@ -1007,7 +1023,7 @@ pub async fn start_model(
         ctx_size,
         &cfg_snapshot.run_where,
         &cfg_snapshot.graphics_share,
-        cfg_snapshot.llama_server_path.as_deref(),
+        user_settings_bin(&state.data_dir, cfg_snapshot.llama_server_path.as_deref()),
     ) {
         rt.status()
     } else {
@@ -1020,6 +1036,7 @@ pub async fn start_model(
             &devices,
         );
         rt.start_model(launch_for(
+            &state.data_dir,
             &model.id,
             Path::new(&path_str),
             ctx_size,

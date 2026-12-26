@@ -1,47 +1,47 @@
 {
-  "version": "b12835",
+  "version": "b13723",
   "assets": {
     "macos-aarch64": {
-      "name": "llama-b12835-bin-macos-arm64.tar.gz",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-macos-arm64.tar.gz",
-      "sha256": "57ea866a49c7e549d250955764b084cc93d19d46fef13ecd53aa389310a129c7",
-      "bytes": 16932348
+      "name": "llama-b13723-bin-macos-arm64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-macos-arm64.tar.gz",
+      "sha256": "41af26b56ca9db03d9576e5f77adb13d20e6ab70be7d6634591b8f088d05fdb6",
+      "bytes": 17924307
     },
     "macos-x86_64": {
-      "name": "llama-b12835-bin-macos-x64.tar.gz",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-macos-x64.tar.gz",
-      "sha256": "08ae2dafd993c7ca6920f3c9863bbcfd96525b3b61905af533354eaedb4d40dd",
-      "bytes": 12657173
+      "name": "llama-b13171-bin-macos-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-macos-x64.tar.gz",
+      "sha256": "bae9cd399cb4d676a85c736edbc7c0ef4e186a5be615efd0b8d17bdaaff04b86",
+      "bytes": 12864698
     },
     "linux-aarch64": {
-      "name": "llama-b12835-bin-ubuntu-arm64.tar.gz",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-ubuntu-arm64.tar.gz",
-      "sha256": "af55db953492beea4e21b5b3f394ab07ee435091f4e8b562ee84fb85fccba179",
-      "bytes": 19074291
+      "name": "llama-b13723-bin-ubuntu-arm64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-ubuntu-arm64.tar.gz",
+      "sha256": "b5ae3b5f1a6ad09be7302db6059b28a8c29ff90a6cf13a16ed64ba04da524b87",
+      "bytes": 20266468
     },
     "linux-x86_64": {
-      "name": "llama-b12835-bin-ubuntu-x64.tar.gz",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-ubuntu-x64.tar.gz",
-      "sha256": "8837fe8133ed9da785b83d694ebec67cee71bb7ccbfb507440c70d5694b6eff1",
-      "bytes": 23525705
+      "name": "llama-b13723-bin-ubuntu-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-ubuntu-x64.tar.gz",
+      "sha256": "4a2064cac615891310966cfe621f3c6a81b22a37536c92b88ea513dd6e9bf54b",
+      "bytes": 24831765
     },
     "linux-x86_64-vulkan": {
-      "name": "llama-b12835-bin-ubuntu-vulkan-x64.tar.gz",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-ubuntu-vulkan-x64.tar.gz",
-      "sha256": "e4f9d201b20b3063e237ceade27d79a49d8644a2494947cd407cf114c807e320",
-      "bytes": 37323413
+      "name": "llama-b13723-bin-ubuntu-vulkan-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-ubuntu-vulkan-x64.tar.gz",
+      "sha256": "3aacac48c85a45077219cf5ec8b9b43535c8b0e9257c6d3fb2aa1c512cae65e8",
+      "bytes": 29526556
     },
     "windows-aarch64": {
-      "name": "llama-b12835-bin-win-cpu-arm64.zip",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-win-cpu-arm64.zip",
-      "sha256": "9a842c358749645a18935773843f2f3a81efa4a25b0768b71bda998410190460",
-      "bytes": 13395433
+      "name": "llama-b13723-bin-win-cpu-arm64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-win-cpu-arm64.zip",
+      "sha256": "40e3019c211d8b07ffbd52aca1476ef9c6e9da045c292cbae55193c8a1ba52f8",
+      "bytes": 15610834
     },
     "windows-x86_64": {
-      "name": "llama-b12835-bin-win-cpu-x64.zip",
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-win-cpu-x64.zip",
-      "sha256": "be1493ce6ea53672105edf5a821ea2dc7c812a8e596e1aa31347313699afb3e7",
-      "bytes": 25372411
+      "name": "llama-b13723-bin-win-cpu-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13723/llama-b13723-bin-win-cpu-x64.zip",
+      "sha256": "79af08e3ce39df2de79030790e33036a82304c25cabcf662e769d38e23b8b2b2",
+      "bytes": 27791715
     }
   }
 }

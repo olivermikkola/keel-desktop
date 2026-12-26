@@ -42,7 +42,7 @@ Fixes that came out of this round:
 | Area | Problem |
 | --- | --- |
 | **Code with a local model** | Depends on the model. The same small bug: Bonsai 2.5 27B read code for 50 minutes and changed nothing; Qwen4 35B did the edits in 9 minutes. But its fix did not work, and it said it did after five lucky test runs. |
-| **Engine version** | The engine Keel downloads (llama.cpp b12835) cannot load newer models such as Qwen4. The error is only in the log. |
+| **Engine version** | Keel bundles `llama.cpp b13723` (`b13171` on Intel Mac, the last upstream build). Newer models that need an even newer engine show a clear message instead of failing as damaged files. |
 | **Short Videos** | Needs FFmpeg. One button gets it on Windows and Mac; on Linux the user must install it. |
 | **Keel Code engine** | Must be installed separately; without it, Code falls back to a simpler built-in engine. |
 | **Word** | Text in headers, footers, footnotes, and text boxes is not changed, and Word's "track changes" is not used. Old `.doc`/`.xls` are not supported, and PowerPoint files can be read but not made or changed. |

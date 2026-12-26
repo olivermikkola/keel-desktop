@@ -332,11 +332,15 @@ pub async fn setup_local_ai(
     *state.setup_pause.lock().await = Some(sender);
     let runner = prepare_guided_downloads(&app, &state, &cfg, plan, &model, &mut pause).await;
     *state.setup_pause.lock().await = None;
-    let runner = runner?;
+    let _runner = runner?;
     {
         let mut cfg = state.config.lock().await;
-        cfg.llama_server_path = Some(runner.to_string_lossy().into_owned());
-        sessions::save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+        if cfg.llama_server_path.as_deref().is_some_and(|p| {
+            keel_core::setup::is_managed_runtime_path(&state.data_dir, std::path::Path::new(p))
+        }) {
+            cfg.llama_server_path = None;
+            sessions::save_config(&state.config_dir, &cfg).map_err(|e| e.to_string())?;
+        }
     }
     drop(_download);
     let _ = app.emit("keel://setup-stage", "start");

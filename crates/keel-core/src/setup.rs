@@ -68,11 +68,12 @@ pub fn plan(data: &Path, explicit: Option<&str>) -> SetupPlan {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let catalog = catalog();
     let runtime_asset = catalog.assets.get(&platform).cloned();
+    let explicit_user = explicit_user_engine(data, explicit);
     // Guided setup owns its runner on supported systems. An existing server is
     // an explicit choice and an arbitrary PATH binary cannot block setup.
     let runtime_path = installed_runtime(data).or_else(|| {
         if runtime_asset.is_none() {
-            explicit.map(PathBuf::from).filter(|path| path.is_file())
+            explicit_user.clone()
         } else {
             None
         }
@@ -82,8 +83,7 @@ pub fn plan(data: &Path, explicit: Option<&str>) -> SetupPlan {
         .map(|bin| crate::hardware::probe_devices(&bin))
         .filter(|devices| !devices.is_empty())
         .or_else(|| {
-            explicit
-                .map(std::path::PathBuf::from)
+            explicit_user
                 .filter(|path| crate::hardware::graphics_library_present(path))
                 .map(|path| crate::hardware::probe_devices(&path))
         })
@@ -181,6 +181,29 @@ pub fn resolve_model(plan: &SetupPlan, requested: Option<&str>) -> Result<Catalo
             _ => bail!("`{id}` is not offered by guided setup on this computer"),
         },
     }
+}
+
+/// True when `path` points inside Keel's own managed runtime directory (`<data>/runtime`).
+pub fn is_managed_runtime_path(data: &Path, path: &Path) -> bool {
+    let runtime_root = data.join("runtime");
+    if let (Ok(canon_root), Ok(canon_path)) = (runtime_root.canonicalize(), path.canonicalize()) {
+        return canon_path.starts_with(canon_root);
+    }
+    path.starts_with(&runtime_root)
+}
+
+/// Returns a custom engine path chosen by the user, ignoring blank values,
+/// missing files, and paths inside Keel's managed runtime folder.
+pub fn explicit_user_engine(data: &Path, configured: Option<&str>) -> Option<PathBuf> {
+    let raw = configured?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let pb = PathBuf::from(raw);
+    if !pb.is_file() || is_managed_runtime_path(data, &pb) {
+        return None;
+    }
+    Some(pb)
 }
 
 pub fn installed_runtime(data: &Path) -> Option<PathBuf> {
@@ -338,7 +361,31 @@ where
     }
     std::fs::rename(&temporary, &destination)?;
     let _ = std::fs::remove_file(archive);
+    prune_old_runtimes(&runtime_root, folder);
     Ok(())
+}
+
+fn prune_old_runtimes(runtime_root: &Path, keep_folder: &str) {
+    let keep_vulkan = keep_folder.ends_with("-vulkan");
+    let Ok(entries) = std::fs::read_dir(runtime_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_folder
+            || !name_str.starts_with('b')
+            || name_str.ends_with("-vulkan") != keep_vulkan
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
 }
 
 /// Check the destination volume, accounting for bytes retained by a pause.
@@ -529,13 +576,75 @@ mod tests {
         let catalog = catalog();
         let cpu = &catalog.assets["linux-x86_64"];
         let graphics = &catalog.assets["linux-x86_64-vulkan"];
-        assert!(graphics.url.contains("b12835") && graphics.url.contains("vulkan-x64"));
+        assert!(graphics.url.contains("b13723") && graphics.url.contains("vulkan-x64"));
         assert_ne!(graphics.sha256, cpu.sha256);
-        assert_eq!(graphics.bytes, 37_323_413);
+        assert_eq!(graphics.bytes, 29_526_556);
         assert_eq!(
             graphics.sha256,
-            "e4f9d201b20b3063e237ceade27d79a49d8644a2494947cd407cf114c807e320"
+            "3aacac48c85a45077219cf5ec8b9b43535c8b0e9257c6d3fb2aa1c512cae65e8"
         );
+        for (platform, asset) in &catalog.assets {
+            assert_eq!(asset.sha256.len(), 64, "{platform} sha256 length");
+            assert!(
+                asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{platform} sha256 hex"
+            );
+            assert!(asset.bytes > 0, "{platform} bytes");
+        }
+    }
+
+    #[test]
+    fn is_managed_runtime_path_and_explicit_user_engine() {
+        let dir = std::env::temp_dir().join(format!("keel-managed-{}", uuid::Uuid::new_v4()));
+        let managed = dir.join("runtime").join("b12835").join("llama-server");
+        let custom = dir.join("custom").join("llama-server");
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"old").unwrap();
+        std::fs::write(&custom, b"custom").unwrap();
+
+        assert!(is_managed_runtime_path(&dir, &managed));
+        assert!(!is_managed_runtime_path(&dir, &custom));
+        assert!(explicit_user_engine(&dir, managed.to_str()).is_none());
+        assert_eq!(
+            explicit_user_engine(&dir, custom.to_str())
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            custom.canonicalize().unwrap()
+        );
+        assert!(explicit_user_engine(&dir, Some("   ")).is_none());
+        assert!(explicit_user_engine(&dir, dir.join("missing").to_str()).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_old_runtimes_only_cleans_matching_lane() {
+        let dir = std::env::temp_dir().join(format!("keel-prune-{}", uuid::Uuid::new_v4()));
+        let old_cpu = dir.join("b12835");
+        let new_cpu = dir.join("b13723");
+        let old_vk = dir.join("b12835-vulkan");
+        let new_vk = dir.join("b13723-vulkan");
+        let other = dir.join("custom-notes");
+        for p in [&old_cpu, &new_cpu, &old_vk, &new_vk, &other] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        prune_old_runtimes(&dir, "b13723");
+        assert!(!old_cpu.exists());
+        assert!(new_cpu.exists());
+        assert!(old_vk.exists());
+        assert!(new_vk.exists());
+        assert!(other.exists());
+
+        prune_old_runtimes(&dir, "b13723-vulkan");
+        assert!(!old_vk.exists());
+        assert!(new_vk.exists());
+        assert!(new_cpu.exists());
+        assert!(other.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

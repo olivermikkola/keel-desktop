@@ -131,14 +131,11 @@ async fn main() -> Result<()> {
     if args.iter().any(|a| a == "--info") {
         let cfg = load_config(&default_config_dir());
         let data_dir = default_data_dir();
-        let runner = cfg
-            .llama_server_path
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| keel_core::setup::installed_graphics_runtime(&data_dir))
-            .or_else(|| keel_core::setup::installed_runtime(&data_dir))
-            .or_else(|| find_llama_server(None));
+        let runner =
+            keel_core::setup::explicit_user_engine(&data_dir, cfg.llama_server_path.as_deref())
+                .or_else(|| keel_core::setup::installed_graphics_runtime(&data_dir))
+                .or_else(|| keel_core::setup::installed_runtime(&data_dir))
+                .or_else(|| find_llama_server(None));
         println!("Keel Desktop Core v{}", keel_core::version());
         println!(
             "llama-server: {}",
