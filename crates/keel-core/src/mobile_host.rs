@@ -2433,6 +2433,24 @@ impl MobileHostRuntime {
         (replay, rx, st.status.clone())
     }
 
+    async fn replay_after(
+        &self,
+        thread_id: &str,
+        after_seq: u64,
+    ) -> (Vec<HostSseEvent>, String, Option<String>) {
+        let guard = self.lock_turns();
+        let Some(st) = guard.get(thread_id) else {
+            return (Vec::new(), "idle".to_string(), None);
+        };
+        let replay: Vec<HostSseEvent> = st
+            .events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect();
+        (replay, st.status.clone(), st.error.clone())
+    }
+
     pub async fn list_schedules(&self) -> Vec<HostSchedule> {
         self.schedules.lock().await.clone()
     }
@@ -2554,13 +2572,30 @@ impl MobileHostRuntime {
     pub async fn update_schedule(&self, id: &str, input: ScheduleInput) -> Result<HostSchedule> {
         let input = input.checked()?;
         let baseline = input.watch_baseline()?;
+        let active_turns: HashSet<String> = self
+            .lock_turns()
+            .iter()
+            .filter(|(_, turn)| turn.turn_id.is_some())
+            .map(|(thread_id, _)| thread_id.clone())
+            .collect();
         self.edit_schedule(id, |schedule| {
             // A chat belongs to one folder or set of accounts, so a job that
-            // changes them starts a new one.
-            if schedule.app_preset != input.app_preset
+            // changes them starts a new one — refuse while a run is active.
+            let scope_changed = schedule.app_preset != input.app_preset
                 || schedule.workspace_path != input.workspace_path
-                || schedule.accounts != input.accounts
-            {
+                || schedule.accounts != input.accounts;
+            if scope_changed {
+                let has_active_run = schedule
+                    .runs
+                    .first()
+                    .is_some_and(|run| run.status == ScheduleRunStatus::Running)
+                    || schedule
+                        .last_thread_id
+                        .as_deref()
+                        .is_some_and(|tid| active_turns.contains(tid));
+                if has_active_run {
+                    bail!("Wait for or stop this job's active run before changing its mode, folder, or accounts.");
+                }
                 schedule.last_thread_id = None;
             }
             if schedule.watch_path != input.watch_path {
@@ -3426,7 +3461,54 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                                         }
                                     }
                                 }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if rt.phones().get(&phone.id).is_none() {
+                                        break;
+                                    }
+                                    let (missed, cur_status, cur_error) =
+                                        rt.replay_after(thread_id, last_sent).await;
+                                    let mut saw_terminal = false;
+                                    let mut write_failed = false;
+                                    for ev in missed {
+                                        if ev.seq > last_sent {
+                                            last_sent = ev.seq;
+                                            let frame = format!(
+                                                "id: {}\nevent: {}\ndata: {}\n\n",
+                                                ev.seq, ev.kind, ev.data
+                                            );
+                                            if write_half.write_all(frame.as_bytes()).await.is_err()
+                                            {
+                                                write_failed = true;
+                                                break;
+                                            }
+                                            if ev.kind == "status" {
+                                                let st = ev
+                                                    .data
+                                                    .get("status")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("");
+                                                if matches!(st, "done" | "error" | "idle") {
+                                                    saw_terminal = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if write_failed
+                                        || write_half.flush().await.is_err()
+                                        || saw_terminal
+                                    {
+                                        break;
+                                    }
+                                    if matches!(cur_status.as_str(), "done" | "error" | "idle") {
+                                        let data =
+                                            json!({ "status": cur_status, "error": cur_error });
+                                        let frame = format!("event: status\ndata: {data}\n\n");
+                                        let _ = write_half.write_all(frame.as_bytes()).await;
+                                        let _ = write_half.flush().await;
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 Err(broadcast::error::RecvError::Closed) => break,
                             }
                         }
@@ -6134,5 +6216,180 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_stream_recovers_after_broadcast_lag_and_finishes() {
+        let dir = temp_dir("sse_lag_resync");
+        let host = folder_test_host(&dir, vec![], |_| {});
+        let key = host.phones().invitation().unwrap();
+        let thread = host
+            .create_thread(None, AppPreset::Chat, None)
+            .await
+            .unwrap();
+        {
+            let mut turns = host.lock_turns();
+            let st = turns
+                .entry(thread.id.clone())
+                .or_insert_with(ThreadRunState::new);
+            st.status = "running".to_string();
+            st.turn_id = Some("turn-lag".to_string());
+        }
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let server_host = Arc::clone(&host);
+        let server_task = tokio::spawn(async move {
+            let _ = handle_http_connection(server, server_host).await;
+        });
+
+        let req = format!(
+            "GET /api/v1/threads/{}/events?after=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n",
+            thread.id
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        // Wait for the HTTP 200 SSE header before lagging the broadcast receiver.
+        let mut head = vec![0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut head))
+            .await
+            .unwrap()
+            .unwrap();
+        let head_str = String::from_utf8_lossy(&head[..n]);
+        assert!(head_str.contains("text/event-stream"), "{head_str}");
+
+        // Emit >256 events so the broadcast channel lags, ending with terminal "done".
+        {
+            let mut turns = host.lock_turns();
+            let st = turns.get_mut(&thread.id).unwrap();
+            for i in 0..320 {
+                st.emit("delta", json!({ "text": format!("c{i} ") }));
+            }
+            st.status = "done".to_string();
+            st.turn_id = None;
+            st.emit("status", json!({ "status": "done", "error": Value::Null }));
+        }
+
+        // The stream must replay the missed tail and close cleanly instead of hanging.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut rest))
+            .await
+            .expect("SSE stream hung after broadcast lag")
+            .unwrap();
+        let body = format!("{head_str}{}", String::from_utf8_lossy(&rest));
+        assert!(body.contains("event: status"), "{body}");
+        assert!(body.contains(r#""status":"done""#), "{body}");
+        assert!(body.contains("c319 "), "{body}");
+        server_task.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_schedule_blocks_scope_change_while_run_active() {
+        let dir = temp_dir("sched_active_guard");
+        let ws = dir.join("workspace");
+        let ws2 = dir.join("workspace2");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        let host = folder_test_host(
+            &dir,
+            vec![ws.display().to_string(), ws2.display().to_string()],
+            |_| {},
+        );
+        let thread = host
+            .create_thread(None, AppPreset::General, Some(ws.display().to_string()))
+            .await
+            .unwrap();
+        let base_input = |name: &str, preset: AppPreset, folder: &Path| ScheduleInput {
+            name: name.to_string(),
+            prompt: "Summarize".to_string(),
+            app_preset: preset,
+            workspace_path: Some(folder.display().to_string()),
+            interval_minutes: 60,
+            daily_at: None,
+            weekdays_only: false,
+            days: Vec::new(),
+            allow_web: false,
+            accounts: Vec::new(),
+            allow_commands: None,
+            repeat: true,
+            watch_path: None,
+            watch_from_now: false,
+            next_run_at: None,
+        };
+        let created = host
+            .create_schedule(base_input("Morning brief", AppPreset::General, &ws))
+            .await
+            .unwrap();
+        host.edit_schedule(&created.id, |sched| {
+            sched.last_thread_id = Some(thread.id.clone());
+            sched.runs.insert(
+                0,
+                ScheduleRun {
+                    id: "run-active".to_string(),
+                    thread_id: Some(thread.id.clone()),
+                    due_at: Some(now_epoch()),
+                    started_at: now_epoch(),
+                    finished_at: None,
+                    status: ScheduleRunStatus::Running,
+                    error: None,
+                    summary: None,
+                    unanswered: None,
+                    late: None,
+                    attempts: 1,
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        {
+            let mut turns = host.lock_turns();
+            let st = turns
+                .entry(thread.id.clone())
+                .or_insert_with(ThreadRunState::new);
+            st.status = "waiting_approval".to_string();
+            st.turn_id = Some("turn-active".to_string());
+        }
+
+        // Changing folder or mode while active is refused without clearing last_thread_id.
+        let err_folder = host
+            .update_schedule(
+                &created.id,
+                base_input("Morning brief", AppPreset::General, &ws2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_folder.to_string().contains("active run"),
+            "{err_folder}"
+        );
+        let err_mode = host
+            .update_schedule(
+                &created.id,
+                base_input("Morning brief", AppPreset::Code, &ws),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_mode.to_string().contains("active run"), "{err_mode}");
+        let stored = host
+            .list_schedules()
+            .await
+            .into_iter()
+            .find(|s| s.id == created.id)
+            .unwrap();
+        assert_eq!(stored.last_thread_id.as_deref(), Some(thread.id.as_str()));
+
+        // Renaming without changing mode/folder/accounts still works and keeps last_thread_id.
+        let renamed = host
+            .update_schedule(
+                &created.id,
+                base_input("Renamed brief", AppPreset::General, &ws),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Renamed brief");
+        assert_eq!(renamed.last_thread_id.as_deref(), Some(thread.id.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
