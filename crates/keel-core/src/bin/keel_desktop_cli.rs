@@ -71,17 +71,27 @@ async fn main() -> Result<()> {
         let endpoint = base_url.map(|url| EndpointOverride {
             base_url: url,
             model_name: model.clone().unwrap_or_else(|| "default".to_string()),
-            model_id: model,
+            model_id: model.clone(),
             api_key: None,
+        });
+        let config_arc = Arc::new(Mutex::new(cfg));
+        let runtime_arc = Arc::new(Mutex::new(RuntimeManager::default()));
+        let ensure_model = endpoint.is_none().then(|| {
+            keel_core::runtime::headless_model_starter(
+                data_dir.clone(),
+                Arc::clone(&config_arc),
+                Arc::clone(&runtime_arc),
+                model.clone(),
+            )
         });
         let handle = start_mobile_host(
             bind,
             data_dir,
-            Arc::new(Mutex::new(cfg)),
-            Arc::new(Mutex::new(RuntimeManager::default())),
+            Arc::clone(&config_arc),
+            Arc::clone(&runtime_arc),
             endpoint,
             None,
-            None,
+            ensure_model,
         )
         .await?;
         let status = handle.status().await;
@@ -101,6 +111,7 @@ async fn main() -> Result<()> {
         }
         if print_qr_once {
             handle.stop();
+            runtime_arc.lock().await.stop().await;
             return Ok(());
         }
         println!("Press Ctrl+C to stop.");
@@ -125,6 +136,7 @@ async fn main() -> Result<()> {
             }
         }
         handle.stop();
+        runtime_arc.lock().await.stop().await;
         return Ok(());
     }
 

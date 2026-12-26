@@ -1870,3 +1870,240 @@ mod room_for_the_next_model {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+fn resolve_headless_engine(
+    data_dir: &Path,
+    cfg: &crate::sessions::DesktopConfig,
+    machine: &crate::hardware::Machine,
+) -> Option<PathBuf> {
+    if let Some(pb) = crate::setup::explicit_user_engine(data_dir, cfg.llama_server_path.as_deref())
+        .filter(|p| check_runner_starts(p).is_ok())
+    {
+        return Some(pb);
+    }
+    let want_graphics = crate::hardware::should_prepare_graphics(
+        &cfg.run_where,
+        machine.graphics_chip(),
+        crate::setup::installed_graphics_runtime(data_dir).is_some(),
+    );
+    if want_graphics {
+        let external_graphics = find_llama_server(None).filter(|p| {
+            crate::hardware::graphics_library_present(p) && check_runner_starts(p).is_ok()
+        });
+        if let Some(installed) = crate::setup::installed_graphics_runtime(data_dir)
+            .filter(|p| check_runner_starts(p).is_ok())
+        {
+            if let Some(ref ext) = external_graphics {
+                if runner_build_number(ext).unwrap_or(0)
+                    > runner_build_number(&installed).unwrap_or(0)
+                {
+                    return Some(ext.clone());
+                }
+            }
+            return Some(installed);
+        }
+        if let Some(ext) = external_graphics
+            .or_else(|| crate::hardware::graphics_binary(None))
+            .filter(|p| check_runner_starts(p).is_ok())
+        {
+            return Some(ext);
+        }
+    }
+    let external_cpu = find_llama_server(None).filter(|p| check_runner_starts(p).is_ok());
+    if let Some(installed) =
+        crate::setup::installed_runtime(data_dir).filter(|p| check_runner_starts(p).is_ok())
+    {
+        if let Some(ref ext) = external_cpu {
+            if runner_build_number(ext).unwrap_or(0) > runner_build_number(&installed).unwrap_or(0)
+            {
+                return Some(ext.clone());
+            }
+        }
+        return Some(installed);
+    }
+    external_cpu
+}
+
+/// Builds an on-demand model starter for headless `keel-desktop-cli host` so
+/// phone messages and scheduled runs wake a locally installed model without
+/// needing `--base-url`. Never triggers a surprise download.
+pub fn headless_model_starter(
+    data_dir: PathBuf,
+    config: std::sync::Arc<tokio::sync::Mutex<crate::sessions::DesktopConfig>>,
+    runtime: std::sync::Arc<tokio::sync::Mutex<RuntimeManager>>,
+    preferred_model: Option<String>,
+) -> crate::mobile_host::EnsureModel {
+    std::sync::Arc::new(move || {
+        let data_dir = data_dir.clone();
+        let config = std::sync::Arc::clone(&config);
+        let runtime = std::sync::Arc::clone(&runtime);
+        let preferred_model = preferred_model.clone();
+        Box::pin(async move {
+            {
+                let mut rt = runtime.lock().await;
+                if matches!(rt.status().state.as_str(), "running" | "external") {
+                    return Ok(());
+                }
+            }
+            let cfg = config.lock().await.clone();
+            if cfg
+                .external_base_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                return Ok(());
+            }
+            let models = crate::models::list_models(&data_dir, &cfg.custom_model_paths);
+            let failed = crate::model_check::failed_model_ids(&data_dir);
+            let preferred_id = if let Some(requested) = preferred_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                models
+                    .iter()
+                    .find(|m| {
+                        m.id == requested
+                            || m.name.eq_ignore_ascii_case(requested)
+                            || m.file_name == requested
+                    })
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| requested.to_string())
+            } else if failed.iter().any(|id| id == &cfg.selected_model_id) {
+                crate::model_check::offered_model_id(&cfg.selected_model_id, &failed)
+            } else {
+                cfg.selected_model_id.clone()
+            };
+            let mut pool: Vec<crate::models::CatalogModel> = models
+                .iter()
+                .filter(|m| !failed.iter().any(|id| id == &m.id))
+                .cloned()
+                .collect();
+            let pool_can_start = pool
+                .iter()
+                .any(|m| m.installed && !m.damaged && m.local_path.is_some());
+            if !pool_can_start {
+                pool = models;
+            }
+            let candidates = crate::models::candidate_models_for_auto_start(&pool, &preferred_id);
+            if candidates.is_empty() {
+                bail!("No downloaded local model is available to start automatically. Download a model in Keel Desktop or pass --base-url.");
+            }
+            let machine = crate::hardware::detect_machine();
+            let engine = resolve_headless_engine(&data_dir, &cfg, &machine).context(
+                "Keel's local AI engine isn't installed yet. Run Setup in Keel Desktop or pass --base-url.",
+            )?;
+            let engine_str = engine.to_string_lossy().into_owned();
+            let settings_bin = cfg.llama_server_path.as_deref().filter(|b| {
+                !b.trim().is_empty()
+                    && !crate::setup::is_managed_runtime_path(&data_dir, Path::new(b))
+            });
+            let ram_gb = crate::setup::system_ram_gb();
+            let mut last_error: Option<anyhow::Error> = None;
+
+            for cand in candidates {
+                let Some(path_str) = cand.local_path.as_deref() else {
+                    continue;
+                };
+                let started = {
+                    let mut rt = runtime.lock().await;
+                    if matches!(rt.status().state.as_str(), "running" | "external") {
+                        return Ok(());
+                    }
+                    let devices = rt.make_room(&engine).await;
+                    let advice = crate::hardware::advise(
+                        &machine,
+                        &cfg.run_where,
+                        &cfg.graphics_share,
+                        cand.bytes,
+                        &devices,
+                    );
+                    let ctx_size = crate::setup::effective_context_size(
+                        cand.context_size,
+                        cfg.context_window,
+                        ram_gb,
+                    );
+                    rt.start_model(ModelLaunch {
+                        model_id: &cand.id,
+                        model_path: Path::new(path_str),
+                        context_size: ctx_size,
+                        custom_bin: Some(&engine_str),
+                        offload_args: &advice.args,
+                        run_where: &cfg.run_where,
+                        graphics_share: &cfg.graphics_share,
+                        settings_bin,
+                    })
+                    .await
+                };
+                match started {
+                    Ok(_) => {
+                        config.lock().await.selected_model_id = cand.id;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        last_error = Some(err);
+                    }
+                }
+            }
+            match last_error {
+                Some(err) => Err(err),
+                None => bail!("No downloaded local model could start automatically."),
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod headless_starter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn headless_model_starter_skips_when_external_already_configured() {
+        let dir = std::env::temp_dir().join(format!("keel-headless-ext-{}", uuid::Uuid::new_v4()));
+        let cfg = crate::sessions::DesktopConfig {
+            external_base_url: Some("http://127.0.0.1:9999/v1".to_string()),
+            ..Default::default()
+        };
+        let config = std::sync::Arc::new(tokio::sync::Mutex::new(cfg));
+        let runtime = std::sync::Arc::new(tokio::sync::Mutex::new(RuntimeManager::new(0)));
+        let starter = headless_model_starter(dir, config, std::sync::Arc::clone(&runtime), None);
+        starter().await.unwrap();
+        assert_eq!(runtime.lock().await.status().state, "stopped");
+
+        // Also skips when RuntimeManager is already marked external.
+        let cfg2 = crate::sessions::DesktopConfig {
+            external_base_url: None,
+            ..Default::default()
+        };
+        let config2 = std::sync::Arc::new(tokio::sync::Mutex::new(cfg2));
+        runtime
+            .lock()
+            .await
+            .set_external_url("http://127.0.0.1:9998/v1", Some("ext".into()));
+        let starter2 = headless_model_starter(
+            std::env::temp_dir().join(format!("keel-headless-ext2-{}", uuid::Uuid::new_v4())),
+            config2,
+            runtime,
+            None,
+        );
+        starter2().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_model_starter_reports_clear_error_when_no_model_installed() {
+        let dir =
+            std::env::temp_dir().join(format!("keel-headless-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::sessions::DesktopConfig::default(),
+        ));
+        let runtime = std::sync::Arc::new(tokio::sync::Mutex::new(RuntimeManager::new(0)));
+        let starter = headless_model_starter(dir.clone(), config, runtime, None);
+        let err = starter().await.unwrap_err().to_string();
+        assert!(
+            err.contains("No downloaded local model is available"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
