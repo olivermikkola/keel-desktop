@@ -198,8 +198,18 @@ pub fn installed_graphics_runtime(data: &Path) -> Option<PathBuf> {
     let root = data
         .join("runtime")
         .join(format!("{}-vulkan", catalog().version));
-    let bin = locate_server(&root, 4)?;
-    crate::hardware::graphics_library_present(&bin).then_some(bin)
+    if let Some(bin) = locate_server(&root, 4) {
+        if crate::hardware::graphics_library_present(&bin) {
+            return Some(bin);
+        }
+    }
+    // macOS Metal support is built into the standard macos-* binary.
+    if cfg!(target_os = "macos") {
+        if let Some(bin) = installed_runtime(data) {
+            return Some(bin);
+        }
+    }
+    None
 }
 
 fn locate_server(root: &Path, depth: usize) -> Option<PathBuf> {

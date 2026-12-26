@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+echo "==> Fetching scan reader models..."
+"$ROOT/scripts/fetch-scan-reader.sh"
+
 echo "==> Building Keel Desktop (release)..."
 cargo build --release -p keel-desktop
 cargo build --release -p keel-core --bin keel-desktop-cli

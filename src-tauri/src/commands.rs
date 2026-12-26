@@ -707,7 +707,22 @@ async fn prepare_launch_engine(app: &AppHandle, state: &AppState) -> Result<Path
 }
 
 async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
-    let found_external = find_llama_server(None).filter(|p| check_runner_starts(p).is_ok());
+    // An explicit engine set in Settings always wins over the bundled build.
+    let explicit = state.config.lock().await.llama_server_path.clone();
+    if let Some(path) = explicit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        if check_runner_starts(&path).is_ok() {
+            return Ok(path);
+        }
+    }
+    let found_external = find_llama_server(None).filter(|p| {
+        keel_core::hardware::graphics_library_present(p) && check_runner_starts(p).is_ok()
+    });
     if let Some(path) = keel_core::setup::installed_graphics_runtime(&state.data_dir) {
         if check_runner_starts(&path).is_ok() {
             if let Some(ref ext) = found_external {
@@ -718,7 +733,6 @@ async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<Pa
             return Ok(path);
         }
     }
-    let explicit = state.config.lock().await.llama_server_path.clone();
     if let Some(path) = keel_core::hardware::graphics_binary(explicit.as_deref()) {
         if check_runner_starts(&path).is_ok() {
             return Ok(path);
@@ -4636,6 +4650,9 @@ pub async fn install_keel_cli(app: AppHandle) -> Result<Vec<HarnessOption>, Stri
         .arg("--version")
         .output()
         .map_err(|_| "That file could not run. Choose the keel executable itself.".to_string())?;
+    if !output.status.success() {
+        return Err("That file could not run cleanly. Choose the keel executable itself.".into());
+    }
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

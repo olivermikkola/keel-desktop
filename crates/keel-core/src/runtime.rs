@@ -483,17 +483,10 @@ impl RuntimeManager {
                     self.active_model_path = None;
                     self.active_context_size = None;
                     self.loaded = None;
-                    let details = std::fs::read_to_string(&log_path)
-                        .unwrap_or_default()
-                        .lines()
-                        .rev()
-                        .take(16)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.last_error = Some(friendly_runner_exit_message(&details, &os_release()));
+                    let log_raw = std::fs::read_to_string(&log_path).unwrap_or_default();
+                    let classify = last_lines(&log_raw, 80);
+                    let details = last_lines(&log_raw, 24);
+                    self.last_error = Some(friendly_runner_exit_message(&classify, &os_release()));
                     self.last_error_details = (!details.trim().is_empty()).then_some(details);
                     bail!(
                         "{}",
@@ -572,26 +565,18 @@ impl RuntimeManager {
                 self.active_model_path = None;
                 self.active_context_size = None;
                 self.loaded = None;
-                let details = self
+                let log_raw = self
                     .log_path
                     .as_deref()
                     .and_then(|p| std::fs::read_to_string(p).ok())
-                    .map(|raw| {
-                        raw.lines()
-                            .rev()
-                            .take(16)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
                     .unwrap_or_default();
+                let classify = last_lines(&log_raw, 80);
+                let details = last_lines(&log_raw, 24);
                 let msg = if details.trim().is_empty() {
                     "Your AI stopped unexpectedly. Send a message or click Start to wake it back up, or try a lighter model."
                         .to_string()
                 } else {
-                    friendly_runner_exit_message(&details, &os_release())
+                    friendly_runner_exit_message(&classify, &os_release())
                 };
                 self.last_error = Some(msg);
                 self.last_error_details = (!details.trim().is_empty()).then_some(details);
@@ -1539,6 +1524,17 @@ pub fn is_default_managed_loopback(raw: &str) -> bool {
     is_loopback_url(raw) && url.port() == Some(18180)
 }
 
+fn last_lines(raw: &str, count: usize) -> String {
+    raw.lines()
+        .rev()
+        .take(count)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Converts raw runner stderr into a plain-language explanation without dumping
 /// exit codes, ports, or internal tool names to the user.
 pub fn friendly_runner_exit_message(details: &str, os_release: &str) -> String {
@@ -1559,8 +1555,20 @@ pub fn friendly_runner_exit_message(details: &str, os_release: &str) -> String {
         return "This computer doesn't have enough free memory to load this model. Try a lighter model in Models."
             .to_string();
     }
-    if lower.contains("unknown model architecture") {
-        return "This model uses an architecture that your current engine doesn't support yet. Update the engine or pick a different model."
+    if [
+        "unknown model architecture",
+        "unknown pre-tokenizer",
+        "unknown tokenizer",
+        "unknown tensor type",
+        "unsupported tensor type",
+        "unsupported gguf",
+        "key not found in model",
+        "unknown ggml type",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "This model needs a newer AI engine than Keel has right now. Pick another model, or set a newer engine in Settings."
             .to_string();
     }
     if [
@@ -1640,6 +1648,23 @@ mod runner_check_tests {
         assert!(
             !generic.contains("exit status") && !generic.contains("llama-server"),
             "{generic}"
+        );
+
+        let qwen4 = friendly_runner_exit_message(
+            "llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\nllama_model_load_from_file_impl: failed to load model",
+            FEDORA,
+        );
+        assert!(
+            qwen4.contains("newer AI engine") && !qwen4.contains("damaged"),
+            "{qwen4}"
+        );
+        let missing_key = friendly_runner_exit_message(
+            "error loading model hyperparameters: key not found in model: qwen4.block_count\nfailed to load model",
+            FEDORA,
+        );
+        assert!(
+            missing_key.contains("newer AI engine") && !missing_key.contains("damaged"),
+            "{missing_key}"
         );
     }
 

@@ -271,22 +271,22 @@ pub fn ensure_non_catalog_filename(file_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads `*.context_length` from a GGUF file header without loading weights.
-/// Skips arrays by seeking so even 20+ GB files parse in under a millisecond.
-pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
+mod gguf_header {
     use std::io::{Read, Seek, SeekFrom};
 
-    fn read_u32<R: Read>(r: &mut R) -> Option<u32> {
+    pub fn read_u32<R: Read>(r: &mut R) -> Option<u32> {
         let mut b = [0u8; 4];
         r.read_exact(&mut b).ok()?;
         Some(u32::from_le_bytes(b))
     }
-    fn read_u64<R: Read>(r: &mut R) -> Option<u64> {
+
+    pub fn read_u64<R: Read>(r: &mut R) -> Option<u64> {
         let mut b = [0u8; 8];
         r.read_exact(&mut b).ok()?;
         Some(u64::from_le_bytes(b))
     }
-    fn read_string<R: Read>(r: &mut R) -> Option<String> {
+
+    pub fn read_string<R: Read>(r: &mut R) -> Option<String> {
         let len = read_u64(r)?;
         if len > 1_048_576 {
             return None;
@@ -295,6 +295,7 @@ pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
         r.read_exact(&mut buf).ok()?;
         String::from_utf8(buf).ok()
     }
+
     fn skip_string<R: Read + Seek>(r: &mut R) -> Option<()> {
         let len = read_u64(r)?;
         if len > 64 * 1024 * 1024 {
@@ -303,6 +304,7 @@ pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
         r.seek(SeekFrom::Current(len as i64)).ok()?;
         Some(())
     }
+
     fn scalar_size(vtype: u32) -> Option<i64> {
         match vtype {
             0 | 1 | 7 => Some(1), // uint8, int8, bool
@@ -312,7 +314,8 @@ pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
             _ => None,
         }
     }
-    fn skip_value<R: Read + Seek>(r: &mut R, vtype: u32, depth: u8) -> Option<()> {
+
+    pub fn skip_value<R: Read + Seek>(r: &mut R, vtype: u32, depth: u8) -> Option<()> {
         if depth > 4 {
             return None;
         }
@@ -342,50 +345,65 @@ pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
         }
     }
 
+    pub fn read_uint<R: Read + Seek>(r: &mut R, vtype: u32) -> Option<u64> {
+        match vtype {
+            2 => {
+                let mut b = [0u8; 2];
+                r.read_exact(&mut b).ok()?;
+                Some(u64::from(u16::from_le_bytes(b)))
+            }
+            4 => read_u32(r).map(u64::from),
+            5 => {
+                let mut b = [0u8; 4];
+                r.read_exact(&mut b).ok()?;
+                u64::try_from(i32::from_le_bytes(b)).ok()
+            }
+            10 => read_u64(r),
+            11 => {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b).ok()?;
+                u64::try_from(i64::from_le_bytes(b)).ok()
+            }
+            _ => {
+                skip_value(r, vtype, 0)?;
+                None
+            }
+        }
+    }
+}
+
+/// Reads `*.context_length` from a GGUF file header without loading weights.
+/// Skips arrays by seeking so even 20+ GB files parse in under a millisecond.
+pub fn read_gguf_context_length(path: &Path) -> Option<u32> {
+    use std::io::Read;
+
     let mut file = std::fs::File::open(path).ok()?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" {
         return None;
     }
-    let version = read_u32(&mut file)?;
+    let version = gguf_header::read_u32(&mut file)?;
     if !(2..=3).contains(&version) {
         return None;
     }
-    let _tensor_count = read_u64(&mut file)?;
-    let kv_count = read_u64(&mut file)?;
+    let _tensor_count = gguf_header::read_u64(&mut file)?;
+    let kv_count = gguf_header::read_u64(&mut file)?;
     if kv_count > 4096 {
         return None;
     }
     for _ in 0..kv_count {
-        let key = read_string(&mut file)?;
-        let vtype = read_u32(&mut file)?;
+        let key = gguf_header::read_string(&mut file)?;
+        let vtype = gguf_header::read_u32(&mut file)?;
         if key.ends_with(".context_length") {
-            let val: Option<u64> = match vtype {
-                4 => read_u32(&mut file).map(u64::from),
-                5 => {
-                    let mut b = [0u8; 4];
-                    file.read_exact(&mut b).ok()?;
-                    u64::try_from(i32::from_le_bytes(b)).ok()
-                }
-                10 => read_u64(&mut file),
-                11 => {
-                    let mut b = [0u8; 8];
-                    file.read_exact(&mut b).ok()?;
-                    u64::try_from(i64::from_le_bytes(b)).ok()
-                }
-                _ => {
-                    skip_value(&mut file, vtype, 0)?;
-                    None
-                }
-            };
+            let val = gguf_header::read_uint(&mut file, vtype);
             if let Some(ctx) = val.and_then(|v| u32::try_from(v).ok()) {
                 if ctx >= 512 {
                     return Some(ctx);
                 }
             }
         } else {
-            skip_value(&mut file, vtype, 0)?;
+            gguf_header::skip_value(&mut file, vtype, 0)?;
         }
     }
     None
@@ -529,6 +547,11 @@ pub fn list_models(data_dir: &Path, custom_paths: &HashMap<String, String>) -> V
 
     // Include any extra .gguf files sitting in models_dir or custom_paths not in the pinned catalog.
     let known_files: Vec<String> = models.iter().map(|m| m.file_name.clone()).collect();
+    let mut seen_canon: std::collections::HashSet<PathBuf> = models
+        .iter()
+        .filter_map(|m| m.local_path.as_deref())
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .collect();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -543,30 +566,37 @@ pub fn list_models(data_dir: &Path, custom_paths: &HashMap<String, String>) -> V
                     .and_then(|n| n.to_str())
                     .unwrap_or("model.gguf")
                     .to_string();
-                if !known_files.contains(&file_name) {
-                    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let id = format!("local:{}", file_name);
-                    let health = validate_gguf_file(&path, None);
-                    let quantization = infer_quant_label(&file_name);
-                    let context_size = read_gguf_context_length(&path).unwrap_or(32_768);
-                    models.push(CatalogModel {
-                        id,
-                        name: file_name.trim_end_matches(".gguf").to_string(),
-                        repository: "local".to_string(),
-                        file_name,
-                        revision: "local".to_string(),
-                        bytes,
-                        sha256: None,
-                        quantization,
-                        context_size,
-                        tier: "custom".to_string(),
-                        detail: "Your own model file.".to_string(),
-                        local_path: Some(path.to_string_lossy().to_string()),
-                        installed: health.is_ok(),
-                        damaged: health.is_err(),
-                        damage_reason: health.err(),
-                    });
+                if known_files.contains(&file_name) || not_a_chat_model(&path).is_some() {
+                    continue;
                 }
+                if !is_single_model_gguf(&file_name) && split_gguf_parts(&path).is_none() {
+                    continue;
+                }
+                if let Ok(canon) = path.canonicalize() {
+                    seen_canon.insert(canon);
+                }
+                let bytes = model_total_bytes(&path);
+                let id = format!("local:{}", file_name);
+                let health = validate_gguf_file(&path, None);
+                let quantization = infer_quant_label(&file_name);
+                let context_size = read_gguf_context_length(&path).unwrap_or(32_768);
+                models.push(CatalogModel {
+                    id,
+                    name: file_name.trim_end_matches(".gguf").to_string(),
+                    repository: "local".to_string(),
+                    file_name,
+                    revision: "local".to_string(),
+                    bytes,
+                    sha256: None,
+                    quantization,
+                    context_size,
+                    tier: "custom".to_string(),
+                    detail: "Your own model file.".to_string(),
+                    local_path: Some(path.to_string_lossy().to_string()),
+                    installed: health.is_ok(),
+                    damaged: health.is_err(),
+                    damage_reason: health.err(),
+                });
             }
         }
     }
@@ -579,12 +609,17 @@ pub fn list_models(data_dir: &Path, custom_paths: &HashMap<String, String>) -> V
         }
         let path = Path::new(path_str);
         if path.is_file() {
+            if let Ok(canon) = path.canonicalize() {
+                if !seen_canon.insert(canon) {
+                    continue;
+                }
+            }
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("custom.gguf")
                 .to_string();
-            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let bytes = model_total_bytes(path);
             let health = validate_gguf_file(path, None);
             let quantization = infer_quant_label(&file_name);
             let context_size = read_gguf_context_length(path).unwrap_or(32_768);
@@ -1154,37 +1189,88 @@ pub async fn resolve_huggingface_input(raw: &str) -> Result<(String, String, Str
     ))
 }
 
+/// For a first-shard split GGUF (`*-00001-of-NNNNN.gguf`), returns all shards
+/// `00001..=NNNNN` when every shard exists and looks like a valid GGUF file.
+pub fn split_gguf_parts(path: &Path) -> Option<Vec<PathBuf>> {
+    let file_name = path.file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gguf")?;
+    let (prefix_len, rest) = {
+        let marker = stem.rfind("-of-")?;
+        let total_str = &stem[marker + 4..];
+        if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let shard_marker = stem[..marker].rfind('-')?;
+        let shard_str = &stem[shard_marker + 1..marker];
+        if shard_str != "00001" {
+            return None;
+        }
+        let total: usize = total_str.parse().ok()?;
+        if total < 2 {
+            return None;
+        }
+        (shard_marker, total)
+    };
+    let parent = path.parent()?;
+    let prefix = &file_name[..prefix_len];
+    let ext = &file_name[file_name.len() - 5..];
+    let mut parts = Vec::with_capacity(rest);
+    for idx in 1..=rest {
+        let shard = parent.join(format!("{prefix}-{idx:05}-of-{rest:05}{ext}"));
+        if validate_gguf_file(&shard, None).is_err() {
+            return None;
+        }
+        parts.push(shard);
+    }
+    Some(parts)
+}
+
+/// Total file size in bytes: sums all shards for a complete split GGUF.
+pub fn model_total_bytes(path: &Path) -> u64 {
+    if let Some(parts) = split_gguf_parts(path) {
+        return parts
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+    }
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 /// Why a `.gguf` file cannot be chatted with, or `None` when it can (or does not
-/// say). Voices, add-ons and picture readers use the same file ending as models.
+/// say). Voices, add-ons, diffusion models, secondary shards and picture readers
+/// use the same file ending as models.
 pub fn not_a_chat_model(path: &Path) -> Option<&'static str> {
     use std::io::Read;
 
-    fn text(reader: &mut impl Read) -> Option<String> {
-        let mut len = [0u8; 8];
-        reader.read_exact(&mut len).ok()?;
-        let len = u64::from_le_bytes(len);
-        if len > 4096 {
-            return None;
-        }
-        let mut bytes = vec![0u8; len as usize];
-        reader.read_exact(&mut bytes).ok()?;
-        String::from_utf8(bytes).ok()
-    }
-
     let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    // "GGUF", version, tensor count, then the number of fields.
-    let mut head = [0u8; 24];
-    reader.read_exact(&mut head).ok()?;
-    let fields = u64::from_le_bytes(head[16..24].try_into().ok()?);
-    // The file says what it is in its first text fields.
-    for _ in 0..fields.min(8) {
-        let key = text(&mut reader)?;
-        let mut kind = [0u8; 4];
-        reader.read_exact(&mut kind).ok()?;
-        if u32::from_le_bytes(kind) != 8 {
-            return None;
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" {
+        return None;
+    }
+    let version = gguf_header::read_u32(&mut reader)?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let _tensors = gguf_header::read_u64(&mut reader)?;
+    let fields = gguf_header::read_u64(&mut reader)?;
+    for _ in 0..fields.min(64) {
+        let key = gguf_header::read_string(&mut reader)?;
+        let vtype = gguf_header::read_u32(&mut reader)?;
+        if key == "split.no" {
+            if gguf_header::read_uint(&mut reader, vtype).is_some_and(|n| n > 0) {
+                return Some(
+                    "This is part of a split model. Choose the first file (-00001-of-...) instead.",
+                );
+            }
+            continue;
         }
-        let value = text(&mut reader)?;
+        if vtype != 8 {
+            gguf_header::skip_value(&mut reader, vtype, 0)?;
+            continue;
+        }
+        let value = gguf_header::read_string(&mut reader)?;
         match (key.as_str(), value.as_str()) {
             ("general.architecture", "audiocpp" | "whisper") => {
                 return Some("This is a voice model, not a chat model. Add it in Settings, Voice.")
@@ -1195,6 +1281,10 @@ pub fn not_a_chat_model(path: &Path) -> Option<&'static str> {
             ("general.type", "adapter") => {
                 return Some("This is an add-on for another model (LoRA), not a model on its own.")
             }
+            (
+                "general.architecture",
+                "flux" | "sd3" | "sdxl" | "sd1" | "sd2" | "wan" | "qwen_image",
+            ) => return Some("This is a picture model, not a chat model."),
             _ => {}
         }
     }
@@ -1242,7 +1332,7 @@ pub fn scan_local_ggufs_in_dir(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
-                if is_single_model_gguf(name)
+                if (is_single_model_gguf(name) || split_gguf_parts(&path).is_some())
                     && validate_gguf_file(&path, None).is_ok()
                     && not_a_chat_model(&path).is_none()
                 {
@@ -1542,6 +1632,105 @@ mod tests {
         assert!(not_a_chat_model(&dir.join("voice.gguf"))
             .unwrap()
             .contains("voice"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_scalar_kvs_rejects_secondary_shards_and_sizes_split_models() {
+        let dir = std::env::temp_dir().join(format!("keel_split_gguf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Non-string scalar KV before general.type = "mmproj" must still be rejected.
+        let mut mmproj = b"GGUF".to_vec();
+        mmproj.extend_from_slice(&3u32.to_le_bytes());
+        mmproj.extend_from_slice(&0u64.to_le_bytes());
+        mmproj.extend_from_slice(&2u64.to_le_bytes());
+        let k0 = b"general.file_type";
+        mmproj.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        mmproj.extend_from_slice(k0);
+        mmproj.extend_from_slice(&4u32.to_le_bytes());
+        mmproj.extend_from_slice(&7u32.to_le_bytes());
+        let k1 = b"general.type";
+        let v1 = b"mmproj";
+        mmproj.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        mmproj.extend_from_slice(k1);
+        mmproj.extend_from_slice(&8u32.to_le_bytes());
+        mmproj.extend_from_slice(&(v1.len() as u64).to_le_bytes());
+        mmproj.extend_from_slice(v1);
+        mmproj.resize(256, 0);
+        std::fs::write(dir.join("eyes-after-scalar.gguf"), &mmproj).unwrap();
+        assert!(not_a_chat_model(&dir.join("eyes-after-scalar.gguf"))
+            .unwrap()
+            .contains("picture-reading"));
+
+        // Diffusion model rejected.
+        std::fs::write(
+            dir.join("flux.gguf"),
+            gguf_with(&[("general.architecture", "flux")]),
+        )
+        .unwrap();
+        assert!(not_a_chat_model(&dir.join("flux.gguf"))
+            .unwrap()
+            .contains("picture model"));
+
+        // Complete 2-shard split model: shard 1 accepted & sized across both, shard 2 rejected.
+        let shard1 = dir.join("Big-00001-of-00002.gguf");
+        let shard2 = dir.join("Big-00002-of-00002.gguf");
+        std::fs::write(&shard1, gguf_with(&[("general.architecture", "qwen4exp")])).unwrap();
+        let mut s2 = b"GGUF".to_vec();
+        s2.extend_from_slice(&3u32.to_le_bytes());
+        s2.extend_from_slice(&0u64.to_le_bytes());
+        s2.extend_from_slice(&1u64.to_le_bytes());
+        let ks = b"split.no";
+        s2.extend_from_slice(&(ks.len() as u64).to_le_bytes());
+        s2.extend_from_slice(ks);
+        s2.extend_from_slice(&2u32.to_le_bytes()); // uint16
+        s2.extend_from_slice(&1u16.to_le_bytes());
+        s2.resize(300, 0);
+        std::fs::write(&shard2, &s2).unwrap();
+        assert!(not_a_chat_model(&shard2).unwrap().contains("split model"));
+        assert_eq!(split_gguf_parts(&shard1).unwrap().len(), 2);
+        assert_eq!(model_total_bytes(&shard1), 256 + 300);
+        assert_eq!(scan_local_ggufs_in_dir(&dir, 1), vec![shard1.clone()]);
+
+        // Incomplete split model rejected from scan.
+        let missing = dir.join("Partial-00001-of-00002.gguf");
+        std::fs::write(&missing, gguf_with(&[("general.architecture", "qwen35")])).unwrap();
+        assert!(split_gguf_parts(&missing).is_none());
+        assert!(!scan_local_ggufs_in_dir(&dir, 1).contains(&missing));
+
+        // list_models filters models_dir and deduplicates canonical paths against custom_paths.
+        let data = dir.join("data");
+        let mdir = models_dir(&data);
+        std::fs::create_dir_all(&mdir).unwrap();
+        let local_copy = mdir.join("Big-00001-of-00002.gguf");
+        std::fs::copy(&shard1, &local_copy).unwrap();
+        std::fs::copy(&shard2, mdir.join("Big-00002-of-00002.gguf")).unwrap();
+        std::fs::write(
+            mdir.join("flux.gguf"),
+            gguf_with(&[("general.architecture", "flux")]),
+        )
+        .unwrap();
+        let mut custom = HashMap::new();
+        custom.insert(
+            "imported:Big-00001-of-00002.gguf".into(),
+            local_copy.to_string_lossy().into_owned(),
+        );
+        let listed = list_models(&data, &custom);
+        assert!(!listed.iter().any(|m| m.file_name == "flux.gguf"));
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|m| m.file_name == "Big-00001-of-00002.gguf")
+                .count(),
+            1
+        );
+        let big = listed
+            .iter()
+            .find(|m| m.file_name == "Big-00001-of-00002.gguf")
+            .unwrap();
+        assert_eq!(big.bytes, 256 + 300);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

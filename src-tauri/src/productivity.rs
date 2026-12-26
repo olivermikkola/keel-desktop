@@ -325,7 +325,7 @@ pub async fn setup_local_ai(
         .try_lock()
         .map_err(|_| "Another download is running")?;
     let cfg = state.config.lock().await.clone();
-    let plan = keel_core::setup::plan(&state.data_dir, cfg.llama_server_path.as_deref());
+    let plan = keel_core::setup::offered_plan(&state.data_dir, cfg.llama_server_path.as_deref());
     let model =
         keel_core::setup::resolve_model(&plan, model_id.as_deref()).map_err(|e| e.to_string())?;
     let (sender, mut pause) = tokio::sync::watch::channel(false);

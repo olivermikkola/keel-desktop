@@ -251,6 +251,15 @@ fn find_in_places(bin: &str, places: &SearchPlaces) -> Option<PathBuf> {
     } else {
         vec![bin.to_string()]
     };
+    // Desktop's private copy of Keel Code wins so a different `keel` on PATH
+    // cannot shadow the binary the user picked in Find Keel Code…
+    if bin == "keel" {
+        if let Some(dir) = &places.desktop_cli {
+            if let Some(found) = find_named_in_dir(dir, &names, bin) {
+                return Some(found);
+            }
+        }
+    }
     if let Some(path_var) = &places.path {
         for dir in std::env::split_paths(path_var) {
             if let Some(found) = find_named_in_dir(&dir, &names, bin) {
@@ -273,11 +282,11 @@ fn find_in_places(bin: &str, places: &SearchPlaces) -> Option<PathBuf> {
             }
         }
     }
-    // A copy installed for Desktop, so a Hermes profile named `keel` on PATH
-    // does not hide the real Keel Code CLI.
-    if let Some(dir) = &places.desktop_cli {
-        if let Some(found) = find_named_in_dir(dir, &names, bin) {
-            return Some(found);
+    if bin != "keel" {
+        if let Some(dir) = &places.desktop_cli {
+            if let Some(found) = find_named_in_dir(dir, &names, bin) {
+                return Some(found);
+            }
         }
     }
     if cfg!(target_os = "windows") {
@@ -304,6 +313,14 @@ pub fn desktop_cli_dir() -> Option<PathBuf> {
 pub fn install_cli_binary_into(dir: &Path, src: &Path) -> Result<PathBuf> {
     if !src.is_file() {
         bail!("Choose the keel executable file, not a folder.");
+    }
+    if cfg!(windows)
+        && src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["cmd", "bat", "ps1"].contains(&e.to_ascii_lowercase().as_str()))
+    {
+        bail!("Choose keel.exe itself, not a script shim (.cmd/.bat/.ps1).");
     }
     let meta = std::fs::metadata(src).context("read the chosen keel binary")?;
     if meta.len() == 0 {
@@ -2322,6 +2339,30 @@ mod tests {
         let path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
         let found = find_in_places("keel", &only_path(path));
         assert_eq!(found.as_deref(), Some(real.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_cli_copy_beats_another_keel_on_path() {
+        let root = std::env::temp_dir().join(format!("keel_cli_pref_{}", uuid::Uuid::new_v4()));
+        let path_dir = root.join("bin");
+        let cli_dir = root.join("desktop-cli");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let name = if cfg!(windows) { "keel.exe" } else { "keel" };
+        std::fs::write(path_dir.join(name), b"\x7fELF-old").unwrap();
+        let private = cli_dir.join(name);
+        std::fs::write(&private, b"\x7fELF-private").unwrap();
+        let found = find_in_places(
+            "keel",
+            &SearchPlaces {
+                path: Some(path_dir.into_os_string()),
+                home: Some(root.clone()),
+                desktop_cli: Some(cli_dir),
+                local_appdata: None,
+            },
+        );
+        assert_eq!(found.as_deref(), Some(private.as_path()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

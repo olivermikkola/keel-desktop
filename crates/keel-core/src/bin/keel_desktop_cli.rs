@@ -129,10 +129,20 @@ async fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--info") {
+        let cfg = load_config(&default_config_dir());
+        let data_dir = default_data_dir();
+        let runner = cfg
+            .llama_server_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| keel_core::setup::installed_graphics_runtime(&data_dir))
+            .or_else(|| keel_core::setup::installed_runtime(&data_dir))
+            .or_else(|| find_llama_server(None));
         println!("Keel Desktop Core v{}", keel_core::version());
         println!(
             "llama-server: {}",
-            find_llama_server(None)
+            runner
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".to_string())
         );
@@ -242,6 +252,7 @@ async fn main() -> Result<()> {
     }
 
     let mut allowed = HashSet::new();
+    let mut streamed = String::new();
     let outcome = run_agent_turn(
         TurnParams {
             base_url,
@@ -268,8 +279,20 @@ async fn main() -> Result<()> {
         &mut allowed,
         |ev| match ev {
             AgentEvent::ContentDelta { text } => {
+                streamed.push_str(&text);
                 print!("{text}");
                 let _ = std::io::stdout().flush();
+            }
+            AgentEvent::TurnFinished { content, .. } => {
+                if let Some(rest) = content.strip_prefix(&streamed) {
+                    if !rest.is_empty() {
+                        print!("{rest}");
+                        let _ = std::io::stdout().flush();
+                    }
+                } else if streamed.is_empty() && !content.is_empty() {
+                    print!("{content}");
+                    let _ = std::io::stdout().flush();
+                }
             }
             AgentEvent::ToolCallStart { name, .. } => {
                 eprintln!("\n[tool: {name}]");
