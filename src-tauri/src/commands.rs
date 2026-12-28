@@ -1,5 +1,6 @@
 use keel_core::agent::{
     run_agent_turn, AgentEvent, ApprovalDecision, EndpointUnreachable, TurnParams, WaitClock,
+    CONNECTED_AI_UNREACHABLE,
 };
 use keel_core::apps::{AppPreset, AppPresetInfo};
 use keel_core::audio::{self, AudioArtifact, AudioPackManifest};
@@ -1421,7 +1422,7 @@ pub async fn check_external_provider(
     external_provider_health(&state).await
 }
 
-async fn external_provider_health(state: &AppState) -> Result<ExternalProviderHealth, String> {
+pub async fn external_provider_health(state: &AppState) -> Result<ExternalProviderHealth, String> {
     let cfg = state.config.lock().await.clone();
     let base_url = cfg
         .external_base_url
@@ -1432,6 +1433,10 @@ async fn external_provider_health(state: &AppState) -> Result<ExternalProviderHe
     let started = std::time::Instant::now();
     let probe = keel_core::runtime::probe_openai_models_with_auth(&base_url, key.as_deref()).await;
     let latency_ms = started.elapsed().as_millis() as u64;
+    state.runtime.lock().await.note_external_answer(
+        &base_url,
+        probe.is_err().then(|| CONNECTED_AI_UNREACHABLE.to_string()),
+    );
     Ok(match probe {
         Ok(models) => ExternalProviderHealth {
             base_url,
@@ -2094,10 +2099,7 @@ pub async fn send_message(
         if cfg.external_base_url.is_none() {
             rt_status = auto_start_local_model(&app, &state).await?;
         } else {
-            return Err(
-                "Couldn't reach your connected AI app. Make sure it is running, or switch back to Keel's built-in AI in Models."
-                    .to_string(),
-            );
+            return Err(CONNECTED_AI_UNREACHABLE.to_string());
         }
     }
     let cli_log = if use_keel_cli {
@@ -2457,8 +2459,23 @@ pub async fn send_message(
             }
         }
 
+        let unreachable = turn_res
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<EndpointUnreachable>().is_some());
+        let connected_is_gone = unreachable && rt_status.state == "external";
+        if rt_status.state == "external" && (turn_res.is_ok() || unreachable) {
+            state.runtime.lock().await.note_external_answer(
+                &base_url,
+                unreachable.then(|| CONNECTED_AI_UNREACHABLE.to_string()),
+            );
+        }
         if let Err(error) = &turn_res {
-            let _ = recorder.fail(&error.to_string());
+            let _ = if connected_is_gone {
+                recorder.fail(CONNECTED_AI_UNREACHABLE)
+            } else {
+                recorder.fail(&error.to_string())
+            };
         }
         if let Some(error) = recording_error {
             let _ = recorder.fail(&format!("Could not save part of this reply: {error}"));

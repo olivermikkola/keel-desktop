@@ -236,6 +236,18 @@ export function isFirstRun(storageValue, bootstrap) {
   return !(bootstrap.models || []).some((m) => m.installed && !m.damaged);
 }
 
+/** Dot color for the AI status: a connected server that is gone is not green. */
+export function runtimeDotClass(runtime) {
+  return runtime?.state === "external" && runtime.error ? "error" : runtime?.state || "stopped";
+}
+
+/** What an unfinished reply is called; "partial" only when something is there besides the reason. */
+export function unfinishedReplyNote(msg) {
+  const word = msg.status === "stopped" ? "stopped" : "interrupted";
+  const partial = msg.tool_calls?.length || msg.thinking || String(msg.content || "").trim().includes("\n\n");
+  return `Reply ${word}${partial ? " · partial answer kept" : ""}`;
+}
+
 export function modelLocation(runtime) {
   if (runtime?.state === "running") return "On this computer";
   try {
@@ -301,7 +313,8 @@ export function assistantStatus({ runtime, waking, setup }) {
   if (waking) return { key: "waking", label: "Waking up your AI…" };
   switch (runtime?.state) {
     case "running": return { key: "ready", label: "Ready" };
-    case "external": return { key: "ready", label: "Connected" };
+    case "external":
+      return runtime.error ? { key: "error", label: "Not reachable" } : { key: "ready", label: "Connected" };
     case "error": return { key: "error", label: "Needs attention" };
     default: return { key: "off", label: "Off" };
   }

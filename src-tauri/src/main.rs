@@ -482,9 +482,14 @@ fn main() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<crate::commands::AppState>();
-                    if crate::commands::remember_external_context_size(&state)
+                    // A server that is not running must not look connected.
+                    let gone = crate::commands::external_provider_health(&state)
                         .await
-                        .is_some()
+                        .is_ok_and(|health| !health.reachable);
+                    if gone
+                        || crate::commands::remember_external_context_size(&state)
+                            .await
+                            .is_some()
                     {
                         let _ = handle.emit("keel://runtime-context", ());
                     }
