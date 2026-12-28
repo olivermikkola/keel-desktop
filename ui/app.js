@@ -21,7 +21,7 @@ import {
   voiceSetupHint,
   wavToBase64,
 } from "./voice.js";
-import { assistantStatus, billingNote, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro } from "./onboarding.js";
+import { assistantStatus, billingNote, connectedExternalLocation, externalRunWhereNote, formatMeasuredSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, speedSettingsCopy, answerTimePhrase, modelCheckIntro, runtimeDotClass, unfinishedReplyNote } from "./onboarding.js";
 import { MODES, codeProfileOptions, foundNothing, isConnectorTool, modeForPreset, isRuntimeLive, promptBlockReason, runProgress, toolStepLabel, topbarControls } from "./modes.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import {
@@ -1216,7 +1216,7 @@ function renderSidebar() {
     }
   };
   els.sidebarRuntimeBox.innerHTML = `
-    <span class="status-dot ${status.key === "setup" || status.key === "waking" ? "starting" : rt.state}"></span>
+    <span class="status-dot ${status.key === "setup" || status.key === "waking" ? "starting" : runtimeDotClass(rt)}"></span>
     <div class="sidebar-runtime-meta">
       <div class="sidebar-runtime-name">${escapeHtml(runningLabel)}</div>
       ${status.key === "setup" ? `<div class="sidebar-runtime-bar"><div class="sidebar-runtime-fill active"${fill}></div></div>` : ""}
@@ -1313,7 +1313,7 @@ function renderHeader() {
   if (!b) return;
   const rt = b.runtime;
   const isBusy = appState.waking || appState.busyModelAction === "starting";
-  els.runtimeDot.className = `status-dot ${isBusy ? "starting" : rt.state}`;
+  els.runtimeDot.className = `status-dot ${isBusy ? "starting" : runtimeDotClass(rt)}`;
   const selected = b.models.find(
     (m) => m.id === (rt.active_model_id || b.config.selected_model_id),
   );
@@ -2292,7 +2292,7 @@ function renderMessageHtml(msg) {
     ? `<button class="text-action" data-speak-message="${escapeHtml(msg.id)}">Read aloud</button>`
     : "";
   return `<div class="msg assistant" data-message-id="${escapeHtml(msg.id)}">${thinkingHtml}${toolsHtml}<div class="bubble markdown-body">${renderMarkdown(msg.content)}</div>
-    ${interrupted ? `<span class="reply-status">Reply ${msg.status === "stopped" ? "stopped" : "interrupted"} · partial answer kept</span>` : ""}
+    ${interrupted ? `<span class="reply-status">${unfinishedReplyNote(msg)}</span>` : ""}
     <div class="message-actions"><button class="text-action" data-copy-message="${escapeHtml(msg.id)}">Copy</button>${speakBtn}${continueBtn}${retrySendBtn}${canRetry ? `<button class="text-action" data-retry-message="${escapeHtml(lastUser.id)}" ${disabled}>Try again</button>` : ""}</div></div>`;
 }
 
@@ -3354,9 +3354,11 @@ function renderModelsWorkspace() {
       <p class="muted">Chat, Work, and Code all use the model you pick here.</p>
       <div class="card">
         <div class="row" style="font-size:calc(12px * var(--text-scale));color:var(--accent)">
-          <span class="status-dot ${rt.state}"></span>
+          <span class="status-dot ${runtimeDotClass(rt)}"></span>
           <span>${
-            isRunningExternal
+            isRunningExternal && rt.error
+              ? escapeHtml(rt.error)
+              : isRunningExternal
               ? escapeHtml(serverDataNotice(rt.base_url || b.config.external_base_url || ""))
               : isRunningLocal
                 ? escapeHtml(modelLocation(rt))

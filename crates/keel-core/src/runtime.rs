@@ -288,6 +288,8 @@ pub struct RuntimeManager {
     pub port: u16,
     log_path: Option<PathBuf>,
     last_error: Option<String>,
+    /// Why the connected server did not answer last time, until it does.
+    external_error: Option<String>,
     last_error_details: Option<String>,
     loaded: Option<LoadedLaunch>,
 }
@@ -311,6 +313,7 @@ impl RuntimeManager {
             port,
             log_path: None,
             last_error: None,
+            external_error: None,
             last_error_details: None,
             loaded: None,
         }
@@ -323,7 +326,16 @@ impl RuntimeManager {
         self.active_model_path = None;
         self.active_context_size = None;
         self.external_backend = None;
+        self.external_error = None;
         self.loaded = None;
+    }
+
+    /// Remembers whether the connected server answered, so the status does not
+    /// keep saying "Connected" after it is gone. Ignored for any other address.
+    pub fn note_external_answer(&mut self, base_url: &str, error: Option<String>) {
+        if self.child.is_none() && self.base_url == base_url.trim_end_matches('/') {
+            self.external_error = error;
+        }
     }
 
     /// Records the detected external server backend (for example `"fastflowlm"`).
@@ -650,7 +662,11 @@ impl RuntimeManager {
             },
             llama_server_bin: self.llama_server_bin.clone(),
             managed_pid: self.child.as_ref().and_then(|c| c.id()),
-            error: self.last_error.clone(),
+            error: if state == "external" {
+                self.external_error.clone()
+            } else {
+                self.last_error.clone()
+            },
             error_details: self.last_error_details.clone(),
         }
     }
@@ -1371,6 +1387,24 @@ mod tests {
                 "GET /props?model=Bonsai+27B&autoload=false HTTP/1.1"
             ]
         );
+    }
+
+    #[test]
+    fn a_connected_server_that_is_gone_is_not_reported_as_fine() {
+        let mut runtime = RuntimeManager::default();
+        runtime.set_external_url("http://127.0.0.1:9/v1/", Some("remote".into()));
+        assert_eq!(runtime.status().error, None);
+        runtime.note_external_answer("http://127.0.0.1:9/v1", Some("gone".into()));
+        assert_eq!(runtime.status().state, "external");
+        assert_eq!(runtime.status().error.as_deref(), Some("gone"));
+        // A late answer about another address changes nothing.
+        runtime.note_external_answer("http://127.0.0.1:8/v1", None);
+        assert!(runtime.status().error.is_some());
+        runtime.note_external_answer("http://127.0.0.1:9/v1", None);
+        assert_eq!(runtime.status().error, None);
+        runtime.note_external_answer("http://127.0.0.1:9/v1", Some("gone".into()));
+        runtime.set_external_url("http://127.0.0.1:8/v1", Some("other".into()));
+        assert_eq!(runtime.status().error, None);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantStatus, billingNote, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatMeasuredSpeed, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, stepStates } from "../onboarding.js";
+import { assistantStatus, billingNote, connectedExternalLocation, createProgressTracker, externalRunWhereNote, formatEta, formatMeasuredSpeed, formatSpeed, friendlyRuntimeError, friendlySetupError, isFirstRun, isRemoteModelServer, modelLocation, modelTierLabel, modelToWake, serverDataNotice, setupChoiceFor, speedSettingsCopy, answerTimePhrase, modelCheckIntro, runtimeDotClass, stepStates, unfinishedReplyNote } from "../onboarding.js";
 
 const MB = 1024 * 1024;
 
@@ -90,6 +90,20 @@ test("the status label is one plain word or phrase", () => {
   assert.equal(assistantStatus({ runtime: { state: "error" } }).label, "Needs attention");
   assert.equal(assistantStatus({ runtime: { state: "stopped" }, waking: true }).label, "Waking up your AI…");
   assert.equal(assistantStatus({ runtime: { state: "stopped" }, setup: { busy: true, fraction: 0.426 } }).label, "Setting up… 43%");
+});
+
+test("a connected server that is gone is not shown as connected", () => {
+  const gone = { state: "external", error: "Couldn't reach your connected AI app." };
+  assert.deepEqual(assistantStatus({ runtime: gone }), { key: "error", label: "Not reachable" });
+  assert.equal(runtimeDotClass(gone), "error");
+  assert.equal(runtimeDotClass({ state: "external", error: null }), "external");
+  assert.equal(runtimeDotClass({ state: "running" }), "running");
+});
+
+test("a reply with only the reason does not claim a partial answer", () => {
+  assert.equal(unfinishedReplyNote({ status: "failed", content: "Couldn't reach it." }), "Reply interrupted");
+  assert.equal(unfinishedReplyNote({ status: "failed", content: "Half an answer\n\nCouldn't reach it." }), "Reply interrupted · partial answer kept");
+  assert.equal(unfinishedReplyNote({ status: "stopped", content: "Stopped.", tool_calls: [{}] }), "Reply stopped · partial answer kept");
 });
 
 test("a missing system library shows the exact fix command, not generic advice", () => {

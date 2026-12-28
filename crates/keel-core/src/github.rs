@@ -50,11 +50,11 @@ pub fn tool_schemas() -> Vec<Value> {
         ),
         tool(
             "github_list",
-            "List open pull requests, open issues, or failed automatic checks (Actions runs). Leave out `repo` to look through all recently changed repositories at once.",
+            "List what is on GitHub. For a digest or \"what happened\", use kind `activity` with `days`: it shows everything opened, merged, closed or changed in that time. The other kinds show only what is still open, or failed automatic checks (Actions runs). Leave out `repo` to look through all recently changed repositories at once.",
             json!({
-                "kind": { "type": "string", "enum": ["pull_requests", "issues", "failed_runs"] },
+                "kind": { "type": "string", "enum": ["activity", "pull_requests", "issues", "failed_runs"] },
                 "repo": repo,
-                "days": { "type": "integer", "description": "Only what changed in this many days (default 30)" }
+                "days": { "type": "integer", "description": "Only what changed in this many days (default 1 for activity, otherwise 30)" }
             }),
             json!(["kind"]),
         ),
@@ -185,7 +185,8 @@ impl GitHub {
             "github_repos" => self.list_repos().await,
             "github_list" => {
                 let kind = args.get("kind").and_then(Value::as_str).unwrap_or_default();
-                let days = args.get("days").and_then(Value::as_u64).unwrap_or(30);
+                let usual = if kind == "activity" { 1 } else { 30 };
+                let days = args.get("days").and_then(Value::as_u64).unwrap_or(usual);
                 self.list(kind, repo, days.clamp(1, 365)).await
             }
             "github_read" => {
@@ -226,9 +227,18 @@ impl GitHub {
     }
 
     async fn list(&self, kind: &str, repo: Option<&str>, days: u64) -> Result<String> {
-        if !["pull_requests", "issues", "failed_runs"].contains(&kind) {
-            bail!("`kind` must be pull_requests, issues or failed_runs");
-        }
+        // Said above the rows, so a list of open work is not read as "all that happened".
+        let heading = match kind {
+            "activity" => "Everything opened, merged, closed or changed",
+            "pull_requests" => "Only pull requests that are still open, changed",
+            "issues" => "Only issues that are still open, changed",
+            "failed_runs" => "Failed automatic checks",
+            _ => bail!("`kind` must be activity, pull_requests, issues or failed_runs"),
+        };
+        let heading = format!(
+            "{heading} in the last {days} {}:",
+            if days == 1 { "day" } else { "days" }
+        );
         let since = (chrono::Utc::now() - chrono::Duration::days(days as i64))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
@@ -240,6 +250,11 @@ impl GitHub {
                 .iter()
                 .filter(|repo| match kind {
                     "failed_runs" => text(repo, "pushed_at") >= since.as_str(),
+                    // Finished work leaves nothing open, but the merge is a push.
+                    "activity" => {
+                        text(repo, "pushed_at") >= since.as_str()
+                            || repo["open_issues_count"].as_u64() != Some(0)
+                    }
                     _ => repo["open_issues_count"].as_u64() != Some(0),
                 })
                 .map(|repo| text(repo, "full_name").to_string())
@@ -259,10 +274,13 @@ impl GitHub {
                     .await?
             } else {
                 let query = [
-                    ("state", "open".to_string()),
+                    (
+                        "state",
+                        if kind == "activity" { "all" } else { "open" }.to_string(),
+                    ),
                     ("sort", "updated".into()),
                     ("since", since.clone()),
-                    ("per_page", "50".into()),
+                    ("per_page", "100".into()),
                 ];
                 self.get(&format!("/repos/{name}/issues"), &query).await?
             };
@@ -281,6 +299,20 @@ impl GitHub {
                         day(text(item, "created_at"))
                     );
                     rows.push((text(item, "created_at").to_string(), row));
+                } else if kind == "activity" {
+                    let what = if item.get("pull_request").is_some() {
+                        "pull request"
+                    } else {
+                        "issue"
+                    };
+                    let row = format!(
+                        "- {name} #{} · {what} {} · {} · by {}",
+                        item["number"],
+                        happened(item, &since),
+                        one_line(text(item, "title"), 100),
+                        text(&item["user"], "login"),
+                    );
+                    rows.push((text(item, "updated_at").to_string(), row));
                 } else if item.get("pull_request").is_some() == (kind == "pull_requests") {
                     let draft = if item["draft"] == true {
                         " · draft"
@@ -305,7 +337,7 @@ impl GitHub {
         rows.sort_by(|a, b| b.0.cmp(&a.0));
         let found = rows.len();
         let shown = rows.into_iter().take(MAX_ROWS).map(|row| row.1).collect();
-        let mut out = rows_or(shown, &format!("Nothing found in the last {days} days."));
+        let mut out = format!("{heading}\n{}", rows_or(shown, "Nothing found."));
         if found > MAX_ROWS {
             out.push_str(&format!("\n\nThe newest {MAX_ROWS} of {found}."));
         }
@@ -403,6 +435,29 @@ impl GitHub {
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// What happened to an issue or pull request since `since`, with its day.
+fn happened(item: &Value, since: &str) -> String {
+    let merged = item
+        .get("pull_request")
+        .map(|pull| text(pull, "merged_at"))
+        .unwrap_or_default();
+    for (word, time) in [
+        ("merged", merged),
+        ("closed", text(item, "closed_at")),
+        ("opened", text(item, "created_at")),
+    ] {
+        if time >= since {
+            return format!("{word} {}", day(time));
+        }
+    }
+    let state = if merged.is_empty() {
+        text(item, "state")
+    } else {
+        "merged earlier"
+    };
+    format!("({state}) changed {}", day(text(item, "updated_at")))
 }
 
 fn day(timestamp: &str) -> &str {
@@ -517,14 +572,14 @@ mod tests {
         let list = |kind: &str| json!({ "kind": kind });
         assert_eq!(
             github.run_tool("github_list", &list("pull_requests")).await.unwrap(),
-            "- me/app #8 · Fix crash · by me · draft · 0 comments · updated 2026-12-23\n\nThe key does not reach: me/locked"
+            "Only pull requests that are still open, changed in the last 30 days:\n- me/app #8 · Fix crash · by me · draft · 0 comments · updated 2026-12-23\n\nThe key does not reach: me/locked"
         );
         let issues = github
             .run_tool("github_list", &list("issues"))
             .await
             .unwrap();
         assert!(
-            issues.starts_with("- me/app #7 · Crash at start · by ann · 2 comments"),
+            issues.contains("\n- me/app #7 · Crash at start · by ann · 2 comments"),
             "{issues}"
         );
         // The key reaches no Actions page here: that is not the same as "nothing failed".
@@ -538,6 +593,51 @@ mod tests {
             !seen.iter().any(|line| line.contains("quiet/issues")),
             "{seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn activity_shows_merged_and_closed_work_also_where_nothing_is_open() {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let today = &now[..10];
+        let old = "2020-01-01T00:00:00Z";
+        let item = |number: u64, title: &str, created: &str, closed: Option<&str>| json!({ "number": number, "title": title, "state": if closed.is_some() { "closed" } else { "open" }, "user": { "login": "me" }, "created_at": created, "closed_at": closed, "updated_at": now });
+        let pull = |mut item: Value, merged: Option<&str>| {
+            item["pull_request"] = json!({ "merged_at": merged });
+            item
+        };
+        let (github, seen) = stand_in(vec![
+            repos(),
+            ("/repos/me/app/issues", 200, json!([])),
+            (
+                "/repos/me/quiet/issues",
+                200,
+                json!([
+                    pull(item(1, "Shipped", &now, Some(&now)), Some(&now)),
+                    pull(item(2, "Dropped", old, Some(&now)), None),
+                    item(3, "New bug", &now, None),
+                    item(4, "Old talk", old, None),
+                    pull(item(5, "Long done", old, Some(old)), Some(old)),
+                ]),
+            ),
+        ])
+        .await;
+        let args = json!({ "kind": "activity" });
+        let text = github.run_tool("github_list", &args).await.unwrap();
+        for part in [
+            "Everything opened, merged, closed or changed in the last 1 day:".to_string(),
+            format!("- me/quiet #1 · pull request merged {today} · Shipped · by me"),
+            format!("- me/quiet #2 · pull request closed {today} · Dropped"),
+            format!("- me/quiet #3 · issue opened {today} · New bug"),
+            format!("- me/quiet #4 · issue (open) changed {today} · Old talk"),
+            format!("- me/quiet #5 · pull request (merged earlier) changed {today}"),
+        ] {
+            assert!(text.contains(&part), "{part} missing from {text}");
+        }
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("quiet/issues?state=all")));
     }
 
     #[tokio::test]
