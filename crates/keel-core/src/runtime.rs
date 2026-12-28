@@ -300,7 +300,6 @@ impl Default for RuntimeManager {
 
 impl RuntimeManager {
     pub fn new(port: u16) -> Self {
-        let llama_server_bin = find_llama_server(None).map(|p| p.to_string_lossy().to_string());
         Self {
             child: None,
             base_url: format!("http://127.0.0.1:{port}/v1"),
@@ -308,7 +307,7 @@ impl RuntimeManager {
             active_model_path: None,
             active_context_size: None,
             external_backend: None,
-            llama_server_bin,
+            llama_server_bin: None,
             port,
             log_path: None,
             last_error: None,
@@ -418,7 +417,11 @@ impl RuntimeManager {
         if !launch.model_path.is_file() {
             bail!("This model isn't downloaded yet. Download it in Models first.");
         }
-        let bin = find_llama_server(launch.custom_bin).context(
+        let chosen = launch
+            .custom_bin
+            .map(|bin| PathBuf::from(bin.trim()))
+            .filter(|bin| bin.is_file());
+        let bin = chosen.or_else(unmanaged_engine).context(
             "Keel's built-in AI engine isn't installed yet. Open Models and click Set it up for me.",
         )?;
         let mmproj_owned = mmproj_path.map(|p| p.to_string_lossy().into_owned());
@@ -659,39 +662,22 @@ impl Drop for RuntimeManager {
     }
 }
 
-/// Locates `llama-server` from an explicit setting, PATH, or common local build folders.
-pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
-        let pb = PathBuf::from(p.trim());
-        if pb.is_file() {
-            return Some(pb);
-        }
+/// An engine installed outside Keel, only for systems Keel has no build for.
+/// Everywhere else Keel runs its own pinned engine or the one chosen in
+/// Settings, so two computers with the same Keel version behave the same.
+pub fn unmanaged_engine() -> Option<PathBuf> {
+    if crate::setup::has_own_engine() {
+        return None;
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        let bin_name = if cfg!(target_os = "windows") {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(bin_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let common = [
-            home.join(".local/bin/llama-server"),
-            home.join("Projects/llama.cpp/build/bin/llama-server"),
-        ];
-        for cand in common {
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    let bin_name = if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(bin_name))
+        .find(|bin| bin.is_file() && check_runner_starts(bin).is_ok())
 }
 
 /// Detailed result from probing an OpenAI-compatible `/v1/models` endpoint.
@@ -1445,25 +1431,6 @@ fn apply_tokio_runner_env(cmd: &mut Command, bin: &Path) {
     let _ = (cmd, bin);
 }
 
-/// Parses the `llama-server --version` build number (e.g. `(build 12772, ...)`).
-pub fn runner_build_number(bin: &Path) -> Option<u64> {
-    let mut cmd = crate::appimage::std_command(bin);
-    apply_std_runner_env(&mut cmd, bin);
-    let output = cmd.arg("--version").stdin(Stdio::null()).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let idx = text.find("(build ")?;
-    let rest = &text[idx + 7..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
 /// Starts the model runner once with `--version` to prove it can load on this
 /// computer. A Linux build can fail here when the system lacks a shared
 /// library it was linked against (current Fedora ships OpenSSL 4, while the
@@ -1931,42 +1898,21 @@ fn resolve_headless_engine(
         machine.graphics_chip(),
         crate::setup::installed_graphics_runtime(data_dir).is_some(),
     );
+    let starts = |bin: &PathBuf| check_runner_starts(bin).is_ok();
+    // This never downloads. Right after an update the new engine may not be
+    // here yet, so Keel's previous one keeps phone messages and jobs running.
     if want_graphics {
-        let external_graphics = find_llama_server(None).filter(|p| {
-            crate::hardware::graphics_library_present(p) && check_runner_starts(p).is_ok()
-        });
-        if let Some(installed) = crate::setup::installed_graphics_runtime(data_dir)
-            .filter(|p| check_runner_starts(p).is_ok())
-        {
-            if let Some(ref ext) = external_graphics {
-                if runner_build_number(ext).unwrap_or(0)
-                    > runner_build_number(&installed).unwrap_or(0)
-                {
-                    return Some(ext.clone());
-                }
-            }
-            return Some(installed);
-        }
-        if let Some(ext) = external_graphics
-            .or_else(|| crate::hardware::graphics_binary(None))
-            .filter(|p| check_runner_starts(p).is_ok())
-        {
-            return Some(ext);
+        let graphics = crate::setup::installed_graphics_runtime(data_dir)
+            .filter(starts)
+            .or_else(|| crate::setup::previous_runtime(data_dir, true).filter(starts));
+        if graphics.is_some() {
+            return graphics;
         }
     }
-    let external_cpu = find_llama_server(None).filter(|p| check_runner_starts(p).is_ok());
-    if let Some(installed) =
-        crate::setup::installed_runtime(data_dir).filter(|p| check_runner_starts(p).is_ok())
-    {
-        if let Some(ref ext) = external_cpu {
-            if runner_build_number(ext).unwrap_or(0) > runner_build_number(&installed).unwrap_or(0)
-            {
-                return Some(ext.clone());
-            }
-        }
-        return Some(installed);
-    }
-    external_cpu
+    crate::setup::installed_runtime(data_dir)
+        .filter(starts)
+        .or_else(|| crate::setup::previous_runtime(data_dir, false).filter(starts))
+        .or_else(unmanaged_engine)
 }
 
 /// Builds an on-demand model starter for headless `keel-desktop-cli host` so

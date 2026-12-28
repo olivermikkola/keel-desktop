@@ -210,6 +210,39 @@ pub fn installed_runtime(data: &Path) -> Option<PathBuf> {
     locate_server(&data.join("runtime").join(catalog().version), 4)
 }
 
+/// True when Keel has a pinned engine for this kind of computer.
+pub fn has_own_engine() -> bool {
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    catalog().assets.contains_key(&platform)
+}
+
+/// The newest engine Keel installed before the pinned one. It is still here
+/// after an update until the new engine is downloaded, for example offline.
+pub fn previous_runtime(data: &Path, graphics: bool) -> Option<PathBuf> {
+    let current = catalog().version;
+    let mut older: Vec<(u64, PathBuf)> = std::fs::read_dir(data.join("runtime"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name.strip_suffix("-vulkan");
+            if version.is_some() != graphics {
+                return None;
+            }
+            let version = version.unwrap_or(&name);
+            if version == current {
+                return None;
+            }
+            Some((version.strip_prefix('b')?.parse().ok()?, entry.path()))
+        })
+        .collect();
+    older.sort_by_key(|(build, _)| std::cmp::Reverse(*build));
+    older
+        .into_iter()
+        .filter_map(|(_, folder)| locate_server(&folder, 4))
+        .find(|bin| !graphics || crate::hardware::graphics_library_present(bin))
+}
+
 /// Graphics build from the same pinned release, kept beside the CPU package.
 /// Absent on platforms that do not have a checksummed graphics package yet.
 pub fn graphics_runtime_asset() -> Option<RuntimeAsset> {
@@ -616,6 +649,34 @@ mod tests {
         assert!(explicit_user_engine(&dir, Some("   ")).is_none());
         assert!(explicit_user_engine(&dir, dir.join("missing").to_str()).is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previous_runtime_is_the_newest_older_engine_of_the_same_kind() {
+        let dir = std::env::temp_dir().join(format!("keel-previous-{}", uuid::Uuid::new_v4()));
+        let name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        assert!(previous_runtime(&dir, false).is_none());
+        let current = catalog().version;
+        for folder in [
+            "b9999",
+            "b12835",
+            "b12900-vulkan",
+            "bnotes",
+            current.as_str(),
+        ] {
+            let folder = dir.join("runtime").join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(name), b"engine").unwrap();
+        }
+        let expected = dir.join("runtime").join("b12835").join(name);
+        assert_eq!(previous_runtime(&dir, false), Some(expected));
+        // Without its graphics library the folder is not a graphics engine.
+        assert!(previous_runtime(&dir, true).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

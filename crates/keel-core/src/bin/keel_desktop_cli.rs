@@ -11,7 +11,7 @@ use keel_core::mobile_host::{
     render_qr_terminal, start_mobile_host, EndpointOverride, DEFAULT_MOBILE_HOST_PORT,
 };
 use keel_core::models::default_catalog;
-use keel_core::runtime::{find_llama_server, RuntimeManager};
+use keel_core::runtime::{unmanaged_engine, RuntimeManager};
 use keel_core::sessions::{default_config_dir, default_data_dir, load_config};
 use std::collections::HashSet;
 use std::io::Write;
@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
             keel_core::setup::explicit_user_engine(&data_dir, cfg.llama_server_path.as_deref())
                 .or_else(|| keel_core::setup::installed_graphics_runtime(&data_dir))
                 .or_else(|| keel_core::setup::installed_runtime(&data_dir))
-                .or_else(|| find_llama_server(None));
+                .or_else(unmanaged_engine);
         println!("Keel Desktop Core v{}", keel_core::version());
         println!(
             "llama-server: {}",
