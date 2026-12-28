@@ -30,8 +30,7 @@ use keel_core::models::{
 };
 use keel_core::picture_setup::{self, pictures};
 use keel_core::runtime::{
-    check_runner_starts, find_llama_server, runner_build_number, ModelLaunch, RuntimeManager,
-    RuntimeStatus,
+    check_runner_starts, unmanaged_engine, ModelLaunch, RuntimeManager, RuntimeStatus,
 };
 use keel_core::sessions::{
     delete_session, list_sessions, load_session, save_config, save_session, ChatSession,
@@ -621,32 +620,22 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
         }
     }
 
-    let found_external = find_llama_server(None).filter(|p| check_runner_starts(p).is_ok());
     if let Some(installed) = keel_core::setup::installed_runtime(&state.data_dir) {
         match check_runner_starts(&installed) {
             Ok(()) => {
-                let chosen = match found_external {
-                    Some(ref ext)
-                        if runner_build_number(ext).unwrap_or(0)
-                            > runner_build_number(&installed).unwrap_or(0) =>
-                    {
-                        ext.clone()
-                    }
-                    _ => installed,
-                };
                 clear_managed_llama_path(state).await;
-                return Ok(chosen);
+                return Ok(installed);
             }
             Err(error) => {
                 let msg = error.to_string();
-                if msg.contains("needs a system library") && found_external.is_none() {
+                if msg.contains("needs a system library") {
                     return Err(msg);
                 }
             }
         }
     }
 
-    if let Some(found) = found_external {
+    if let Some(found) = unmanaged_engine() {
         clear_managed_llama_path(state).await;
         return Ok(found);
     }
@@ -660,11 +649,21 @@ async fn resolve_or_install_engine(app: &AppHandle, state: &AppState) -> Result<
                 return Ok(installed);
             }
         }
-        let installed = keel_core::setup::install_runtime(&state.data_dir, |prog| {
+        let installed = match keel_core::setup::install_runtime(&state.data_dir, |prog| {
             let _ = app.emit("keel://download-progress", prog);
         })
         .await
-        .map_err(|e| e.to_string())?;
+        {
+            Ok(installed) => installed,
+            // Offline right after an update: Keel's previous engine still works.
+            Err(error) => [true, false]
+                .into_iter()
+                .filter_map(|graphics| {
+                    keel_core::setup::previous_runtime(&state.data_dir, graphics)
+                })
+                .find(|bin| check_runner_starts(bin).is_ok())
+                .ok_or_else(|| error.to_string())?,
+        };
         clear_managed_llama_path(state).await;
         return Ok(installed);
     }
@@ -743,16 +742,8 @@ async fn prepare_graphics_engine(app: &AppHandle, state: &AppState) -> Result<Pa
             return Ok(path.clone());
         }
     }
-    let found_external = find_llama_server(None).filter(|p| {
-        keel_core::hardware::graphics_library_present(p) && check_runner_starts(p).is_ok()
-    });
     if let Some(path) = keel_core::setup::installed_graphics_runtime(&state.data_dir) {
         if check_runner_starts(&path).is_ok() {
-            if let Some(ref ext) = found_external {
-                if runner_build_number(ext).unwrap_or(0) > runner_build_number(&path).unwrap_or(0) {
-                    return Ok(ext.clone());
-                }
-            }
             clear_managed_llama_path(state).await;
             return Ok(path);
         }
