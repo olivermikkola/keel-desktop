@@ -302,6 +302,10 @@ pub struct EndpointUnreachable {
     pub is_loopback: bool,
 }
 
+/// For a server the user connected. It can run on this computer too, so its
+/// address alone does not tell it apart from Keel's own engine.
+pub const CONNECTED_AI_UNREACHABLE: &str = "Couldn't reach your connected AI app. Make sure it is running, or switch back to Keel's built-in AI in Models.";
+
 impl std::fmt::Display for EndpointUnreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_loopback {
