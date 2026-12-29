@@ -44,6 +44,7 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/olivermi
 - **Other Linux:** `.AppImage` (needs FUSE 2: `fuse-libs` on Fedora, `libfuse2` on Ubuntu). If the model engine is missing a system library, Keel tells you which one and the command that installs it.
 - **Windows:** `.exe` (NSIS setup) or `.msi`
 - **In-app updates (`v0.7.1+`):** Once installed on macOS, Windows, or Linux AppImage, Keel checks for signed releases in the background (and under **Settings → App updates**) and lets you **Update & restart** right inside the app. From `v0.8.4`, `.deb` and `.rpm` installs do the same: Keel downloads the signed package, checks it, and asks for your computer's password to install it.
+- **From a terminal:** `keel update` ([Keel Code](https://github.com/olivermikkola/keel-code)) updates Keel Desktop too, once this version has been opened. `keel-desktop --update` does only Desktop, and `--check` only looks.
 
 ### From source on Linux
 

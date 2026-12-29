@@ -5,6 +5,7 @@ use keel_core::updates::{
     InstallMethod, RELEASES_PAGE_URL,
 };
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -144,12 +145,11 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
 
 /// The updater public key from `tauri.conf.json`, so package downloads are
 /// checked against the same signature as in-place updates.
-fn updater_pubkey(app: &AppHandle) -> Result<String, String> {
-    let plugins = &app.config().plugins.0;
-    plugins
-        .get("updater")
-        .and_then(|u| u.get("pubkey"))
-        .and_then(|k| k.as_str())
+fn updater_pubkey() -> Result<String, String> {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).map_err(|e| e.to_string())?;
+    config["plugins"]["updater"]["pubkey"]
+        .as_str()
         .map(str::to_string)
         .ok_or_else(|| "Updater public key is missing from the app config.".to_string())
 }
@@ -182,6 +182,33 @@ async fn install_linux_package_update(
     state: State<'_, AppState>,
     method: InstallMethod,
 ) -> Result<(), String> {
+    let relaunch = running_executable().unwrap_or_else(|| "/usr/bin/keel-desktop".into());
+    install_linux_package(&state.data_dir, method, |progress| {
+        let _ = app.emit("keel://app-update-progress", progress);
+    })
+    .await?;
+
+    // Stop the local model, then start the new version once this one has exited.
+    state.runtime.lock().await.stop().await;
+    let _ = keel_core::appimage::std_command("/bin/sh")
+        .arg("-c")
+        .arg("sleep 2; exec \"$0\"")
+        .arg(&relaunch)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    app.exit(0);
+    Ok(())
+}
+
+/// Downloads the newest `.deb` or `.rpm`, checks its signature and installs it.
+/// Returns the installed version.
+async fn install_linux_package(
+    data_dir: &Path,
+    method: InstallMethod,
+    progress: impl Fn(AppUpdateProgress),
+) -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let info = fetch_github_latest_release(current)
         .await
@@ -201,7 +228,7 @@ async fn install_linux_package_update(
             std::env::consts::ARCH
         )
     })?;
-    let pubkey = updater_pubkey(&app)?;
+    let pubkey = updater_pubkey()?;
 
     let client = reqwest::Client::builder()
         .user_agent(format!("keel-desktop/{current}"))
@@ -249,42 +276,41 @@ async fn install_linux_package_update(
             );
         }
         data.extend_from_slice(&chunk);
-        let _ = app.emit(
-            "keel://app-update-progress",
-            AppUpdateProgress {
-                downloaded_bytes: data.len() as u64,
-                total_bytes: total,
-                done: false,
-                needs_password: false,
-            },
-        );
+        progress(AppUpdateProgress {
+            downloaded_bytes: data.len() as u64,
+            total_bytes: total,
+            done: false,
+            needs_password: false,
+        });
     }
     verify_release_signature(&pubkey, &sig, &data)?;
 
-    let dir = state.data_dir.join("updates");
+    let dir = data_dir.join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&asset);
     std::fs::write(&path, &data).map_err(|e| e.to_string())?;
-    let _ = app.emit(
-        "keel://app-update-progress",
-        AppUpdateProgress {
-            downloaded_bytes: data.len() as u64,
-            total_bytes: Some(data.len() as u64),
-            done: true,
-            needs_password: true,
-        },
-    );
+    progress(AppUpdateProgress {
+        downloaded_bytes: data.len() as u64,
+        total_bytes: Some(data.len() as u64),
+        done: true,
+        needs_password: true,
+    });
 
-    let relaunch = running_executable().unwrap_or_else(|| "/usr/bin/keel-desktop".into());
     let installer: &[&str] = match method {
         InstallMethod::Deb => &["apt-get", "install", "-y"],
         _ if std::path::Path::new("/usr/bin/dnf").exists() => &["dnf", "install", "-y"],
         _ => &["rpm", "-U"],
     };
     // Root installs a private copy, and only if it is still the verified file.
-    let args = keel_core::updates::verified_install_args(&path, &data, installer);
+    let mut args = keel_core::updates::verified_install_args(&path, &data, installer);
+    // Root (`sudo keel update`) needs no password box, and may not have pkexec.
+    let program = if running_as_root() {
+        args.remove(0)
+    } else {
+        "pkexec".to_string()
+    };
     let out = tokio::task::spawn_blocking(move || {
-        keel_core::appimage::std_command("pkexec")
+        keel_core::appimage::std_command(program)
             .args(&args)
             .output()
     })
@@ -315,19 +341,120 @@ async fn install_linux_package_update(
             return Err(format!("The update couldn't be installed: {last}"));
         }
     }
+    Ok(version)
+}
 
-    // Stop the local model, then start the new version once this one has exited.
-    state.runtime.lock().await.stop().await;
-    let _ = keel_core::appimage::std_command("/bin/sh")
-        .arg("-c")
-        .arg("sleep 2; exec \"$0\"")
-        .arg(&relaunch)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    app.exit(0);
-    Ok(())
+fn running_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Tells `keel update` which program to run with `--update`. Its presence also
+/// says that this version understands the flag: older ones open a window.
+pub fn record_install(data_dir: &Path) {
+    if install_method_on_this_host() == InstallMethod::Manual {
+        return;
+    }
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    if let Some(program) = appimage.or_else(running_executable) {
+        let info = serde_json::json!({
+            "program": program,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let _ = std::fs::create_dir_all(data_dir);
+        if let Err(e) = std::fs::write(data_dir.join("install.json"), info.to_string()) {
+            eprintln!("Could not record where Keel Desktop is installed: {e}");
+        }
+    }
+}
+
+/// `keel-desktop --update [--check]`: update from a terminal, without a window.
+/// `keel update` runs this. Returns the exit code.
+pub fn run_from_terminal(data_dir: &Path, check: bool) -> i32 {
+    match tauri::async_runtime::block_on(update_from_terminal(data_dir, check)) {
+        Ok(message) => {
+            println!("{message}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Keel Desktop: {e}");
+            1
+        }
+    }
+}
+
+async fn update_from_terminal(data_dir: &Path, check: bool) -> Result<String, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let info = fetch_github_latest_release(current)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let latest = match (info.available, info.version) {
+        (true, Some(v)) => v,
+        _ => return Ok(format!("Keel Desktop {current} is up to date.")),
+    };
+    if check {
+        return Ok(format!(
+            "Keel Desktop {latest} is available (you have {current})."
+        ));
+    }
+    let method = install_method_on_this_host();
+    if method != InstallMethod::Manual {
+        println!("Downloading Keel Desktop {latest}...");
+    }
+    let installed = match method {
+        InstallMethod::Deb | InstallMethod::Rpm => {
+            install_linux_package(data_dir, method, |p| {
+                if p.needs_password && !running_as_root() {
+                    println!("Your computer asks for your password to install it.");
+                }
+            })
+            .await?
+        }
+        InstallMethod::InPlace => install_in_place_from_terminal().await?,
+        InstallMethod::Manual => {
+            return Err(format!(
+                "this copy wasn't installed from a package, so it can't update itself. Download {latest} from {RELEASES_PAGE_URL}"
+            ))
+        }
+    };
+    Ok(format!(
+        "Updated Keel Desktop to {installed}. If it is open, quit and open it again."
+    ))
+}
+
+/// Tauri's updater needs an app, so this builds one that has no window.
+async fn install_in_place_from_terminal() -> Result<String, String> {
+    if cfg!(target_os = "linux")
+        && ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+    {
+        return Err("the AppImage can only be updated from a desktop session".to_string());
+    }
+    let mut context = crate::app_context();
+    context.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .build(context)
+        .map_err(|e| e.to_string())?;
+    let update = app
+        .handle()
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("could not check for updates: {e}"))?
+        .ok_or("no update is published for this computer")?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| format!("the update could not be installed: {e}"))?;
+    Ok(update.version)
 }
 
 #[cfg(test)]
@@ -336,6 +463,11 @@ mod tests {
 
     // Updater public key from tauri.conf.json.
     const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2QkY0OEI4MzBGRTlCRDcKUldUWG0vNHd1RWkvOWtSWFlUemVvb0xOV3J0R3MrRG5ZZjl3c2M2MlNibW1hVjhaNi9JQ3NxTzYK";
+
+    #[test]
+    fn reads_the_public_key_from_the_app_config() {
+        assert_eq!(super::updater_pubkey().unwrap(), PUBKEY);
+    }
 
     #[test]
     fn rejects_garbage_signature() {
