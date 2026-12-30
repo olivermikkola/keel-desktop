@@ -214,6 +214,11 @@ fn resolve_startup_workspace(args: &[String]) -> Option<String> {
     }
 }
 
+/// One place, because the macro embeds the whole interface each time.
+pub(crate) fn app_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 fn main() {
     // AppImage launchers export their own library paths; undo that before any
     // child process (ffmpeg, git, MCP servers) inherits them.
@@ -227,6 +232,11 @@ fn main() {
             keel_core::models::default_catalog().len()
         );
         return;
+    }
+
+    if cli_args.iter().any(|a| a == "--update") {
+        let check = cli_args.iter().any(|a| a == "--check");
+        std::process::exit(updater::run_from_terminal(&default_data_dir(), check));
     }
 
     // A first-login screen outside the app shows what one-click setup would
@@ -268,6 +278,9 @@ fn main() {
         .as_ref()
         .map(|p| p.join("data"))
         .unwrap_or_else(default_data_dir);
+    if !ui_smoke {
+        updater::record_install(&data_dir);
+    }
     let mut cfg = load_config(&config_dir);
     let keel_cli_available = keel_core::harnesses::detect_harnesses()
         .iter()
@@ -703,7 +716,7 @@ fn main() {
             commands::delete_host_schedule,
             commands::trigger_host_schedule,
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("failed to build Keel Desktop");
 
     app.run(move |_handle, event| {
