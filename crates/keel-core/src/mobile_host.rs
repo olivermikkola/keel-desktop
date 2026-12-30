@@ -50,7 +50,10 @@ use crate::sessions::{
     UiMessage,
 };
 use crate::thread_folder;
-use crate::tools::{apply_staged_edit, StagedEdit, StagedEditStatus};
+use crate::tools::{
+    apply_staged_edit, apply_waiting_edits, undo_applied_edit, AppliedEdits, StagedEdit,
+    StagedEditStatus,
+};
 use crate::watched_folder::{compute_watch_hash, OwnWork, WatchedFiles, WatchedState};
 
 pub const DEFAULT_MOBILE_HOST_PORT: u16 = 11488;
@@ -129,7 +132,15 @@ pub struct HostInfoResponse {
     pub active_turns: usize,
     pub pending_approvals: usize,
     pub schedule_count: usize,
+    /// What this host can do beyond protocol 1, so a phone offers only that.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
+
+/// A phone may undo an applied change.
+const FEATURE_UNDO_EDIT: &str = "undo_edit";
+/// A phone may apply several reviewed changes in one request.
+const FEATURE_APPLY_EDITS: &str = "apply_edits";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostThreadSummary {
@@ -1396,6 +1407,9 @@ impl MobileHostRuntime {
             active_turns,
             pending_approvals,
             schedule_count,
+            features: [FEATURE_UNDO_EDIT, FEATURE_APPLY_EDITS]
+                .map(str::to_string)
+                .to_vec(),
         }
     }
 
@@ -2369,14 +2383,12 @@ impl MobileHostRuntime {
         Ok(())
     }
 
-    pub async fn resolve_staged_edit(
-        &self,
+    /// Changes can be resolved only between turns: a running turn saves its
+    /// changes in the same file.
+    fn ensure_edits_are_free(
+        turns: &HashMap<String, ThreadRunState>,
         thread_id: &str,
-        edit_id: &str,
-        action: &str,
-    ) -> Result<StagedEditStatus> {
-        // A running turn saves its changes in the same file.
-        let turns = self.lock_turns();
+    ) -> Result<()> {
         if let Some(state) = turns.get(thread_id) {
             if state.held {
                 bail!(
@@ -2387,6 +2399,17 @@ impl MobileHostRuntime {
                 bail!("This chat is still working; wait until it finishes before changing edits");
             }
         }
+        Ok(())
+    }
+
+    pub async fn resolve_staged_edit(
+        &self,
+        thread_id: &str,
+        edit_id: &str,
+        action: &str,
+    ) -> Result<StagedEditStatus> {
+        let turns = self.lock_turns();
+        Self::ensure_edits_are_free(&turns, thread_id)?;
         let mut session = load_session(&self.data_dir, thread_id)?;
         let ws = session.active_workspace();
         let edit = session
@@ -2394,24 +2417,65 @@ impl MobileHostRuntime {
             .iter_mut()
             .find(|e| e.id == edit_id)
             .context("Staged edit not found")?;
-        if edit.status != StagedEditStatus::Pending {
+        if action != "undo" && edit.status != StagedEditStatus::Pending {
             bail!("This edit was already resolved");
         }
         match action {
             "apply" => {
                 let root = ws.context("This thread has no workspace folder")?;
                 apply_staged_edit(&root, edit)?;
-                edit.status = StagedEditStatus::Applied;
             }
             "discard" => {
                 edit.status = StagedEditStatus::Discarded;
             }
-            _ => bail!("Action must be `apply` or `discard`"),
+            "undo" => {
+                let root = ws.context("This thread has no workspace folder")?;
+                undo_applied_edit(&root, edit)?;
+            }
+            _ => bail!("Action must be `apply`, `discard` or `undo`"),
         }
         let status = edit.status;
+        if action != "discard" {
+            // The files changed, so the last test says nothing about them.
+            session.last_code_test = None;
+        }
         session.updated_at = now_epoch();
         save_session(&self.data_dir, &session)?;
         Ok(status)
+    }
+
+    /// Apply the waiting changes that the phone names. A change that it hasn't
+    /// seen is never applied, so nothing happens unless every id still waits.
+    pub async fn apply_reviewed_edits(
+        &self,
+        thread_id: &str,
+        ids: &[String],
+    ) -> Result<AppliedEdits> {
+        if ids.is_empty() {
+            bail!("Name the edits to apply");
+        }
+        let turns = self.lock_turns();
+        Self::ensure_edits_are_free(&turns, thread_id)?;
+        let mut session = load_session(&self.data_dir, thread_id)?;
+        let waits = |id: &String| {
+            session
+                .staged_edits
+                .iter()
+                .any(|e| e.id == *id && e.status == StagedEditStatus::Pending)
+        };
+        if !ids.iter().all(waits) {
+            bail!("Some of these edits are no longer waiting, so none were applied");
+        }
+        let root = session
+            .active_workspace()
+            .context("This thread has no workspace folder")?;
+        let done = apply_waiting_edits(&root, &mut session.staged_edits, Some(ids));
+        if !done.applied.is_empty() {
+            session.last_code_test = None;
+            session.updated_at = now_epoch();
+            save_session(&self.data_dir, &session)?;
+        }
+        Ok(done)
     }
 
     pub async fn subscribe_events(
@@ -3584,6 +3648,29 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 }
             }
         }
+        ("POST", ["api", "v1", "threads", thread_id, "edits"]) => {
+            #[derive(Deserialize)]
+            struct ApplyEdits {
+                ids: Vec<String>,
+            }
+            let result = match serde_json::from_slice::<ApplyEdits>(&req.body) {
+                Ok(body) => rt.apply_reviewed_edits(thread_id, &body.ids).await,
+                Err(_) => Err(anyhow::anyhow!("Name the edits to apply")),
+            };
+            match result {
+                Ok(done) => {
+                    let failed = done
+                        .failed
+                        .map(|(id, err)| json!({ "id": id, "error": format!("{err:#}") }));
+                    let body = json!({ "applied": done.applied, "failed": failed });
+                    write_json_response(&mut write_half, 200, "OK", &body).await?;
+                }
+                Err(err) => {
+                    let body = json!({ "error": format!("{err:#}") });
+                    write_json_response(&mut write_half, 400, "Bad Request", &body).await?;
+                }
+            }
+        }
         ("POST", ["api", "v1", "threads", thread_id, "edits", eid]) => {
             let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
             let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
@@ -3597,7 +3684,7 @@ async fn handle_http_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                         &mut write_half,
                         400,
                         "Bad Request",
-                        &json!({ "error": err.to_string() }),
+                        &json!({ "error": format!("{err:#}") }),
                     )
                     .await?;
                 }
@@ -4055,6 +4142,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.model_name, "Inkling 2 Mini");
+        assert_eq!(info.features, ["undo_edit", "apply_edits"]);
 
         // Create thread
         let thread: HostThreadDetail = client
@@ -6115,6 +6203,115 @@ mod tests {
         assert_eq!(bogus.status(), 404);
         assert!(!host.lock_turns().contains_key("does-not-exist"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real HTTPS host with one chat and three waiting files, driven the way
+    /// a phone does it.
+    #[tokio::test]
+    async fn a_phone_applies_the_edits_it_reviewed_and_undoes_one() {
+        let dir = temp_dir("apply_and_undo");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), "old\n").unwrap();
+        let host = folder_test_host(&dir, vec![folder.display().to_string()], |_| {});
+        let thread = host
+            .create_thread(None, AppPreset::General, Some(folder.display().to_string()))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (kind, path, old, new) in [
+            (
+                crate::tools::StagedEditKind::Edit,
+                "notes.txt",
+                Some("old\n"),
+                "new\n",
+            ),
+            (crate::tools::StagedEditKind::Create, "b.txt", None, "b\n"),
+            (crate::tools::StagedEditKind::Create, "c.txt", None, "c\n"),
+            (crate::tools::StagedEditKind::Create, "d.txt", None, "d\n"),
+        ] {
+            let edit =
+                crate::tools::build_staged_edit(&folder, kind, path, old, Some(new), None).unwrap();
+            save_turn_edit(&dir, &thread.id, &edit).unwrap();
+            ids.push(edit.id);
+        }
+
+        let handle = serve_mobile_host("127.0.0.1:0".parse().unwrap(), Arc::clone(&host), None)
+            .await
+            .unwrap();
+        let token = parse_pairing_uri(&handle.pairing_uri().unwrap())
+            .unwrap()
+            .token;
+        let cert = reqwest::Certificate::from_der(
+            &std::fs::read(dir.join("secrets/mobile_host_cert.der")).unwrap(),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(cert)
+            .build()
+            .unwrap();
+        let edits = format!(
+            "https://127.0.0.1:{}/api/v1/threads/{}/edits",
+            handle.port, thread.id
+        );
+        let post = |url: String, body: Value| {
+            let request = client.post(url).bearer_auth(&token).json(&body);
+            async move {
+                let response = request.send().await.unwrap();
+                let status = response.status().as_u16();
+                (status, response.json::<Value>().await.unwrap())
+            }
+        };
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+
+        // One id that doesn't wait stops everything, as does an empty list.
+        let (code, _) = post(edits.clone(), json!({ "ids": [ids[0], "gone"] })).await;
+        assert_eq!(code, 400);
+        assert_eq!(post(edits.clone(), json!({ "ids": [] })).await.0, 400);
+        assert_eq!(post(edits.clone(), json!({})).await.0, 400);
+        assert_eq!(read("notes.txt").as_deref(), Some("old\n"));
+
+        // The chat is in use on the computer: nothing changes.
+        let hold = host.hold_chat(&thread.id).unwrap();
+        assert_eq!(post(edits.clone(), json!({ "ids": [ids[0]] })).await.0, 400);
+        drop(hold);
+
+        // c.txt appears on the computer after the draft, so it can't be created.
+        std::fs::write(folder.join("c.txt"), "mine\n").unwrap();
+        let (code, body) = post(edits.clone(), json!({ "ids": [ids[2], ids[1], ids[0]] })).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["applied"], json!([ids[0], ids[1]]));
+        assert_eq!(body["failed"]["id"], json!(ids[2]));
+        assert!(!body["failed"]["error"].as_str().unwrap().is_empty());
+        assert_eq!(read("notes.txt").as_deref(), Some("new\n"));
+        assert_eq!(read("b.txt").as_deref(), Some("b\n"));
+        assert_eq!(read("c.txt").as_deref(), Some("mine\n"));
+        // d.txt was not named, so it still waits.
+        assert_eq!(read("d.txt"), None);
+        let statuses = |dir: &Path| -> Vec<StagedEditStatus> {
+            let saved = load_session(dir, &thread.id).unwrap();
+            saved.staged_edits.iter().map(|e| e.status).collect()
+        };
+        use StagedEditStatus::{Applied, Pending, Reverted};
+        assert_eq!(statuses(&dir), [Applied, Applied, Pending, Pending]);
+
+        // Undo puts the old text back, once.
+        let undo = json!({ "action": "undo" });
+        let first = format!("{edits}/{}", ids[0]);
+        let (code, body) = post(first.clone(), undo.clone()).await;
+        assert_eq!((code, &body["status"]), (200, &json!("reverted")));
+        assert_eq!(read("notes.txt").as_deref(), Some("old\n"));
+        assert_eq!(post(first, undo.clone()).await.0, 400);
+
+        // A file changed since then is left alone, and so is a waiting edit.
+        std::fs::write(folder.join("b.txt"), "changed later\n").unwrap();
+        let (code, _) = post(format!("{edits}/{}", ids[1]), undo.clone()).await;
+        assert_eq!(code, 400);
+        assert_eq!(read("b.txt").as_deref(), Some("changed later\n"));
+        assert_eq!(post(format!("{edits}/{}", ids[3]), undo).await.0, 400);
+        assert_eq!(statuses(&dir), [Reverted, Applied, Pending, Pending]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

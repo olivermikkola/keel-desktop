@@ -2944,26 +2944,14 @@ pub async fn apply_all_staged_edits(
         .active_workspace()
         .ok_or_else(|| "No workspace folder selected".to_string())?;
 
-    let mut applied_any = false;
-    let mut first_err: Option<String> = None;
-    for edit in &mut session.staged_edits {
-        if edit.status == StagedEditStatus::Pending {
-            match apply_staged_edit(&root, edit) {
-                Ok(()) => applied_any = true,
-                Err(e) => {
-                    first_err = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    if applied_any {
+    let done = keel_core::tools::apply_waiting_edits(&root, &mut session.staged_edits, None);
+    if !done.applied.is_empty() {
         session.last_code_test = None;
         session.updated_at = now_epoch();
         save_session(&state.data_dir, &session).map_err(|e| e.to_string())?;
     }
-    if let Some(err) = first_err {
-        return Err(err);
+    if let Some((_, err)) = done.failed {
+        return Err(err.to_string());
     }
     Ok(session)
 }

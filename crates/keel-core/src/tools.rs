@@ -1740,6 +1740,38 @@ pub fn apply_staged_edit(root: &Path, edit: &mut StagedEdit) -> Result<()> {
     Ok(())
 }
 
+/// What [`apply_waiting_edits`] did: the changes it saved, and the one it
+/// stopped at.
+#[derive(Debug, Default)]
+pub struct AppliedEdits {
+    pub applied: Vec<String>,
+    pub failed: Option<(String, anyhow::Error)>,
+}
+
+/// Apply every waiting change, or only those in `only`, in the order they were
+/// proposed. It stops at the first that can't be applied, because later changes
+/// may build on it. What was applied before that stays applied.
+pub fn apply_waiting_edits(
+    root: &Path,
+    edits: &mut [StagedEdit],
+    only: Option<&[String]>,
+) -> AppliedEdits {
+    let mut done = AppliedEdits::default();
+    for edit in edits {
+        if edit.status != StagedEditStatus::Pending
+            || only.is_some_and(|ids| !ids.contains(&edit.id))
+        {
+            continue;
+        }
+        if let Err(err) = apply_staged_edit(root, edit) {
+            done.failed = Some((edit.id.clone(), err));
+            break;
+        }
+        done.applied.push(edit.id.clone());
+    }
+    done
+}
+
 pub(crate) fn file_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
